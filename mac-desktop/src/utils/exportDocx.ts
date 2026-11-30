@@ -62,8 +62,8 @@ function normalizeHexColor(color: unknown): string | undefined {
   return undefined;
 }
 
-function convertInlineNodes(nodes?: JSONContent[]): TextRun[] {
-  if (!nodes || nodes.length === 0) return [new TextRun('')];
+function convertInlineNodes(nodes?: JSONContent[], sizeHalfPt?: number): TextRun[] {
+  if (!nodes || nodes.length === 0) return [new TextRun({ text: '', size: sizeHalfPt })];
   const runs: TextRun[] = [];
   for (const node of nodes) {
     if (node.type === 'text') {
@@ -77,20 +77,23 @@ function convertInlineNodes(nodes?: JSONContent[]): TextRun[] {
           bold,
           italics,
           strike,
+          size: sizeHalfPt,
         })
       );
     } else if (node.type === 'hardBreak') {
       runs.push(new TextRun({ break: 1 }));
     }
   }
-  return runs.length > 0 ? runs : [new TextRun('')];
+  return runs.length > 0 ? runs : [new TextRun({ text: '', size: sizeHalfPt })];
 }
 
 async function convertBlockNode(
   node: JSONContent,
+  fontSizePt: number,
   listContext?: { ordered: boolean; level: number }
 ): Promise<Array<Paragraph | Table>> {
   const results: Array<Paragraph | Table> = [];
+  const bodySizeHalfPt = fontSizePt * 2;
 
   if (node.type === 'heading') {
     const levelNum = Number(node.attrs?.level ?? 1);
@@ -100,10 +103,16 @@ async function convertBlockNode(
         : levelNum === 2
           ? HeadingLevel.HEADING_2
           : HeadingLevel.HEADING_3;
+    const headingSizeHalfPt =
+      levelNum === 1
+        ? (fontSizePt + 7) * 2
+        : levelNum === 2
+          ? (fontSizePt + 4) * 2
+          : (fontSizePt + 2) * 2;
     results.push(
       new Paragraph({
         heading,
-        children: convertInlineNodes(node.content),
+        children: convertInlineNodes(node.content, headingSizeHalfPt),
         spacing: { before: 160, after: 80 },
       })
     );
@@ -128,7 +137,7 @@ async function convertBlockNode(
           );
         }
       } else {
-        children.push(...convertInlineNodes([child]));
+        children.push(...convertInlineNodes([child], bodySizeHalfPt));
       }
     }
 
@@ -181,12 +190,12 @@ async function convertBlockNode(
 
   if (node.type === 'blockquote') {
     for (const child of node.content || []) {
-      const converted = await convertBlockNode(child);
+      const converted = await convertBlockNode(child, fontSizePt);
       for (const block of converted) {
         if (block instanceof Paragraph) {
           results.push(
             new Paragraph({
-              children: convertInlineNodes(child.content),
+              children: convertInlineNodes(child.content, bodySizeHalfPt),
               indent: { left: 480 },
               border: {
                 left: { color: 'F59E0B', space: 8, style: 'single', size: 18 },
@@ -208,7 +217,7 @@ async function convertBlockNode(
     for (const item of node.content || []) {
       if (item.type === 'listItem') {
         for (const sub of item.content || []) {
-          const converted = await convertBlockNode(sub, { ordered, level });
+          const converted = await convertBlockNode(sub, fontSizePt, { ordered, level });
           results.push(...converted);
         }
       }
@@ -227,7 +236,7 @@ async function convertBlockNode(
 
         const cellChildren: Paragraph[] = [];
         for (const inner of cellNode.content || []) {
-          const converted = await convertBlockNode(inner);
+          const converted = await convertBlockNode(inner, fontSizePt);
           for (const block of converted) {
             if (block instanceof Paragraph) {
               cellChildren.push(block);
@@ -289,20 +298,29 @@ async function convertBlockNode(
   // Fallback for any container nodes
   if (node.content) {
     for (const child of node.content) {
-      results.push(...(await convertBlockNode(child)));
+      results.push(...(await convertBlockNode(child, fontSizePt)));
     }
   }
   return results;
 }
 
-export async function buildDocxBlob(docJson: JSONContent): Promise<Blob> {
+export async function buildDocxBlob(docJson: JSONContent, fontSizePt = 11): Promise<Blob> {
   const children: Array<Paragraph | Table> = [];
   for (const node of docJson.content || []) {
-    const blocks = await convertBlockNode(node);
+    const blocks = await convertBlockNode(node, fontSizePt);
     children.push(...blocks);
   }
 
   const doc = new Document({
+    styles: {
+      default: {
+        document: {
+          run: {
+            size: fontSizePt * 2,
+          },
+        },
+      },
+    },
     numbering: {
       config: [
         {
@@ -336,7 +354,8 @@ export async function buildDocxBlob(docJson: JSONContent): Promise<Blob> {
 
 export async function exportTipTapToDocx(
   docJson: JSONContent,
-  defaultFileName = 'LineLog-Report.docx'
+  defaultFileName = 'LineLog-Report.docx',
+  fontSizePt = 11
 ): Promise<string | null> {
   const filePath = await save({
     defaultPath: defaultFileName,
@@ -345,7 +364,7 @@ export async function exportTipTapToDocx(
 
   if (!filePath) return null;
 
-  const blob = await buildDocxBlob(docJson);
+  const blob = await buildDocxBlob(docJson, fontSizePt);
   const buffer = new Uint8Array(await blob.arrayBuffer());
   await writeFile(filePath, buffer);
   return filePath;

@@ -47,6 +47,10 @@ interface ReportEditorProps {
 export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle, onHide }) => {
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [showDiagramModal, setShowDiagramModal] = useState(false);
+  const [exportFontSize, setExportFontSize] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('notesync_report_font_size'));
+    return saved >= 8 && saved <= 18 ? saved : 11;
+  });
 
   if (!editor) {
     return (
@@ -65,7 +69,11 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '');
-      const savedPath = await exportTipTapToDocx(editor.getJSON(), `${slug || 'report'}.docx`);
+      const savedPath = await exportTipTapToDocx(
+        editor.getJSON(),
+        `${slug || 'report'}.docx`,
+        exportFontSize
+      );
       if (savedPath) {
         setExportStatus('Exported!');
         setTimeout(() => setExportStatus(null), 2500);
@@ -80,7 +88,7 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
   const handleExportGoogleDocs = async () => {
     try {
       setExportStatus('Uploading to Google Docs...');
-      const blob = await buildDocxBlob(editor.getJSON());
+      const blob = await buildDocxBlob(editor.getJSON(), exportFontSize);
       await exportReportToGoogleDocs(blob, reportTitle || 'NoteSync Report');
       setExportStatus('Opened in Google Docs!');
       setTimeout(() => setExportStatus(null), 3000);
@@ -253,6 +261,25 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
           {exportStatus && (
             <span className="text-xs font-medium text-slate-600">{exportStatus}</span>
           )}
+          <label className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700">
+            <span className="font-medium text-slate-500">Size</span>
+            <select
+              value={exportFontSize}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setExportFontSize(next);
+                localStorage.setItem('notesync_report_font_size', String(next));
+              }}
+              className="bg-transparent font-bold text-slate-800 focus:outline-none"
+              title="Report font size (pt)"
+            >
+              {[9, 10, 11, 12, 13, 14, 16].map((pt) => (
+                <option key={pt} value={pt}>
+                  {pt}pt
+                </option>
+              ))}
+            </select>
+          </label>
           <button
             type="button"
             onClick={handleExport}
@@ -400,7 +427,10 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
 
       {/* Document Page Canvas */}
       <div className="flex-1 overflow-y-auto p-6 print:overflow-visible print:p-0">
-        <div className="mx-auto min-h-[760px] max-w-[820px] rounded-lg border border-slate-300 bg-white px-10 py-8 shadow-md print:min-h-0 print:max-w-none print:rounded-none print:border-none print:px-4 print:py-2 print:shadow-none">
+        <div
+          style={{ fontSize: `${exportFontSize}pt` }}
+          className="mx-auto min-h-[760px] max-w-[820px] rounded-lg border border-slate-300 bg-white px-10 py-8 shadow-md print:min-h-0 print:max-w-none print:rounded-none print:border-none print:px-4 print:py-2 print:shadow-none"
+        >
           <EditorContent editor={editor} />
         </div>
       </div>
