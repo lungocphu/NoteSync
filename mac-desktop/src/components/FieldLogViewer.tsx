@@ -13,6 +13,7 @@ import {
   Pin,
   Plus,
   Send,
+  Share2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import type { ResolvedEntry } from '../types';
 import { ImageCropEditModal } from './ImageCropEditModal';
 import { TableImportModal } from './TableImportModal';
 import { ResizableTable } from './ResizableTable';
+import { ShareNoteModal } from './ShareNoteModal';
 
 const PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
 const IMAGE_SIZES = [
@@ -50,6 +52,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const {
     activeSession,
     imageCache,
+    getImageBase64,
     updateNoteMeta,
     addTextNote,
     addTableNote,
@@ -59,6 +62,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     deleteEntry,
   } = useAppStore();
   const [showTableModal, setShowTableModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [editingImage, setEditingImage] = useState<{
     entryId: string;
@@ -239,14 +243,25 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                 </button>
 
                 {activeSession.entries.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={onInsertAll}
-                    className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-amber-600"
-                  >
-                    <FilePlus2 className="h-3.5 w-3.5" />
-                    Insert All
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowShareModal(true)}
+                      className="flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-700 hover:bg-blue-100"
+                      title="Share read-only web link"
+                    >
+                      <Share2 className="h-3.5 w-3.5" />
+                      Share
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onInsertAll}
+                      className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-amber-600"
+                    >
+                      <FilePlus2 className="h-3.5 w-3.5" />
+                      Insert All
+                    </button>
+                  </>
                 )}
               </>
             )}
@@ -640,6 +655,16 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             await addImageNote(activeSession.session_path, blob, cap, 0);
             setEditingImage(null);
           }}
+        />
+      )}
+
+      {/* Share Read-Only Web Link Modal */}
+      {showShareModal && activeSession && (
+        <ShareNoteModal
+          session={activeSession}
+          imageCache={imageCache}
+          getImageBase64={getImageBase64}
+          onClose={() => setShowShareModal(false)}
         />
       )}
 

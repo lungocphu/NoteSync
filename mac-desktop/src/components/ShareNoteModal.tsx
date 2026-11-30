@@ -1,0 +1,233 @@
+import React, { useEffect, useState } from 'react';
+import { Check, Copy, Download, ExternalLink, Link2, Share2, X } from 'lucide-react';
+import type { SessionDetail } from '../types';
+import {
+  compressAndEncodeSharePayload,
+  compressImageDataUrlForShare,
+  extractGistId,
+  PUBLIC_WEB_SHARE_BASE,
+  type SharedNoteEntry,
+  type SharedNotePayload,
+} from '../utils/shareNoteCodec';
+
+interface ShareNoteModalProps {
+  session: SessionDetail;
+  imageCache: Record<string, string>;
+  getImageBase64: (path: string) => Promise<string | null>;
+  onClose: () => void;
+}
+
+export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
+  session,
+  imageCache,
+  getImageBase64,
+  onClose,
+}) => {
+  const [includeImages, setIncludeImages] = useState(true);
+  const [shareUrl, setShareUrl] = useState('');
+  const [building, setBuilding] = useState(true);
+  const [copied, setCopied] = useState<'url' | 'gist' | null>(null);
+  const [gistInput, setGistInput] = useState('');
+
+  const buildPayload = async (withFullImages: boolean): Promise<SharedNotePayload> => {
+    const entries: SharedNoteEntry[] = [];
+    for (const e of session.entries) {
+      if (e.type === 'image_note') {
+        let imageDataUrl: string | undefined;
+        if ((includeImages || withFullImages) && e.image_path) {
+          const rawDataUrl = imageCache[e.image_path] || (await getImageBase64(e.image_path));
+          if (rawDataUrl) {
+            imageDataUrl = withFullImages
+              ? rawDataUrl
+              : await compressImageDataUrlForShare(rawDataUrl, 560, 0.58);
+          }
+        }
+        entries.push({
+          id: e.id,
+          timestamp: e.timestamp,
+          type: 'image_note',
+          caption: e.caption ?? undefined,
+          imageDataUrl,
+        });
+      } else if (e.type === 'table_note') {
+        entries.push({
+          id: e.id,
+          timestamp: e.timestamp,
+          type: 'table_note',
+          title: e.title ?? undefined,
+          rows: e.rows ?? undefined,
+        });
+      } else {
+        entries.push({
+          id: e.id,
+          timestamp: e.timestamp,
+          type: 'text_note',
+          content: e.content ?? undefined,
+        });
+      }
+    }
+    return {
+      v: 1,
+      title: session.title,
+      created_at: session.created_at,
+      tags: session.tags || [],
+      entries,
+    };
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    setBuilding(true);
+    const run = async () => {
+      try {
+        const payload = await buildPayload(false);
+        const encoded = await compressAndEncodeSharePayload(payload);
+        if (!cancelled) {
+          setShareUrl(`${PUBLIC_WEB_SHARE_BASE}#share=${encoded}`);
+        }
+      } finally {
+        if (!cancelled) setBuilding(false);
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, includeImages]);
+
+  const handleCopy = async (text: string, kind: 'url' | 'gist') => {
+    await navigator.clipboard.writeText(text);
+    setCopied(kind);
+    setTimeout(() => setCopied(null), 2000);
+  };
+
+  const handleDownloadJson = async () => {
+    const payload = await buildPayload(true);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(session.title || 'notesync-share').replace(/[^a-zA-Z0-9_-]+/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const gistId = extractGistId(gistInput);
+  const shortGistUrl = gistId ? `${PUBLIC_WEB_SHARE_BASE}?gist=${gistId}` : '';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-6 backdrop-blur-xs">
+      <div className="flex max-h-[86vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Share2 className="h-4 w-4 text-blue-600" />
+            <h3 className="text-sm font-bold">Share Read-Only Web Link</h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-slate-500 hover:bg-slate-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 overflow-y-auto p-4 text-xs">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-800">1. Direct Link (Instant View)</span>
+              <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={includeImages}
+                  onChange={(e) => setIncludeImages(e.target.checked)}
+                />
+                Include compressed photos
+              </label>
+            </div>
+            <p className="mb-2 text-[11px] text-slate-500">
+              Người nhận chỉ cần bấm link là xem được ngay trên trình duyệt (không cần đăng nhập).
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                readOnly
+                value={building ? 'Generating link...' : shareUrl}
+                className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+              />
+              <button
+                type="button"
+                disabled={building || !shareUrl}
+                onClick={() => void handleCopy(shareUrl, 'url')}
+                className="flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {copied === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied === 'url' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            {shareUrl && (
+              <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
+                <span>Link size: {(shareUrl.length / 1024).toFixed(1)} KB</span>
+                <a
+                  href={shareUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline"
+                >
+                  Open in Browser <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-800">2. Short Link via GitHub Gist (HD Photos)</span>
+              <button
+                type="button"
+                onClick={() => void handleDownloadJson()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                <Download className="h-3 w-3" />
+                Download .json
+              </button>
+            </div>
+            <p className="mb-2 text-[11px] text-slate-500">
+              Nếu Note có nhiều ảnh HD: tải file <code>.json</code> → tạo public Gist trên{' '}
+              <code>gist.github.com</code> → dán link Gist vào đây để lấy link ngắn:
+            </p>
+            <div className="relative">
+              <Link2 className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={gistInput}
+                onChange={(e) => setGistInput(e.target.value)}
+                placeholder="https://gist.github.com/..."
+                className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pr-2.5 pl-8 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+            {shortGistUrl && (
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={shortGistUrl}
+                  className="min-w-0 flex-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-mono text-[11px] text-emerald-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(shortGistUrl, 'gist')}
+                  className="flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+                >
+                  {copied === 'gist' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied === 'gist' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

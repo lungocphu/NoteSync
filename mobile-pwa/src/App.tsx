@@ -17,6 +17,7 @@ import {
   Search,
   Send,
   Settings,
+  Share2,
   Table2,
   Tag,
   Trash2,
@@ -39,6 +40,8 @@ import {
 import type { GlobalSyncState, LocalSession, SessionEntry } from './types';
 import { AnnotatorModal } from './components/AnnotatorModal';
 import { SettingsModal } from './components/SettingsModal';
+import { SharedNoteViewer } from './components/SharedNoteViewer';
+import { ShareNoteModal } from './components/ShareNoteModal';
 import { TableNoteModal } from './components/TableNoteModal';
 import { VoiceInputButton } from './components/VoiceInputButton';
 import { AutoGrowCell } from './components/AutoGrowCell';
@@ -81,6 +84,38 @@ export function App() {
   const [customTagInput, setCustomTagInput] = useState('');
 
   const [showSettings, setShowSettings] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [shareRoute, setShareRoute] = useState<{
+    shareHash: string | null;
+    gistId: string | null;
+    srcUrl: string | null;
+  }>(() => {
+    const hash = window.location.hash;
+    const params = new URLSearchParams(window.location.search);
+    return {
+      shareHash: hash.startsWith('#share=') ? hash.slice(7) : null,
+      gistId: params.get('gist'),
+      srcUrl: params.get('src'),
+    };
+  });
+
+  useEffect(() => {
+    const onHashOrPop = () => {
+      const hash = window.location.hash;
+      const params = new URLSearchParams(window.location.search);
+      setShareRoute({
+        shareHash: hash.startsWith('#share=') ? hash.slice(7) : null,
+        gistId: params.get('gist'),
+        srcUrl: params.get('src'),
+      });
+    };
+    window.addEventListener('hashchange', onHashOrPop);
+    window.addEventListener('popstate', onHashOrPop);
+    return () => {
+      window.removeEventListener('hashchange', onHashOrPop);
+      window.removeEventListener('popstate', onHashOrPop);
+    };
+  }, []);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = localStorage.getItem('linelog_theme');
@@ -460,6 +495,20 @@ export function App() {
     </>
   );
 
+  if (shareRoute.shareHash || shareRoute.gistId || shareRoute.srcUrl) {
+    return (
+      <SharedNoteViewer
+        shareHash={shareRoute.shareHash}
+        gistId={shareRoute.gistId}
+        srcUrl={shareRoute.srcUrl}
+        onExitSharedMode={() => {
+          window.history.replaceState(null, '', window.location.pathname);
+          setShareRoute({ shareHash: null, gistId: null, srcUrl: null });
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full overflow-hidden bg-slate-50 pt-[env(safe-area-inset-top)] text-slate-900 dark:bg-slate-950 dark:text-slate-50">
       {/* Persistent Left Sidebar when screen width >= 640px (Landscape phone / Tablet) */}
@@ -521,6 +570,17 @@ export function App() {
             >
               <Tag className="h-4 w-4" />
             </button>
+
+            {activeSession && (
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="shrink-0 rounded-xl bg-blue-50 p-2 text-blue-600 hover:bg-blue-100"
+                title="Share Read-Only Link"
+              >
+                <Share2 className="h-4 w-4" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -1035,6 +1095,14 @@ export function App() {
             setShowTableModal(false);
             await loadSessions();
           }}
+        />
+      )}
+
+      {/* Share Note Modal */}
+      {showShareModal && activeSession && (
+        <ShareNoteModal
+          session={activeSession}
+          onClose={() => setShowShareModal(false)}
         />
       )}
 

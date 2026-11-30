@@ -1,23 +1,25 @@
 # Project Handoff State
-- **Last Updated:** 2026-11-30 11:42
-- **Current Goal:** Đã thêm tính năng kéo chỉnh chiều rộng các cột bảng tính cho App Desktop (Mac & Windows), đồng thời build lại `NoteSync.app` và `NoteSync-Windows-Setup.exe`.
+- **Last Updated:** 2026-11-30 16:05
+- **Current Goal:** Đã bổ sung chế độ **Share Read-Only View Link** lên `https://lungocphu.github.io/NoteSync/` (và tạo link từ cả Web/Mobile/Mac/Windows) để người khác bấm vào link là xem được ngay dữ liệu Note không cần đăng nhập.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- Tạo component `ResizableTable` (`mac-desktop/src/components/ResizableTable.tsx`) hỗ trợ kéo thanh biên phải ở hàng đầu tiên của bảng để điều chỉnh chiều rộng từng cột (`72px–640px`), tự ước lượng chiều rộng ban đầu theo độ dài nội dung, cuộn ngang mượt mà và tự lưu `colWidths` vào `localStorage` theo `entry.id`.
-- Tích hợp `ResizableTable` vào `FieldLogViewer.tsx` và thêm thanh kéo cột tương tự ở header (`C1`, `C2`, ...) trong `TableImportModal.tsx`.
-- Build & cài đặt `/Applications/NoteSync.app` (Mac) và build lại `NoteSync-Windows-Setup.exe` (Windows).
+- Tạo `shareNoteCodec.ts` cho `mobile-pwa` và `mac-desktop` (nén JSON bằng `CompressionStream('deflate-raw')` -> `#share=...`, hỗ trợ nén ảnh nhẹ để nhúng trực tiếp hoặc xuất `.json` qua GitHub Gist `?gist=...` / `?src=...`).
+- Tạo `SharedNoteViewer.tsx` trong `mobile-pwa`: tự động kích hoạt chế độ Read-Only View sáng đẹp khi mở link có `#share=`, `?gist=`, hoặc `?src=` (hiển thị đầy đủ Text, Table tự xuống dòng, Ảnh + Lightbox, nút Print/PDF).
+- Tạo `ShareNoteModal.tsx` và gắn nút **Share** vào cả Web/Mobile (`mobile-pwa/src/App.tsx`) và Mac/Windows (`mac-desktop/src/components/FieldLogViewer.tsx`).
+- Build & deploy Web mới lên GitHub Pages (`https://lungocphu.github.io/NoteSync/`), cài `NoteSync.app` lên Mac, và build lại `NoteSync-Windows-Setup.exe`.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mac-desktop/src/components/ResizableTable.tsx`: Component bảng cho phép kéo chỉnh chiều rộng từng cột + lưu `localStorage`.
-- `mac-desktop/src/components/FieldLogViewer.tsx`: Dùng `<ResizableTable>` cho `table_note`.
-- `mac-desktop/src/components/TableImportModal.tsx`: Thêm `<colgroup>` và thanh kéo chiều rộng cột ở header `C1`, `C2`...
+- `mobile-pwa/src/utils/shareNoteCodec.ts`, `mac-desktop/src/utils/shareNoteCodec.ts`: Codec nén/giải nén payload chia sẻ và fetch Gist/JSON.
+- `mobile-pwa/src/components/SharedNoteViewer.tsx`: Giao diện Read-Only Viewer khi mở link share.
+- `mobile-pwa/src/components/ShareNoteModal.tsx`, `mac-desktop/src/components/ShareNoteModal.tsx`: Modal tạo link `#share=...` và link Gist `?gist=...`.
+- `mobile-pwa/src/App.tsx`, `mac-desktop/src/components/FieldLogViewer.tsx`: Gắn nút Share và định tuyến Shared View.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- Lưu `colWidths` vào `localStorage` (`notesync_col_widths_${tableId}`) để không thay đổi cấu trúc `session.json` dùng chung với Android/iPad.
+- Dùng URL hash `#share=...` (nén deflate-raw) cho note vừa/nhỏ và `?gist=<id>` cho note có nhiều ảnh HD (vì GitHub Gist API hỗ trợ CORS trực tiếp trên trình duyệt, không bị chặn như Google Drive public download).
 - Tuân thủ Light-first UI theme (`.agent/rules/ui-theme.md`).
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] Kéo thử viền cột ở hàng đầu tiên của bảng trong Note Stream và modal Import Excel/Google Sheets trên Mac.
+- [ ] Thử bấm nút **Share** trên Mac hoặc Web để tạo link `https://lungocphu.github.io/NoteSync/#share=...` và mở thử trên trình duyệt ẩn danh.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
 - Không có.
