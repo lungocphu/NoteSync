@@ -1,0 +1,23 @@
+[package]
+name = "mac-desktop"
+version = "1.0.0"
+description = "LineLog macOS Report Builder"
+authors = ["LineLog"]
+edition = "2021"
+
+[lib]
+name = "mac_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+notify = "6"
+base64 = "0.22"
+dirs = "5"

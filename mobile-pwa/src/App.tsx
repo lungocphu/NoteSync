@@ -1,0 +1,1068 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Camera,
+  Check,
+  CheckCircle2,
+  Cloud,
+  CloudOff,
+  FolderPlus,
+  ImagePlus,
+  MessageSquarePlus,
+  Mic,
+  Pencil,
+  Pin,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Settings,
+  Table2,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  addImageNote,
+  addTableNote,
+  addTextNote,
+  createNewSession,
+  db,
+  deleteSession,
+  deleteSessionEntry,
+  togglePinSession,
+  updateEntryContent,
+  updateSessionTags,
+  updateSessionTitle,
+  updateTableNoteEntry,
+} from './db';
+import type { GlobalSyncState, LocalSession, SessionEntry } from './types';
+import { AnnotatorModal } from './components/AnnotatorModal';
+import { SettingsModal } from './components/SettingsModal';
+import { TableNoteModal } from './components/TableNoteModal';
+import { VoiceInputButton } from './components/VoiceInputButton';
+import { AutoGrowCell } from './components/AutoGrowCell';
+import { dictateSpeech, getSavedVoiceLang } from './services/voiceInput';
+import {
+  hasValidAccessToken,
+  requestGoogleAccessToken,
+  syncSessionToDrive,
+} from './services/driveSync';
+
+const ACTIVE_SESSION_KEY = 'linelog_active_session_id';
+const PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
+
+export function App() {
+  const [sessions, setSessions] = useState<LocalSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+
+  // Online & Sync states
+  const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
+  const [isSignedIn, setIsSignedIn] = useState<boolean>(hasValidAccessToken());
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Note management & editing states
+  const [pendingPhoto, setPendingPhoto] = useState<File | null>(null);
+  const [showTextComposer, setShowTextComposer] = useState(false);
+  const [showTableModal, setShowTableModal] = useState(false);
+  const [textNoteInput, setTextNoteInput] = useState('');
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editingEntryText, setEditingEntryText] = useState('');
+
+  const [showSessionList, setShowSessionList] = useState(false);
+  const [noteSearch, setNoteSearch] = useState('');
+  const [noteFilter, setNoteFilter] = useState<'all' | 'pinned'>('all');
+  const [showTagPicker, setShowTagPicker] = useState(false);
+  const [customTagInput, setCustomTagInput] = useState('');
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    const saved = localStorage.getItem('linelog_theme');
+    return saved ? saved === 'dark' : false;
+  });
+
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem('linelog_theme', darkMode ? 'dark' : 'light');
+  }, [darkMode]);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const loadSessions = useCallback(async () => {
+    const all = await db.sessions.orderBy('updated_at').reverse().toArray();
+    if (all.length === 0) {
+      const initial = await createNewSession('Quick Note 1', ['Work']);
+      setSessions([initial]);
+      setActiveSessionId(initial.session_id);
+      setTitleDraft(initial.title);
+      localStorage.setItem(ACTIVE_SESSION_KEY, initial.session_id);
+      return;
+    }
+
+    // Sort pinned notes first, then by updated_at desc
+    const sorted = [...all].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+
+    setSessions(sorted);
+    const savedId = localStorage.getItem(ACTIVE_SESSION_KEY);
+    const chosen =
+      sorted.find((s) => s.session_id === (activeSessionId || savedId)) || sorted[0];
+    setActiveSessionId(chosen.session_id);
+    setTitleDraft(chosen.title);
+    localStorage.setItem(ACTIVE_SESSION_KEY, chosen.session_id);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    loadSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.session_id === activeSessionId) || null,
+    [sessions, activeSessionId]
+  );
+
+  // Filtered notes in Drawer
+  const filteredSessions = useMemo(() => {
+    const q = noteSearch.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (noteFilter === 'pinned' && !s.pinned) return false;
+      if (!q) return true;
+      const inTitle = s.title.toLowerCase().includes(q);
+      const inTags = (s.tags || []).some((t) => t.toLowerCase().includes(q));
+      const inEntries = s.entries.some((e) =>
+        e.type === 'text_note'
+          ? e.content.toLowerCase().includes(q)
+          : e.type === 'table_note'
+            ? e.title.toLowerCase().includes(q) ||
+              e.rows.some((r) => r.some((c) => c.toLowerCase().includes(q)))
+            : e.caption.toLowerCase().includes(q)
+      );
+      return inTitle || inTags || inEntries;
+    });
+  }, [sessions, noteSearch, noteFilter]);
+
+  useEffect(() => {
+    let revoked = false;
+    const createdUrls: string[] = [];
+
+    async function loadImages() {
+      if (!activeSession) {
+        setImageUrls({});
+        return;
+      }
+      const imgs = await db.images
+        .where('session_id')
+        .equals(activeSession.session_id)
+        .toArray();
+      if (revoked) return;
+      const map: Record<string, string> = {};
+      for (const img of imgs) {
+        const url = URL.createObjectURL(img.blob);
+        createdUrls.push(url);
+        map[img.image_file] = url;
+      }
+      setImageUrls(map);
+    }
+
+    loadImages();
+    return () => {
+      revoked = true;
+      createdUrls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [activeSession]);
+
+  const pendingCount = useMemo(() => {
+    if (!activeSession) return 0;
+    return activeSession.entries.filter((e) => e.sync_status !== 'synced').length;
+  }, [activeSession]);
+
+  const syncState: GlobalSyncState = useMemo(() => {
+    if (!isOnline) return 'offline';
+    if (isSyncing) return 'syncing';
+    if (syncError) return 'error';
+    if (pendingCount > 0) return 'pending';
+    return 'synced';
+  }, [isOnline, isSyncing, syncError, pendingCount]);
+
+  const handleTitleBlur = async () => {
+    if (!activeSession) return;
+    if (titleDraft.trim() !== activeSession.title) {
+      await updateSessionTitle(activeSession.session_id, titleDraft);
+      await loadSessions();
+    }
+  };
+
+  const handleCreateSession = async () => {
+    const num = sessions.length + 1;
+    const created = await createNewSession(`Note ${num}`);
+    localStorage.setItem(ACTIVE_SESSION_KEY, created.session_id);
+    setActiveSessionId(created.session_id);
+    setTitleDraft(created.title);
+    setShowSessionList(false);
+    await loadSessions();
+  };
+
+  const handleSelectSession = (session: LocalSession) => {
+    localStorage.setItem(ACTIVE_SESSION_KEY, session.session_id);
+    setActiveSessionId(session.session_id);
+    setTitleDraft(session.title);
+    setEditingEntryId(null);
+    setShowSessionList(false);
+  };
+
+  const handleDeleteSession = async (sessionId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    await deleteSession(sessionId);
+    if (activeSessionId === sessionId) {
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      setActiveSessionId(null);
+    }
+    await loadSessions();
+  };
+
+  const handleTogglePin = async () => {
+    if (!activeSession) return;
+    await togglePinSession(activeSession.session_id);
+    await loadSessions();
+  };
+
+  const handleToggleTag = async (tag: string) => {
+    if (!activeSession) return;
+    const current = activeSession.tags || [];
+    const next = current.includes(tag) ? current.filter((t) => t !== tag) : [...current, tag];
+    await updateSessionTags(activeSession.session_id, next);
+    await loadSessions();
+  };
+
+  const handleAddCustomTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSession || !customTagInput.trim()) return;
+    const current = activeSession.tags || [];
+    await updateSessionTags(activeSession.session_id, [...current, customTagInput.trim()]);
+    setCustomTagInput('');
+    await loadSessions();
+  };
+
+  const handlePhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) setPendingPhoto(file);
+    e.target.value = '';
+  };
+
+  const handleSaveAnnotation = async (blob: Blob, caption: string) => {
+    if (!activeSession) return;
+    await addImageNote(activeSession.session_id, blob, caption);
+    setPendingPhoto(null);
+    await loadSessions();
+  };
+
+  const handleAddTextNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSession || !textNoteInput.trim()) return;
+    await addTextNote(activeSession.session_id, textNoteInput);
+    setTextNoteInput('');
+    setShowTextComposer(false);
+    await loadSessions();
+  };
+
+  const handleStartVoiceNote = async () => {
+    if (voiceListening) return;
+    setVoiceListening(true);
+    try {
+      const spoken = await dictateSpeech(getSavedVoiceLang());
+      if (spoken) {
+        setTextNoteInput((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
+      }
+      setShowTextComposer(true);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Voice input failed');
+    } finally {
+      setVoiceListening(false);
+    }
+  };
+
+  const startEditEntry = (entry: SessionEntry) => {
+    if (entry.type === 'table_note') return;
+    setEditingEntryId(entry.id);
+    setEditingEntryText(entry.type === 'text_note' ? entry.content : entry.caption);
+  };
+
+  const saveEditEntry = async () => {
+    if (!activeSession || !editingEntryId) return;
+    await updateEntryContent(activeSession.session_id, editingEntryId, editingEntryText);
+    setEditingEntryId(null);
+    setEditingEntryText('');
+    await loadSessions();
+  };
+
+  const handleDeleteEntry = async (entryId: string) => {
+    if (!activeSession) return;
+    await deleteSessionEntry(activeSession.session_id, entryId);
+    await loadSessions();
+  };
+
+  const handleGoogleSignIn = async () => {
+    setSyncError(null);
+    try {
+      await requestGoogleAccessToken(true);
+      setIsSignedIn(true);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Google Sign-In failed');
+    }
+  };
+
+  const handleSyncNow = async () => {
+    if (!activeSession || isSyncing) return;
+    setSyncError(null);
+    setIsSyncing(true);
+    try {
+      await syncSessionToDrive(activeSession, (msg) => setSyncMessage(msg));
+      setIsSignedIn(true);
+      setSyncMessage(null);
+      await loadSessions();
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Sync failed');
+      setSyncMessage(null);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const renderNotesSidebarBody = (showCloseButton: boolean) => (
+    <>
+      <div className="mb-2 flex shrink-0 items-center justify-between">
+        <h2 className="text-sm font-bold sm:text-base">All Notes ({sessions.length})</h2>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleCreateSession}
+            className="flex items-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            New
+          </button>
+          {showCloseButton && (
+            <button
+              type="button"
+              onClick={() => setShowSessionList(false)}
+              className="rounded-xl bg-slate-100 p-1.5 dark:bg-slate-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Search & Filter */}
+      <div className="mb-2 flex shrink-0 items-center gap-1.5">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+          <input
+            type="text"
+            value={noteSearch}
+            onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest' })}
+            onChange={(e) => setNoteSearch(e.target.value)}
+            placeholder="Search notes, tags..."
+            className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => setNoteFilter((f) => (f === 'all' ? 'pinned' : 'all'))}
+          className={`flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold ${
+            noteFilter === 'pinned'
+              ? 'bg-amber-500 text-slate-950'
+              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+          }`}
+        >
+          <Pin className="h-3.5 w-3.5" />
+          Pin
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+        {filteredSessions.length === 0 ? (
+          <p className="py-8 text-center text-xs text-slate-500">No matching notes.</p>
+        ) : (
+          filteredSessions.map((s) => {
+            const pending = s.entries.filter((e) => e.sync_status !== 'synced').length;
+            const isActive = s.session_id === activeSession?.session_id;
+            return (
+              <div
+                key={s.session_id}
+                onClick={() => handleSelectSession(s)}
+                className={`cursor-pointer rounded-2xl border p-2.5 transition ${
+                  isActive
+                    ? 'border-amber-500 bg-amber-500/10'
+                    : 'border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1">
+                    {s.pinned && <Pin className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                    <span className="truncate text-xs font-bold">{s.title}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500">
+                      {s.entries.length}
+                      {pending > 0 ? ` · ${pending}p` : ''}
+                    </span>
+                    {sessions.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteSession(s.session_id, e)}
+                        className="rounded-lg p-1 text-slate-400 hover:text-rose-500"
+                        title="Delete note"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {s.tags && s.tags.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {s.tags.map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="flex h-full overflow-hidden bg-slate-50 pt-[env(safe-area-inset-top)] text-slate-900 dark:bg-slate-950 dark:text-slate-50">
+      {/* Persistent Left Sidebar when screen width >= 640px (Landscape phone / Tablet) */}
+      <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900 sm:flex lg:w-72">
+        {renderNotesSidebarBody(false)}
+      </aside>
+
+      {/* Main Note Area */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {/* Top Header (non-sticky flex child so Android keyboard never overlaps or hides title) */}
+      <header className="shrink-0 border-b border-slate-200 bg-white px-3 py-2 shadow-2xs dark:border-slate-800 dark:bg-slate-900 sm:py-1.5">
+        <div className="mx-auto flex max-w-2xl flex-col gap-1.5">
+          {/* Row 1: Notes Drawer (portrait only < 640px), Title input, Pin, Tags, Settings */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowSessionList(true)}
+              className="flex shrink-0 items-center gap-1.5 rounded-xl bg-slate-200 px-2.5 py-2 text-xs font-bold text-slate-800 dark:bg-slate-800 dark:text-slate-200 sm:hidden"
+              title="All Notes"
+            >
+              <BookOpen className="h-4 w-4 text-amber-500" />
+              <span>Notes ({sessions.length})</span>
+            </button>
+
+            <input
+              type="text"
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={handleTitleBlur}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              }}
+              placeholder="Note Title..."
+              className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-50"
+            />
+
+            <button
+              type="button"
+              onClick={handleTogglePin}
+              className={`shrink-0 rounded-xl p-2 transition ${
+                activeSession?.pinned
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+              title={activeSession?.pinned ? 'Unpin note' : 'Pin note'}
+            >
+              <Pin className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowTagPicker((v) => !v)}
+              className={`shrink-0 rounded-xl p-2 transition ${
+                showTagPicker
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+              title="Manage Tags"
+            >
+              <Tag className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="shrink-0 rounded-xl bg-slate-200 p-2 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              title="Settings"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Tag Pills Row */}
+          {((activeSession?.tags && activeSession.tags.length > 0) || showTagPicker) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(activeSession?.tags || []).map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => handleToggleTag(tag)}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-bold text-amber-600 dark:text-amber-400"
+                  title="Tap to remove tag"
+                >
+                  #{tag}
+                  <X className="h-3 w-3" />
+                </button>
+              ))}
+
+              {showTagPicker && (
+                <>
+                  {PRESET_TAGS.filter((t) => !(activeSession?.tags || []).includes(t)).map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => handleToggleTag(tag)}
+                      className="rounded-full border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-amber-500 dark:border-slate-700 dark:text-slate-400"
+                    >
+                      + {tag}
+                    </button>
+                  ))}
+                  <form onSubmit={handleAddCustomTag} className="inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={customTagInput}
+                      onChange={(e) => setCustomTagInput(e.target.value)}
+                      placeholder="Custom tag..."
+                      className="w-24 rounded-full border border-slate-300 bg-transparent px-2.5 py-0.5 text-[11px] focus:border-amber-500 focus:outline-none dark:border-slate-700"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded-full bg-slate-200 p-1 text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
+                  </form>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Row 2: Sync Status Badge + Google Sign-In + Sync Now */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {syncState === 'offline' && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-200 px-2.5 py-1 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  <CloudOff className="h-3.5 w-3.5" />
+                  Offline
+                </span>
+              )}
+              {syncState === 'pending' && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-2.5 py-1 text-xs font-bold text-amber-600 dark:text-amber-400">
+                  <Cloud className="h-3.5 w-3.5" />
+                  Pending ({pendingCount})
+                </span>
+              )}
+              {syncState === 'syncing' && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/20 px-2.5 py-1 text-xs font-bold text-sky-600 dark:text-sky-400">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  {syncMessage || 'Syncing...'}
+                </span>
+              )}
+              {syncState === 'synced' && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Synced
+                </span>
+              )}
+              {syncState === 'error' && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-2.5 py-1 text-xs font-bold text-rose-500">
+                  Sync Error
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {!isSignedIn && (
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  Google Sign-In
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSyncNow}
+                disabled={isSyncing || !isOnline}
+                className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-sm disabled:opacity-50 active:scale-95"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                Sync Now
+              </button>
+            </div>
+          </div>
+
+          {syncError && (
+            <div className="flex items-center justify-between rounded-xl bg-rose-500/15 px-3 py-1.5 text-xs text-rose-500">
+              <span>{syncError}</span>
+              <button type="button" onClick={() => setSyncError(null)}>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Main Chronological Timeline */}
+      <main className="mx-auto min-h-0 w-full max-w-2xl flex-1 overflow-y-auto px-3 py-4">
+        {activeSession && (
+          <div className="mb-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span className="truncate font-mono">{activeSession.folder_name}</span>
+            <span className="shrink-0">{activeSession.entries.length} items</span>
+          </div>
+        )}
+
+        {!activeSession || activeSession.entries.length === 0 ? (
+          <div className="mt-12 rounded-3xl border border-dashed border-slate-300 bg-white/60 p-8 text-center dark:border-slate-800 dark:bg-slate-900/50">
+            <p className="text-base font-bold">Empty Notebook</p>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              Tap <strong>Sketch / Photo</strong> to capture &amp; annotate with your S Pen, or add
+              a <strong>Text Note</strong>.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {activeSession.entries.map((entry) => {
+              return (
+                <article
+                  key={entry.id}
+                  className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-100 px-3.5 py-2 dark:border-slate-800/80">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
+                        {entry.timestamp}
+                      </span>
+                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        {entry.id}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`mr-1 text-[11px] font-semibold ${
+                          entry.sync_status === 'synced'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {entry.sync_status === 'synced' ? 'Synced' : 'Pending'}
+                      </span>
+                      {entry.type !== 'table_note' && (
+                        <button
+                          type="button"
+                          onClick={() => startEditEntry(entry)}
+                          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-amber-500 dark:hover:bg-slate-800"
+                          title="Edit note"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteEntry(entry.id)}
+                        className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-slate-800"
+                        title="Delete entry"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {entry.type === 'image_note' ? (
+                    <div>
+                      {imageUrls[entry.image_file] ? (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxUrl(imageUrls[entry.image_file])}
+                          className="block w-full bg-slate-100 dark:bg-slate-950"
+                        >
+                          <img
+                            src={imageUrls[entry.image_file]}
+                            alt={entry.caption || entry.image_file}
+                            className="max-h-72 w-full object-contain"
+                          />
+                        </button>
+                      ) : (
+                        <div className="flex h-36 items-center justify-center bg-slate-100 text-xs text-slate-500 dark:bg-slate-950">
+                          Loading {entry.image_file}...
+                        </div>
+                      )}
+                      {entry.caption && (
+                        <p className="px-3.5 py-2.5 text-sm font-medium leading-relaxed">
+                          {entry.caption}
+                        </p>
+                      )}
+                    </div>
+                  ) : entry.type === 'table_note' ? (
+                    <div className="p-3">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold">{entry.title}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const cols = entry.rows[0]?.length || 2;
+                              await updateTableNoteEntry(
+                                activeSession.session_id,
+                                entry.id,
+                                entry.title,
+                                [...entry.rows, Array(cols).fill('')]
+                              );
+                              await loadSessions();
+                            }}
+                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          >
+                            +Row
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await updateTableNoteEntry(
+                                activeSession.session_id,
+                                entry.id,
+                                entry.title,
+                                entry.rows.map((r, i) => [
+                                  ...r,
+                                  i === 0 ? `Col ${r.length + 1}` : '',
+                                ])
+                              );
+                              await loadSessions();
+                            }}
+                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          >
+                            +Col
+                          </button>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
+                        <table className="w-full border-collapse text-xs">
+                          <tbody>
+                            {entry.rows.map((row, rIdx) => (
+                              <tr
+                                key={rIdx}
+                                className={
+                                  rIdx === 0 ? 'bg-amber-50 font-bold dark:bg-amber-500/15' : ''
+                                }
+                              >
+                                {row.map((cell, cIdx) => (
+                                  <td
+                                    key={cIdx}
+                                    className="min-w-[110px] max-w-[260px] border border-slate-200 p-0 align-top dark:border-slate-700"
+                                  >
+                                    <AutoGrowCell
+                                      value={cell}
+                                      onBlurCommit={async (nextVal) => {
+                                        const nextRows = entry.rows.map((r, ri) =>
+                                          ri === rIdx
+                                            ? r.map((c, ci) => (ci === cIdx ? nextVal : c))
+                                            : r
+                                        );
+                                        await updateTableNoteEntry(
+                                          activeSession.session_id,
+                                          entry.id,
+                                          entry.title,
+                                          nextRows
+                                        );
+                                        await loadSessions();
+                                      }}
+                                    />
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="whitespace-pre-wrap px-3.5 py-3 text-sm leading-relaxed">
+                      {entry.content}
+                    </p>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </main>
+
+      {/* Bottom Thumb-Friendly Action Bar */}
+      <footer className="shrink-0 border-t border-slate-200 bg-white px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] dark:border-slate-800 dark:bg-slate-900 sm:py-1.5">
+        <div className="mx-auto max-w-2xl">
+          <div className="grid grid-cols-5 gap-1.5">
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handlePhotoSelected}
+              className="hidden"
+            />
+            <input
+              ref={galleryInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handlePhotoSelected}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => cameraInputRef.current?.click()}
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-amber-500 py-2.5 text-[11px] font-extrabold text-slate-950 shadow-md shadow-amber-500/20 active:scale-[0.98]"
+            >
+              <Camera className="h-4 w-4" />
+              Camera
+            </button>
+
+            <button
+              type="button"
+              onClick={() => galleryInputRef.current?.click()}
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-amber-500/40 bg-amber-500/15 py-2.5 text-[11px] font-bold text-amber-700 active:scale-[0.98] dark:text-amber-400"
+            >
+              <ImagePlus className="h-4 w-4" />
+              Image
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowTableModal(true)}
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-emerald-500/40 bg-emerald-500/15 py-2.5 text-[11px] font-bold text-emerald-700 active:scale-[0.98] dark:text-emerald-400"
+            >
+              <Table2 className="h-4 w-4" />
+              Table
+            </button>
+
+            <button
+              type="button"
+              onClick={handleStartVoiceNote}
+              disabled={voiceListening}
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-blue-600 py-2.5 text-[11px] font-extrabold text-white shadow-md shadow-blue-600/20 active:scale-[0.98] disabled:opacity-60"
+            >
+              <Mic className={`h-4 w-4 ${voiceListening ? 'animate-pulse' : ''}`} />
+              {voiceListening ? 'Listening' : 'Voice'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowTextComposer(true)}
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-slate-300 bg-slate-100 py-2.5 text-[11px] font-bold text-slate-800 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            >
+              <MessageSquarePlus className="h-4 w-4" />
+              Text
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      {/* Elevated Quick Text / Voice Note Modal (anchored high at top so keyboard never covers text) */}
+      {showTextComposer && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-3 pt-4 backdrop-blur-xs sm:items-center sm:pt-4">
+          <form
+            onSubmit={handleAddTextNote}
+            className="w-full max-w-lg space-y-2.5 rounded-2xl border border-slate-200 bg-white p-4 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold">New Text / Voice Note</h3>
+              <button
+                type="button"
+                onClick={() => setShowTextComposer(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              rows={4}
+              autoFocus
+              value={textNoteInput}
+              onChange={(e) => setTextNoteInput(e.target.value)}
+              placeholder="Nhập hoặc bấm Micro để nói ghi chú..."
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <VoiceInputButton
+                showLangToggle
+                label="Nói thêm"
+                onTranscript={(spoken) =>
+                  setTextNoteInput((prev) =>
+                    prev.trim() ? `${prev.trim()} ${spoken}` : spoken
+                  )
+                }
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTextComposer(false)}
+                  className="rounded-xl bg-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!textNoteInput.trim()}
+                  className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-40"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Save Note
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Elevated Edit Entry Modal (anchored high at top so keyboard never covers text) */}
+      {editingEntryId && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-3 pt-4 backdrop-blur-xs sm:items-center sm:pt-4">
+          <div className="w-full max-w-lg space-y-2.5 rounded-2xl border border-slate-200 bg-white p-4 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold">Edit Note</h3>
+              <button
+                type="button"
+                onClick={() => setEditingEntryId(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              rows={4}
+              autoFocus
+              value={editingEntryText}
+              onChange={(e) => setEditingEntryText(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <VoiceInputButton
+                showLangToggle
+                label="Nói thêm"
+                onTranscript={(spoken) =>
+                  setEditingEntryText((prev) =>
+                    prev.trim() ? `${prev.trim()} ${spoken}` : spoken
+                  )
+                }
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingEntryId(null)}
+                  className="rounded-xl bg-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={saveEditEntry}
+                  className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* S Pen Full-Screen Annotator Modal */}
+      {pendingPhoto && (
+        <AnnotatorModal
+          imageFile={pendingPhoto}
+          onCancel={() => setPendingPhoto(null)}
+          onSave={handleSaveAnnotation}
+        />
+      )}
+
+      {/* Notes Manager Drawer (portrait / narrow screens < 640px only — immune to keyboard height shrink) */}
+      {showSessionList && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-2 pt-4 backdrop-blur-xs sm:hidden">
+          <div className="flex max-h-full w-full max-w-md flex-col rounded-3xl border border-slate-200 bg-white p-4 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+            {renderNotesSidebarBody(true)}
+          </div>
+        </div>
+      )}
+
+      {/* Excel / Standard Table Modal */}
+      {showTableModal && activeSession && (
+        <TableNoteModal
+          onCancel={() => setShowTableModal(false)}
+          onSave={async (title, rows) => {
+            await addTableNote(activeSession.session_id, title, rows);
+            setShowTableModal(false);
+            await loadSessions();
+          }}
+        />
+      )}
+
+      {/* Settings Modal */}
+      {showSettings && (
+        <SettingsModal
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {/* Image Lightbox */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+        >
+          <img
+            src={lightboxUrl}
+            alt="Annotated preview"
+            className="max-h-full max-w-full rounded-xl bg-white object-contain p-1 shadow-2xl"
+          />
+        </div>
+      )}
+      </div>
+    </div>
+  );
+}
+
+export default App;

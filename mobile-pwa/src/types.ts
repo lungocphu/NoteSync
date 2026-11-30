@@ -1,0 +1,56 @@
+export type SyncStatus = 'pending' | 'synced';
+
+export interface ImageNoteEntry {
+  id: string;
+  timestamp: string;
+  type: 'image_note';
+  image_file: string;
+  caption: string;
+  sync_status: SyncStatus;
+}
+
+export interface TextNoteEntry {
+  id: string;
+  timestamp: string;
+  type: 'text_note';
+  content: string;
+  sync_status: SyncStatus;
+}
+
+export interface TableNoteEntry {
+  id: string;
+  timestamp: string;
+  type: 'table_note';
+  title: string;
+  rows: string[][];
+  sync_status: SyncStatus;
+}
+
+export type SessionEntry = ImageNoteEntry | TextNoteEntry | TableNoteEntry;
+
+export interface SessionJson {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  tags?: string[];
+  pinned?: boolean;
+  entries: SessionEntry[];
+}
+
+export interface LocalSession extends SessionJson {
+  folder_name: string;
+  drive_folder_id?: string;
+  drive_json_file_id?: string;
+}
+
+export interface LocalImageBlob {
+  key: string; // `${session_id}::${image_file}`
+  session_id: string;
+  image_file: string;
+  blob: Blob;
+  sync_status: SyncStatus;
+  drive_file_id?: string;
+}
+
+export type GlobalSyncState = 'offline' | 'pending' | 'syncing' | 'synced' | 'error';

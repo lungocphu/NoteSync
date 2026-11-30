@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bgLight" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EFF6FF"/>
+    </linearGradient>
+    <linearGradient id="pageGrad" x1="112" y1="80" x2="360" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <linearGradient id="penGrad" x1="260" y1="150" x2="430" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Clean Light Rounded App Background -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bgLight)" stroke="#CBD5E1" stroke-width="8"/>
+
+  <!-- Soft Notebook Drop Shadow -->
+  <rect x="118" y="90" width="246" height="344" rx="28" fill="#94A3B8" opacity="0.28"/>
+
+  <!-- Notebook Cover / Paper -->
+  <rect x="112" y="80" width="246" height="344" rx="28" fill="url(#pageGrad)" stroke="#CBD5E1" stroke-width="5"/>
+
+  <!-- Notebook Spine (Warm Amber) -->
+  <path d="M112 108C112 92.536 124.536 80 140 80H162V424H140C124.536 424 112 411.464 112 396V108Z" fill="#F59E0B"/>
+
+  <!-- Spiral Rings (Slate Gray) -->
+  <rect x="92" y="128" width="40" height="16" rx="8" fill="#64748B"/>
+  <rect x="92" y="184" width="40" height="16" rx="8" fill="#64748B"/>
+  <rect x="92" y="240" width="40" height="16" rx="8" fill="#64748B"/>
+  <rect x="92" y="296" width="40" height="16" rx="8" fill="#64748B"/>
+  <rect x="92" y="352" width="40" height="16" rx="8" fill="#64748B"/>
+
+  <!-- Ruled Lines on Notebook Page -->
+  <rect x="188" y="142" width="134" height="14" rx="7" fill="#3B82F6" opacity="0.75"/>
+  <rect x="188" y="188" width="112" height="14" rx="7" fill="#CBD5E1"/>
+  <rect x="188" y="234" width="124" height="14" rx="7" fill="#CBD5E1"/>
+  <rect x="188" y="280" width="90" height="14" rx="7" fill="#CBD5E1"/>
+  <rect x="188" y="326" width="70" height="14" rx="7" fill="#CBD5E1"/>
+
+  <!-- Pen Soft Shadow -->
+  <path d="M396 154L436 194L290 340L236 354L250 300L396 154Z" fill="#64748B" opacity="0.22" transform="translate(6, 10)"/>
+
+  <!-- Pen Body -->
+  <path d="M388 148L428 188L286 330L246 290L388 148Z" fill="url(#penGrad)" stroke="#334155" stroke-width="5" stroke-linejoin="round"/>
+  <!-- Pen Cap / Eraser Top -->
+  <path d="M402 134C410 126 423 126 431 134L442 145C450 153 450 166 442 174L428 188L388 148L402 134Z" fill="#F87171" stroke="#334155" stroke-width="5" stroke-linejoin="round"/>
+  <!-- Pen Tip -->
+  <path d="M246 290L286 330L230 346L246 290Z" fill="#FEF3C7" stroke="#334155" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M236 326L250 340L228 348L236 326Z" fill="#334155"/>
+</svg>

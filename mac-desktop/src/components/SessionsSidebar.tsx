@@ -1,0 +1,266 @@
+import React, { useMemo, useState } from 'react';
+import { Cloud, FolderOpen, Pin, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { useAppStore } from '../store/useAppStore';
+import { syncDesktopWithGoogleDrive } from '../services/driveSyncDesktop';
+
+export const SessionsSidebar: React.FC = () => {
+  const {
+    watchFolder,
+    sessions,
+    searchQuery,
+    filterMode,
+    selectedTag,
+    selectedSessionPath,
+    lastUpdatedAt,
+    setSearchQuery,
+    setFilterMode,
+    setSelectedTag,
+    pickWatchFolder,
+    refreshSessions,
+    selectSession,
+    createNoteSession,
+    deleteNoteSession,
+  } = useAppStore();
+
+  const [driveSyncing, setDriveSyncing] = useState(false);
+  const [driveStatus, setDriveStatus] = useState<string | null>(null);
+
+  const handleDriveSync = async () => {
+    if (!watchFolder || driveSyncing) return;
+    setDriveSyncing(true);
+    setDriveStatus('Syncing...');
+    try {
+      const res = await syncDesktopWithGoogleDrive(watchFolder, sessions, (msg) =>
+        setDriveStatus(msg)
+      );
+      await refreshSessions();
+      setDriveStatus(`Synced (${res.pulled}↓ / ${res.pushed}↑)`);
+      setTimeout(() => setDriveStatus(null), 4000);
+    } catch (err) {
+      setDriveStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDriveSyncing(false);
+    }
+  };
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sessions) {
+      for (const t of s.tags || []) set.add(t);
+    }
+    return Array.from(set).sort();
+  }, [sessions]);
+
+  const filtered = sessions.filter((s) => {
+    if (filterMode === 'pinned' && !s.pinned) return false;
+    if (selectedTag && !(s.tags || []).includes(selectedTag)) return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.title.toLowerCase().includes(q) ||
+      s.folder_name.toLowerCase().includes(q) ||
+      (s.tags || []).some((t) => t.toLowerCase().includes(q)) ||
+      s.created_at.toLowerCase().includes(q)
+    );
+  });
+
+  const handleNewNote = () => {
+    const num = sessions.length + 1;
+    void createNoteSession(`Note ${num}`, selectedTag ? [selectedTag] : []);
+  };
+
+  return (
+    <aside className="flex w-[248px] shrink-0 flex-col border-r border-slate-200 bg-slate-50 text-slate-800">
+      {/* Watch Folder & New Note Header */}
+      <div className="border-b border-slate-200 bg-white p-3">
+        <div className="mb-2 flex items-center justify-between">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Notebooks
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleNewNote}
+              disabled={!watchFolder}
+              className="flex items-center gap-1 rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-white shadow-2xs hover:bg-amber-600 disabled:opacity-40"
+              title="Create new note"
+            >
+              <Plus className="h-3 w-3" />
+              New
+            </button>
+            <button
+              type="button"
+              onClick={() => refreshSessions()}
+              disabled={!watchFolder}
+              className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
+              title="Refresh notes"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => pickWatchFolder()}
+          className="flex w-full items-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:border-amber-500 hover:bg-white"
+        >
+          <FolderOpen className="h-4 w-4 shrink-0 text-amber-500" />
+          <span className="truncate">
+            {watchFolder ? watchFolder.split('/').slice(-2).join('/') : 'Select Notes Folder'}
+          </span>
+        </button>
+
+        <div className="mt-2 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleDriveSync}
+            disabled={!watchFolder || driveSyncing}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-700 hover:bg-sky-100 disabled:opacity-40"
+            title="Sync 2-way with Google Drive (/NoteSync)"
+          >
+            <Cloud className={`h-3.5 w-3.5 ${driveSyncing ? 'animate-pulse' : ''}`} />
+            {driveSyncing ? 'Syncing...' : 'Sync Google Drive'}
+          </button>
+        </div>
+
+        {driveStatus ? (
+          <div className="mt-1.5 truncate text-[10px] font-medium text-sky-600" title={driveStatus}>
+            {driveStatus}
+          </div>
+        ) : (
+          watchFolder && (
+            <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-emerald-600">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              <span>Local{lastUpdatedAt ? ` · ${lastUpdatedAt}` : ''}</span>
+            </div>
+          )
+        )}
+      </div>
+
+      {/* Search & Filter */}
+      <div className="space-y-2 border-b border-slate-200 p-2.5">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search notes or tags..."
+            className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setFilterMode('all')}
+            className={`flex-1 rounded-md py-1 text-[11px] font-semibold ${
+              filterMode === 'all'
+                ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
+                : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            All ({sessions.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterMode('pinned')}
+            className={`flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11px] font-semibold ${
+              filterMode === 'pinned'
+                ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
+                : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Pin className="h-3 w-3" />
+            Pinned
+          </button>
+        </div>
+
+        {allTags.length > 0 && (
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {allTags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                  selectedTag === tag
+                    ? 'bg-amber-500 text-white'
+                    : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
+                }`}
+              >
+                #{tag}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Notes List */}
+      <div className="flex-1 space-y-1 overflow-y-auto p-2">
+        {!watchFolder ? (
+          <p className="p-3 text-center text-xs text-slate-500">
+            Select your <code className="text-slate-700">~/NoteSync</code> folder to manage notes.
+          </p>
+        ) : filtered.length === 0 ? (
+          <p className="p-3 text-center text-xs text-slate-500">No notes found.</p>
+        ) : (
+          filtered.map((s) => {
+            const active = s.session_path === selectedSessionPath;
+            const dateLabel = s.created_at.slice(0, 16).replace('T', ' ');
+            return (
+              <div
+                key={s.session_path}
+                onClick={() => selectSession(s.session_path)}
+                className={`group cursor-pointer rounded-xl px-2.5 py-2 text-left transition ${
+                  active
+                    ? 'bg-amber-50 text-amber-950 ring-1 ring-amber-400'
+                    : 'text-slate-700 hover:bg-white'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1">
+                    {s.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}
+                    <span className="truncate text-xs font-bold">{s.title}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void deleteNoteSession(s.session_path);
+                    }}
+                    className="hidden rounded p-0.5 text-slate-400 hover:text-rose-500 group-hover:block"
+                    title="Delete note"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+
+                {s.tags && s.tags.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {s.tags.map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded bg-amber-100/80 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800"
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
+                  <span>{dateLabel}</span>
+                  <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-slate-700">
+                    {s.entry_count}
+                  </span>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+};
