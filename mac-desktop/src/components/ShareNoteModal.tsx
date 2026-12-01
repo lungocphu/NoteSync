@@ -26,6 +26,7 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
   const [includeImages, setIncludeImages] = useState(true);
   const [shareUrl, setShareUrl] = useState('');
   const [building, setBuilding] = useState(true);
+  const [buildError, setBuildError] = useState<string | null>(null);
   const [copied, setCopied] = useState<'url' | 'gist' | null>(null);
   const [gistInput, setGistInput] = useState('');
 
@@ -35,11 +36,15 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
       if (e.type === 'image_note') {
         let imageDataUrl: string | undefined;
         if ((includeImages || withFullImages) && e.image_path) {
-          const rawDataUrl = imageCache[e.image_path] || (await getImageBase64(e.image_path));
-          if (rawDataUrl) {
-            imageDataUrl = withFullImages
-              ? rawDataUrl
-              : await compressImageDataUrlForShare(rawDataUrl, 560, 0.58);
+          try {
+            const rawDataUrl = imageCache[e.image_path] || (await getImageBase64(e.image_path));
+            if (rawDataUrl) {
+              imageDataUrl = withFullImages
+                ? rawDataUrl
+                : await compressImageDataUrlForShare(rawDataUrl, 560, 0.58);
+            }
+          } catch {
+            // Skip unreadable image rather than failing the whole share link
           }
         }
         entries.push({
@@ -78,12 +83,17 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
   useEffect(() => {
     let cancelled = false;
     setBuilding(true);
+    setBuildError(null);
     const run = async () => {
       try {
         const payload = await buildPayload(false);
         const encoded = await compressAndEncodeSharePayload(payload);
         if (!cancelled) {
           setShareUrl(`${PUBLIC_WEB_SHARE_BASE}#share=${encoded}`);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setBuildError(err instanceof Error ? err.message : 'Failed to generate link');
         }
       } finally {
         if (!cancelled) setBuilding(false);
@@ -153,7 +163,7 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
               <input
                 type="text"
                 readOnly
-                value={building ? 'Generating link...' : shareUrl}
+                value={building ? 'Generating link...' : buildError ? `Error: ${buildError}` : shareUrl}
                 className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
               />
               <button

@@ -30,11 +30,15 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
       if (e.type === 'image_note') {
         let imageDataUrl: string | undefined;
         if ((includeImages || withFullImages) && e.image_file) {
-          const img = await db.images.get(`${session.session_id}::${e.image_file}`);
-          if (img?.blob) {
-            imageDataUrl = withFullImages
-              ? await blobToDataUrl(img.blob)
-              : await compressImageBlobForShare(img.blob, 560, 0.58);
+          try {
+            const img = await db.images.get(`${session.session_id}::${e.image_file}`);
+            if (img?.blob) {
+              imageDataUrl = withFullImages
+                ? await blobToDataUrl(img.blob)
+                : await compressImageBlobForShare(img.blob, 560, 0.58);
+            }
+          } catch {
+            // Skip unreadable image rather than failing the whole share link
           }
         }
         entries.push({

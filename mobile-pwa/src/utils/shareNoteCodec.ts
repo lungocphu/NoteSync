@@ -46,12 +46,14 @@ export async function compressAndEncodeSharePayload(
   const rawBytes = new TextEncoder().encode(json);
 
   if (typeof CompressionStream !== 'undefined') {
-    const cs = new CompressionStream('deflate-raw');
-    const writer = cs.writable.getWriter();
-    await writer.write(rawBytes);
-    await writer.close();
-    const compressed = new Uint8Array(await new Response(cs.readable).arrayBuffer());
-    return `z:${bytesToBase64Url(compressed)}`;
+    try {
+      const cs = new CompressionStream('deflate-raw');
+      const compressedStream = new Blob([rawBytes]).stream().pipeThrough(cs);
+      const compressed = new Uint8Array(await new Response(compressedStream).arrayBuffer());
+      return `z:${bytesToBase64Url(compressed)}`;
+    } catch {
+      // Fallback to raw base64url if deflate-raw is unsupported or fails
+    }
   }
 
   return `r:${bytesToBase64Url(rawBytes)}`;
