@@ -47,13 +47,17 @@ import { VoiceInputButton } from './components/VoiceInputButton';
 import { AutoGrowCell } from './components/AutoGrowCell';
 import { dictateSpeech, getSavedVoiceLang } from './services/voiceInput';
 import {
+  hasStoredGoogleAuth,
   hasValidAccessToken,
+  OfflineError,
   requestGoogleAccessToken,
+  SyncCancelledError,
   syncSessionToDrive,
 } from './services/driveSync';
 
 const ACTIVE_SESSION_KEY = 'linelog_active_session_id';
 const PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
+const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
 
 export function App() {
   const [sessions, setSessions] = useState<LocalSession[]>([]);
@@ -124,22 +128,69 @@ export function App() {
 
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryAttemptRef = useRef<number>(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     localStorage.setItem('linelog_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  const runSyncRef = useRef<(session: LocalSession, interactiveAuth: boolean) => Promise<void>>(
+    async () => {}
+  );
+
+  const scheduleRetry = useCallback(() => {
+    if (!hasStoredGoogleAuth()) return;
+    clearRetryTimer();
+    const delay =
+      RETRY_DELAYS_MS[Math.min(retryAttemptRef.current, RETRY_DELAYS_MS.length - 1)];
+    retryAttemptRef.current += 1;
+    retryTimerRef.current = window.setTimeout(async () => {
+      retryTimerRef.current = null;
+      const all = await db.sessions.toArray();
+      const pendingSession = all.find(
+        (s) => !s.drive_json_file_id || s.entries.some((e) => e.sync_status !== 'synced')
+      );
+      if (pendingSession) {
+        void runSyncRef.current(pendingSession, false);
+      }
+    }, delay);
+  }, [clearRetryTimer]);
+
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = async () => {
+      setIsOnline(true);
+      setSyncError(null);
+      retryAttemptRef.current = 0;
+      clearRetryTimer();
+      if (hasStoredGoogleAuth()) {
+        const all = await db.sessions.toArray();
+        const pendingSession = all.find(
+          (s) => !s.drive_json_file_id || s.entries.some((e) => e.sync_status !== 'synced')
+        );
+        if (pendingSession) {
+          void runSyncRef.current(pendingSession, false);
+        }
+      }
+    };
     const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      clearRetryTimer();
     };
-  }, []);
+  }, [clearRetryTimer]);
 
   const loadSessions = useCallback(async () => {
     const all = await db.sessions.orderBy('updated_at').reverse().toArray();
@@ -367,21 +418,58 @@ export function App() {
     }
   };
 
+  const runSync = useCallback(
+    async (targetSession: LocalSession, interactiveAuth: boolean) => {
+      if (isSyncing) return;
+      clearRetryTimer();
+      const controller = new AbortController();
+      syncAbortRef.current = controller;
+      setSyncError(null);
+      setIsSyncing(true);
+      try {
+        await syncSessionToDrive(
+          targetSession,
+          (msg) => setSyncMessage(msg),
+          controller.signal,
+          { interactiveAuth }
+        );
+        retryAttemptRef.current = 0;
+        setIsOnline(true);
+        setIsSignedIn(true);
+        setSyncMessage(null);
+        await loadSessions();
+      } catch (err) {
+        setSyncMessage(null);
+        if (err instanceof SyncCancelledError) {
+          setSyncError(null);
+        } else {
+          if (err instanceof OfflineError) {
+            setIsOnline(false);
+          }
+          setSyncError(err instanceof Error ? err.message : 'Sync failed');
+          scheduleRetry();
+        }
+      } finally {
+        if (syncAbortRef.current === controller) {
+          syncAbortRef.current = null;
+        }
+        setIsSyncing(false);
+      }
+    },
+    [clearRetryTimer, isSyncing, loadSessions, scheduleRetry]
+  );
+
+  useEffect(() => {
+    runSyncRef.current = runSync;
+  }, [runSync]);
+
   const handleSyncNow = async () => {
     if (!activeSession || isSyncing) return;
-    setSyncError(null);
-    setIsSyncing(true);
-    try {
-      await syncSessionToDrive(activeSession, (msg) => setSyncMessage(msg));
-      setIsSignedIn(true);
-      setSyncMessage(null);
-      await loadSessions();
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Sync failed');
-      setSyncMessage(null);
-    } finally {
-      setIsSyncing(false);
-    }
+    await runSync(activeSession, true);
+  };
+
+  const handleCancelSync = () => {
+    syncAbortRef.current?.abort();
   };
 
   const renderNotesSidebarBody = (showCloseButton: boolean) => (
@@ -684,15 +772,25 @@ export function App() {
                   Google Sign-In
                 </button>
               )}
-              <button
-                type="button"
-                onClick={handleSyncNow}
-                disabled={isSyncing || !isOnline}
-                className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-sm disabled:opacity-50 active:scale-95"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                Sync Now
-              </button>
+              {isSyncing ? (
+                <button
+                  type="button"
+                  onClick={handleCancelSync}
+                  className="flex items-center gap-1.5 rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-bold text-white shadow-sm active:scale-95"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSyncNow}
+                  className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-sm active:scale-95"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Sync Now
+                </button>
+              )}
             </div>
           </div>
 

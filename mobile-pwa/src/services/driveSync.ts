@@ -13,6 +13,84 @@ const IOS_CLIENT_ID_STORAGE_KEY = 'linelog_google_ios_client_id';
 const REFRESH_TOKEN_KEY = 'linelog_google_refresh_token';
 const ANDROID_REDIRECT_URI = 'com.notesync.mobile:/oauth2redirect';
 
+const PROBE_TIMEOUT_MS = 3_000;
+const TOKEN_REFRESH_TIMEOUT_MS = 8_000;
+const DRIVE_JSON_TIMEOUT_MS = 15_000;
+const DRIVE_UPLOAD_TIMEOUT_MS = 60_000;
+
+export class SyncCancelledError extends Error {
+  constructor(message = 'Sync cancelled') {
+    super(message);
+    this.name = 'SyncCancelledError';
+  }
+}
+
+export class OfflineError extends Error {
+  constructor(message = 'Offline — saved locally, will sync later') {
+    super(message);
+    this.name = 'OfflineError';
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw new SyncCancelledError();
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(new SyncCancelledError());
+  };
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('TIMEOUT'));
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (externalSignal?.aborted || err instanceof SyncCancelledError) {
+      throw new SyncCancelledError();
+    }
+    if (timedOut) {
+      throw new Error('Sync timed out — will retry later');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export async function probeNetworkConnectivity(signal?: AbortSignal): Promise<void> {
+  if (!navigator.onLine) {
+    throw new OfflineError();
+  }
+  try {
+    // Lightweight probe to Google Drive API; any HTTP response (even 401) proves connectivity
+    await fetchWithTimeout(
+      `${DRIVE_API}/about?fields=user`,
+      { method: 'GET', cache: 'no-store' },
+      PROBE_TIMEOUT_MS,
+      signal
+    );
+  } catch (err) {
+    if (err instanceof SyncCancelledError) {
+      throw err;
+    }
+    throw new OfflineError();
+  }
+}
+
 function getNativeRedirectUri(clientId: string): string {
   if (Capacitor.getPlatform() === 'ios') {
     const prefix = clientId.replace(/\.apps\.googleusercontent\.com$/i, '');
@@ -95,6 +173,10 @@ export function hasValidAccessToken(): boolean {
   return Boolean(cachedAccessToken && Date.now() < tokenExpiresAt - 30_000);
 }
 
+export function hasStoredGoogleAuth(): boolean {
+  return hasValidAccessToken() || Boolean(localStorage.getItem(REFRESH_TOKEN_KEY));
+}
+
 export function signOutGoogle(): void {
   if (cachedAccessToken && window.google?.accounts?.oauth2) {
     window.google.accounts.oauth2.revoke(cachedAccessToken, () => {});
@@ -122,7 +204,10 @@ async function generatePkcePair(): Promise<{ verifier: string; challenge: string
   return { verifier, challenge };
 }
 
-async function refreshNativeAccessToken(androidClientId: string): Promise<string | null> {
+async function refreshNativeAccessToken(
+  androidClientId: string,
+  signal?: AbortSignal
+): Promise<string | null> {
   const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
   if (!refreshToken) return null;
   const body = new URLSearchParams({
@@ -130,11 +215,16 @@ async function refreshNativeAccessToken(androidClientId: string): Promise<string
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
   });
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
+  const res = await fetchWithTimeout(
+    'https://oauth2.googleapis.com/token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    TOKEN_REFRESH_TIMEOUT_MS,
+    signal
+  );
   if (!res.ok) {
     localStorage.removeItem(REFRESH_TOKEN_KEY);
     return null;
@@ -146,7 +236,7 @@ async function refreshNativeAccessToken(androidClientId: string): Promise<string
   return data.access_token;
 }
 
-async function requestNativeAndroidAccessToken(): Promise<string> {
+async function requestNativeAndroidAccessToken(signal?: AbortSignal): Promise<string> {
   const androidClientId = getGoogleAndroidClientId();
   if (!androidClientId) {
     throw new Error(
@@ -154,7 +244,7 @@ async function requestNativeAndroidAccessToken(): Promise<string> {
     );
   }
 
-  const refreshed = await refreshNativeAccessToken(androidClientId);
+  const refreshed = await refreshNativeAccessToken(androidClientId, signal);
   if (refreshed) return refreshed;
 
   const redirectUri = getNativeRedirectUri(androidClientId);
@@ -221,11 +311,16 @@ async function requestNativeAndroidAccessToken(): Promise<string> {
     redirect_uri: redirectUri,
   });
 
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: tokenBody.toString(),
-  });
+  const tokenRes = await fetchWithTimeout(
+    'https://oauth2.googleapis.com/token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: tokenBody.toString(),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
   const tokenData = (await tokenRes.json()) as TokenResponse;
   if (!tokenRes.ok || !tokenData.access_token) {
     throw new Error(tokenData.error_description || tokenData.error || 'Token exchange failed');
@@ -239,13 +334,19 @@ async function requestNativeAndroidAccessToken(): Promise<string> {
   return tokenData.access_token;
 }
 
-export function requestGoogleAccessToken(interactive = true): Promise<string> {
+export function requestGoogleAccessToken(
+  interactive = true,
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) {
+    return Promise.reject(new SyncCancelledError());
+  }
   if (hasValidAccessToken() && cachedAccessToken) {
     return Promise.resolve(cachedAccessToken);
   }
 
   if (Capacitor.isNativePlatform()) {
-    return requestNativeAndroidAccessToken();
+    return requestNativeAndroidAccessToken(signal);
   }
 
   const clientId = getGoogleClientId();
@@ -280,10 +381,16 @@ export function requestGoogleAccessToken(interactive = true): Promise<string> {
   });
 }
 
-async function driveFetch(url: string, token: string, init: RequestInit = {}): Promise<Response> {
+async function driveFetch(
+  url: string,
+  token: string,
+  init: RequestInit = {},
+  timeoutMs = DRIVE_JSON_TIMEOUT_MS,
+  signal?: AbortSignal
+): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetchWithTimeout(url, { ...init, headers }, timeoutMs, signal);
   if (res.status === 401) {
     cachedAccessToken = null;
     tokenExpiresAt = 0;
@@ -302,20 +409,26 @@ function escapeDriveQuery(value: string): string {
 async function findFolder(
   token: string,
   name: string,
-  parentId?: string
+  parentId?: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   const parentClause = parentId ? ` and '${escapeDriveQuery(parentId)}' in parents` : ` and 'root' in parents`;
   const q = `name = '${escapeDriveQuery(
     name
   )}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false${parentClause}`;
   const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`;
-  const res = await driveFetch(url, token);
+  const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
   return data.files?.[0]?.id ?? null;
 }
 
-async function ensureFolder(token: string, name: string, parentId?: string): Promise<string> {
-  const existing = await findFolder(token, name, parentId);
+async function ensureFolder(
+  token: string,
+  name: string,
+  parentId?: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const existing = await findFolder(token, name, parentId, signal);
   if (existing) return existing;
 
   const metadata: Record<string, unknown> = {
@@ -326,54 +439,73 @@ async function ensureFolder(token: string, name: string, parentId?: string): Pro
     metadata.parents = [parentId];
   }
 
-  const res = await driveFetch(`${DRIVE_API}/files?fields=id`, token, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(metadata),
-  });
+  const res = await driveFetch(
+    `${DRIVE_API}/files?fields=id`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(metadata),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
   const created = (await res.json()) as { id: string };
   return created.id;
 }
 
 async function listChildFolders(
   token: string,
-  parentId: string
+  parentId: string,
+  signal?: AbortSignal
 ): Promise<Array<{ id: string; name: string }>> {
   const q = `'${escapeDriveQuery(
     parentId
   )}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
   const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`;
-  const res = await driveFetch(url, token);
+  const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
   return data.files ?? [];
 }
 
 async function listFilesInFolder(
   token: string,
-  folderId: string
+  folderId: string,
+  signal?: AbortSignal
 ): Promise<Array<{ id: string; name: string }>> {
   const q = `'${escapeDriveQuery(folderId)}' in parents and trashed = false`;
   const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`;
-  const res = await driveFetch(url, token);
+  const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
   return data.files ?? [];
 }
 
-async function downloadFileBlob(token: string, fileId: string): Promise<Blob> {
-  const res = await driveFetch(`${DRIVE_API}/files/${fileId}?alt=media`, token);
+async function downloadFileBlob(
+  token: string,
+  fileId: string,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const res = await driveFetch(
+    `${DRIVE_API}/files/${fileId}?alt=media`,
+    token,
+    {},
+    DRIVE_UPLOAD_TIMEOUT_MS,
+    signal
+  );
   return res.blob();
 }
 
 async function findFileInFolder(
   token: string,
   fileName: string,
-  folderId: string
+  folderId: string,
+  signal?: AbortSignal
 ): Promise<string | null> {
   const q = `name = '${escapeDriveQuery(fileName)}' and '${escapeDriveQuery(
     folderId
   )}' in parents and trashed = false`;
   const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`;
-  const res = await driveFetch(url, token);
+  const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string }> };
   return data.files?.[0]?.id ?? null;
 }
@@ -386,7 +518,8 @@ async function uploadMultipartFile(
     blob: Blob;
     folderId: string;
     existingFileId?: string | null;
-  }
+  },
+  signal?: AbortSignal
 ): Promise<string> {
   const boundary = `-------linelog_${Date.now()}_${Math.random().toString(36).slice(2)}`;
   const metadata: Record<string, unknown> = {
@@ -413,105 +546,122 @@ async function uploadMultipartFile(
     ? `${DRIVE_UPLOAD_API}/files/${opts.existingFileId}?uploadType=multipart&fields=id`
     : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`;
 
-  const res = await driveFetch(url, token, {
-    method: opts.existingFileId ? 'PATCH' : 'POST',
-    body: multipartBody,
-  });
+  const res = await driveFetch(
+    url,
+    token,
+    {
+      method: opts.existingFileId ? 'PATCH' : 'POST',
+      body: multipartBody,
+    },
+    DRIVE_UPLOAD_TIMEOUT_MS,
+    signal
+  );
   const data = (await res.json()) as { id: string };
   return data.id;
 }
 
-export async function syncSessionToDrive(
+async function uploadSessionPending(
+  token: string,
+  noteSyncRootId: string,
   session: LocalSession,
-  onProgress?: (msg: string) => void
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal
 ): Promise<LocalSession> {
-  if (!navigator.onLine) {
-    throw new Error('Device is offline. Entries remain saved locally.');
-  }
-
-  const token = await requestGoogleAccessToken(true);
-
-  onProgress?.('Locating Google Drive /NoteSync...');
-  const noteSyncRootId = await ensureFolder(token, 'NoteSync');
   const hasPendingLocal =
     !session.drive_json_file_id || session.entries.some((e) => e.sync_status !== 'synced');
 
-  let syncedSession: LocalSession = session;
+  if (!hasPendingLocal) return session;
 
-  if (hasPendingLocal) {
-    const sessionFolderId =
-      session.drive_folder_id || (await ensureFolder(token, session.folder_name, noteSyncRootId));
+  const sessionFolderId =
+    session.drive_folder_id ||
+    (await ensureFolder(token, session.folder_name, noteSyncRootId, signal));
 
-    // Upload any unsynced image blobs
-    const updatedEntries = [...session.entries];
-    for (let i = 0; i < updatedEntries.length; i++) {
-      const entry = updatedEntries[i];
-      if (entry.type === 'image_note' && entry.sync_status !== 'synced') {
-        const imgKey = `${session.session_id}::${entry.image_file}`;
-        const imgRecord = await db.images.get(imgKey);
-        if (imgRecord) {
-          onProgress?.(`Uploading ${entry.image_file}...`);
-          const existingId =
-            imgRecord.drive_file_id ||
-            (await findFileInFolder(token, entry.image_file, sessionFolderId));
-          const fileId = await uploadMultipartFile(token, {
+  // Upload any unsynced image blobs
+  const updatedEntries = [...session.entries];
+  for (let i = 0; i < updatedEntries.length; i++) {
+    if (signal?.aborted) throw new SyncCancelledError();
+    const entry = updatedEntries[i];
+    if (entry.type === 'image_note' && entry.sync_status !== 'synced') {
+      const imgKey = `${session.session_id}::${entry.image_file}`;
+      const imgRecord = await db.images.get(imgKey);
+      if (imgRecord) {
+        onProgress?.(`Uploading ${entry.image_file}...`);
+        const existingId =
+          imgRecord.drive_file_id ||
+          (await findFileInFolder(token, entry.image_file, sessionFolderId, signal));
+        const fileId = await uploadMultipartFile(
+          token,
+          {
             name: entry.image_file,
             mimeType: 'image/png',
             blob: imgRecord.blob,
             folderId: sessionFolderId,
             existingFileId: existingId,
-          });
-          await db.images.update(imgKey, {
-            sync_status: 'synced',
-            drive_file_id: fileId,
-          });
-        }
-        updatedEntries[i] = { ...entry, sync_status: 'synced' };
-      } else if (entry.sync_status !== 'synced') {
-        updatedEntries[i] = { ...entry, sync_status: 'synced' };
+          },
+          signal
+        );
+        await db.images.update(imgKey, {
+          sync_status: 'synced',
+          drive_file_id: fileId,
+        });
       }
+      updatedEntries[i] = { ...entry, sync_status: 'synced' };
+    } else if (entry.sync_status !== 'synced') {
+      updatedEntries[i] = { ...entry, sync_status: 'synced' };
     }
+  }
 
-    // Build final session.json with all entries marked synced
-    syncedSession = {
-      ...session,
-      drive_folder_id: sessionFolderId,
-      entries: updatedEntries,
-    };
+  // Build final session.json with all entries marked synced
+  const syncedSession: LocalSession = {
+    ...session,
+    drive_folder_id: sessionFolderId,
+    entries: updatedEntries,
+  };
 
-    onProgress?.('Uploading session.json...');
-    const existingJsonId =
-      syncedSession.drive_json_file_id ||
-      (await findFileInFolder(token, 'session.json', sessionFolderId));
+  onProgress?.(`Uploading ${session.title}...`);
+  const existingJsonId =
+    syncedSession.drive_json_file_id ||
+    (await findFileInFolder(token, 'session.json', sessionFolderId, signal));
 
-    const jsonBlob = new Blob([JSON.stringify(buildSessionJson(syncedSession), null, 2)], {
-      type: 'application/json',
-    });
-    const jsonFileId = await uploadMultipartFile(token, {
+  const jsonBlob = new Blob([JSON.stringify(buildSessionJson(syncedSession), null, 2)], {
+    type: 'application/json',
+  });
+  const jsonFileId = await uploadMultipartFile(
+    token,
+    {
       name: 'session.json',
       mimeType: 'application/json',
       blob: jsonBlob,
       folderId: sessionFolderId,
       existingFileId: existingJsonId,
-    });
+    },
+    signal
+  );
 
-    syncedSession.drive_json_file_id = jsonFileId;
-    await db.sessions.put(syncedSession);
-  }
+  syncedSession.drive_json_file_id = jsonFileId;
+  await db.sessions.put(syncedSession);
+  return syncedSession;
+}
 
-  // Pull updates from Google Drive /NoteSync back to Android (e.g., cropped/new images or notes from Mac)
+async function pullUpdatesFromDrive(
+  token: string,
+  noteSyncRootId: string,
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
   onProgress?.('Checking updates from Drive...');
-  const remoteFolders = await listChildFolders(token, noteSyncRootId);
+  const remoteFolders = await listChildFolders(token, noteSyncRootId, signal);
   const localSessions = await db.sessions.toArray();
   const localByFolder = new Map(localSessions.map((s) => [s.folder_name, s]));
   const localById = new Map(localSessions.map((s) => [s.session_id, s]));
 
   for (const rf of remoteFolders) {
-    const files = await listFilesInFolder(token, rf.id);
+    if (signal?.aborted) throw new SyncCancelledError();
+    const files = await listFilesInFolder(token, rf.id, signal);
     const remoteJsonFile = files.find((f) => f.name === 'session.json');
     if (!remoteJsonFile) continue;
 
-    const jsonText = await (await downloadFileBlob(token, remoteJsonFile.id)).text();
+    const jsonText = await (await downloadFileBlob(token, remoteJsonFile.id, signal)).text();
     const remoteJson = JSON.parse(jsonText) as SessionJson;
     const localMatch = localById.get(remoteJson.session_id) || localByFolder.get(rf.name);
 
@@ -529,7 +679,7 @@ export async function syncSessionToDrive(
       if (entry.type === 'image_note' && entry.image_file) {
         const remoteImg = files.find((f) => f.name === entry.image_file);
         if (remoteImg) {
-          const blob = await downloadFileBlob(token, remoteImg.id);
+          const blob = await downloadFileBlob(token, remoteImg.id, signal);
           await db.images.put({
             key: `${remoteJson.session_id}::${entry.image_file}`,
             session_id: remoteJson.session_id,
@@ -549,6 +699,51 @@ export async function syncSessionToDrive(
       drive_folder_id: rf.id,
       drive_json_file_id: remoteJsonFile.id,
     });
+  }
+}
+
+export async function syncSessionToDrive(
+  session: LocalSession,
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal,
+  options?: { skipPull?: boolean; interactiveAuth?: boolean }
+): Promise<LocalSession> {
+  await probeNetworkConnectivity(signal);
+
+  const token = await requestGoogleAccessToken(options?.interactiveAuth ?? true, signal);
+
+  onProgress?.('Locating Google Drive /NoteSync...');
+  const noteSyncRootId = await ensureFolder(token, 'NoteSync', undefined, signal);
+
+  // Step 1: Upload all pending entries for this session first
+  const syncedSession = await uploadSessionPending(
+    token,
+    noteSyncRootId,
+    session,
+    onProgress,
+    signal
+  );
+
+  // Step 2: Upload any other sessions that have pending entries
+  const allSessions = await db.sessions.toArray();
+  for (const other of allSessions) {
+    if (other.session_id === syncedSession.session_id) continue;
+    const otherPending =
+      !other.drive_json_file_id || other.entries.some((e) => e.sync_status !== 'synced');
+    if (otherPending) {
+      await uploadSessionPending(token, noteSyncRootId, other, onProgress, signal);
+    }
+  }
+
+  // Step 3: Pull updates from Drive after uploads finish so slow pulls never block uploads
+  if (!options?.skipPull) {
+    try {
+      await pullUpdatesFromDrive(token, noteSyncRootId, onProgress, signal);
+    } catch (err) {
+      if (err instanceof SyncCancelledError) throw err;
+      // Non-fatal if uploads already succeeded; rethrow so caller can show warning
+      throw err;
+    }
   }
 
   return (await db.sessions.get(syncedSession.session_id)) || syncedSession;
