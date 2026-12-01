@@ -816,43 +816,6 @@ export function App() {
 
             <button
               type="button"
-              onClick={handleTogglePin}
-              className={`shrink-0 rounded-xl p-2 transition ${
-                activeSession?.pinned
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-              }`}
-              title={activeSession?.pinned ? 'Unpin note' : 'Pin note'}
-            >
-              <Pin className="h-4 w-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowTagPicker((v) => !v)}
-              className={`shrink-0 rounded-xl p-2 transition ${
-                showTagPicker
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-              }`}
-              title="Manage Tags"
-            >
-              <Tag className="h-4 w-4" />
-            </button>
-
-            {activeSession && (
-              <button
-                type="button"
-                onClick={() => setShowShareModal(true)}
-                className="shrink-0 rounded-xl bg-blue-50 p-2 text-blue-600 hover:bg-blue-100"
-                title="Share Read-Only Link"
-              >
-                <Share2 className="h-4 w-4" />
-              </button>
-            )}
-
-            <button
-              type="button"
               onClick={() => setShowSettings(true)}
               className="shrink-0 rounded-xl bg-slate-200 p-2 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
               title="Settings"
@@ -861,9 +824,47 @@ export function App() {
             </button>
           </div>
 
-          {/* Topic + Tag Pills Row */}
+          {/* Topic + Quick Actions + Tag Pills Row */}
           {activeSession && (
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleTogglePin}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                  activeSession?.pinned
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+                title={activeSession?.pinned ? 'Unpin note' : 'Pin note'}
+              >
+                <Pin className="h-3 w-3" />
+                {activeSession?.pinned ? 'Pinned' : 'Pin'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowTagPicker((v) => !v)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                  showTagPicker
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+                title="Manage Tags"
+              >
+                <Tag className="h-3 w-3" />
+                Tags
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-xs hover:bg-blue-700 active:scale-95"
+                title="Share Read-Only Link"
+              >
+                <Share2 className="h-3 w-3" />
+                Share
+              </button>
+
               {/* Topic selector pill */}
               <div className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
                 <Folder className="h-3 w-3 text-amber-500" />

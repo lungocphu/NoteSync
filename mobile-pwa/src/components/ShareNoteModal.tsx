@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { Browser } from '@capacitor/browser';
 import { Check, Copy, Download, ExternalLink, Link2, Scissors, Share2, X } from 'lucide-react';
 import type { LocalSession } from '../types';
 import { db } from '../db';
@@ -102,9 +104,41 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
   }, [session, includeImages]);
 
   const handleCopy = async (text: string, kind: 'url' | 'short' | 'gist') => {
-    await navigator.clipboard.writeText(text);
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
     setCopied(kind);
     setTimeout(() => setCopied(null), 2000);
+  };
+
+  const handlePreviewInBrowser = async (url: string) => {
+    if (!url) return;
+    if (Capacitor.isNativePlatform()) {
+      await Browser.open({ url });
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const handleNativeShare = async (url: string) => {
+    if (!url || typeof navigator.share !== 'function') return;
+    try {
+      await navigator.share({
+        title: session.title || 'NoteSync Note',
+        url,
+      });
+    } catch {
+      // User cancelled native share sheet
+    }
   };
 
   const handleShorten = async (targetUrl: string) => {
@@ -221,14 +255,25 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
             {shareUrl && (
               <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
                 <span>Link size: {(shareUrl.length / 1024).toFixed(1)} KB</span>
-                <a
-                  href={shareUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline"
-                >
-                  Preview <ExternalLink className="h-3 w-3" />
-                </a>
+                <div className="flex items-center gap-3">
+                  {typeof navigator.share === 'function' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleNativeShare(shortUrl || shareUrl)}
+                      className="inline-flex items-center gap-1 font-semibold text-emerald-600 hover:underline"
+                    >
+                      <Share2 className="h-3 w-3" />
+                      Share via App
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handlePreviewInBrowser(shortUrl || shareUrl)}
+                    className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline"
+                  >
+                    Preview <ExternalLink className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             )}
           </div>
