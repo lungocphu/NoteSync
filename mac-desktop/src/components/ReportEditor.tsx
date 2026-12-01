@@ -267,27 +267,178 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-slate-200 print:bg-white">
-      {/* Top Formatting Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 bg-white px-4 py-2 text-slate-700 shadow-xs print:hidden">
-        <div className="flex flex-wrap items-center gap-1">
+      {/* Row 1: Unified Mode Switcher + Export & Workspace Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2 text-slate-700 print:hidden">
+        <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-0.5 text-xs">
           <button
             type="button"
-            onClick={() => editor.chain().focus().undo().run()}
-            disabled={!editor.can().undo()}
-            className="rounded-md p-1.5 hover:bg-slate-100 disabled:opacity-35"
-            title="Undo"
+            onClick={() => setEditorMode('draft')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold transition ${
+              editorMode === 'draft'
+                ? 'bg-white text-slate-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
           >
-            <Undo2 className="h-4 w-4" />
+            <FileText className="h-3.5 w-3.5 text-blue-600" />
+            Draft
           </button>
           <button
             type="button"
-            onClick={() => editor.chain().focus().redo().run()}
-            disabled={!editor.can().redo()}
-            className="rounded-md p-1.5 hover:bg-slate-100 disabled:opacity-35"
-            title="Redo"
+            onClick={() => void handleExportGoogleDocs()}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold transition ${
+              editorMode === 'docs'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'text-emerald-700 hover:bg-emerald-100/70'
+            }`}
+            title={
+              googleDocUrl
+                ? 'Switch to embedded Google Docs editor'
+                : 'Convert draft & embed Google Docs editor'
+            }
           >
-            <Redo2 className="h-4 w-4" />
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Google Docs
           </button>
+          <button
+            type="button"
+            onClick={() => void handleOpenGoogleSlides()}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold transition ${
+              editorMode === 'slides'
+                ? 'bg-amber-500 text-white shadow-2xs'
+                : 'text-amber-800 hover:bg-amber-100/70'
+            }`}
+            title={
+              googleSlidesUrl
+                ? 'Switch to embedded Google Slides editor'
+                : 'Create & embed Google Slides editor'
+            }
+          >
+            <Presentation className="h-3.5 w-3.5" />
+            Google Slides
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {exportStatus && (
+            <span className="text-[11px] font-semibold text-blue-700">{exportStatus}</span>
+          )}
+
+          {editorMode === 'draft' ? (
+            <>
+              <label className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700">
+                <select
+                  value={exportFontSize}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setExportFontSize(next);
+                    localStorage.setItem('notesync_report_font_size', String(next));
+                  }}
+                  className="bg-transparent font-bold text-slate-800 focus:outline-none"
+                  title="Report font size (pt)"
+                >
+                  {[9, 10, 11, 12, 13, 14, 16].map((pt) => (
+                    <option key={pt} value={pt}>
+                      {pt}pt
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                disabled={translating}
+                onClick={() => void handleTranslateSelectionOrToggle()}
+                className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-bold transition ${
+                  showTranslator
+                    ? 'border-blue-500 bg-blue-600 text-white'
+                    : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                }`}
+                title="Translate selected text VI → EN, or open translator panel"
+              >
+                <Languages className="h-3.5 w-3.5" />
+                VI→EN
+              </button>
+              <button
+                type="button"
+                onClick={handleExport}
+                className="flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-bold text-white shadow-2xs hover:bg-blue-700"
+                title="Save as Word (.docx)"
+              >
+                <Download className="h-3.5 w-3.5" />
+                .docx
+              </button>
+              <button
+                type="button"
+                onClick={handleExportPdf}
+                className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                title="Print or Save as PDF"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                PDF
+              </button>
+            </>
+          ) : (
+            activeEmbedUrl && (
+              <button
+                type="button"
+                onClick={() => void invoke('open_external_url', { url: activeEmbedUrl })}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                title="Open in external browser"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Browser
+              </button>
+            )
+          )}
+
+          {onClearDraft && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditorMode('draft');
+                onClearDraft();
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+              title="Reset report draft & unbind Google Doc/Slides"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {onHide && (
+            <button
+              type="button"
+              onClick={onHide}
+              className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+              title="Hide Report panel"
+            >
+              <PanelRightClose className="h-3.5 w-3.5" />
+              Hide
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Row 2: Compact Formatting Toolbar (only in Draft mode) */}
+      {editorMode === 'draft' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/80 px-3.5 py-1.5 text-slate-700 print:hidden">
+          <div className="flex flex-wrap items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().undo().run()}
+              disabled={!editor.can().undo()}
+              className="rounded-md p-1.5 hover:bg-slate-200/70 disabled:opacity-35"
+              title="Undo"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().redo().run()}
+              disabled={!editor.can().redo()}
+              className="rounded-md p-1.5 hover:bg-slate-200/70 disabled:opacity-35"
+              title="Redo"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
 
           <div className="mx-1 h-4 w-px bg-slate-300" />
 
@@ -410,158 +561,17 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
             Table
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowDiagramModal(true)}
-            className="flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
-            title="Draw shapes & flowchart diagrams"
-          >
-            <Shapes className="h-3.5 w-3.5" />
-            Diagram
-          </button>
-
-          <button
-            type="button"
-            disabled={translating}
-            onClick={() => void handleTranslateSelectionOrToggle()}
-            className={`flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
-              showTranslator
-                ? 'border-blue-400 bg-blue-600 text-white'
-                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
-            }`}
-            title="Translate selected text VI → EN, or open translator panel"
-          >
-            <Languages className="h-3.5 w-3.5" />
-            VI→EN
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {exportStatus && (
-            <span className="text-xs font-medium text-slate-600">{exportStatus}</span>
-          )}
-          <label className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700">
-            <span className="font-medium text-slate-500">Size</span>
-            <select
-              value={exportFontSize}
-              onChange={(e) => {
-                const next = Number(e.target.value);
-                setExportFontSize(next);
-                localStorage.setItem('notesync_report_font_size', String(next));
-              }}
-              className="bg-transparent font-bold text-slate-800 focus:outline-none"
-              title="Report font size (pt)"
-            >
-              {[9, 10, 11, 12, 13, 14, 16].map((pt) => (
-                <option key={pt} value={pt}>
-                  {pt}pt
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            onClick={handleExport}
-            className="flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-blue-700"
-            title="Save as Word (.docx)"
-          >
-            <Download className="h-3.5 w-3.5" />
-            .docx
-          </button>
-          <button
-            type="button"
-            onClick={handleExportGoogleDocs}
-            className="flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
-            title="Convert draft and open in Google Docs editor"
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            Google Docs
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleOpenGoogleSlides()}
-            className="flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100"
-            title="Create or continue in Google Slides editor"
-          >
-            <Presentation className="h-3.5 w-3.5" />
-            Google Slides
-          </button>
-          <button
-            type="button"
-            onClick={handleExportPdf}
-            className="flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
-            title="Print or Save as PDF"
-          >
-            <Printer className="h-3.5 w-3.5" />
-            PDF
-          </button>
-          {onHide && (
             <button
               type="button"
-              onClick={onHide}
-              className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              title="Hide Report panel"
+              onClick={() => setShowDiagramModal(true)}
+              className="flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+              title="Draw shapes & flowchart diagrams"
             >
-              <PanelRightClose className="h-3.5 w-3.5" />
-              Hide
+              <Shapes className="h-3.5 w-3.5" />
+              Diagram
             </button>
-          )}
-        </div>
-      </div>
-
-      {/* Mode Switcher (Draft / Embedded Google Docs / Embedded Google Slides) + Auto-saved Draft Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-600 print:hidden">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setEditorMode('draft')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-bold transition ${
-              editorMode === 'draft'
-                ? 'bg-white text-slate-900 shadow-2xs ring-1 ring-slate-300'
-                : 'text-slate-600 hover:bg-slate-200/70'
-            }`}
-          >
-            <FileText className="h-3.5 w-3.5 text-blue-600" />
-            NoteSync Draft
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleExportGoogleDocs()}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-bold transition ${
-              editorMode === 'docs'
-                ? 'bg-emerald-600 text-white shadow-2xs'
-                : 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-            }`}
-            title={
-              googleDocUrl
-                ? 'Switch to embedded Google Docs editor'
-                : 'Convert draft & embed Google Docs editor'
-            }
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            {googleDocUrl ? 'Google Docs (Embedded)' : 'Google Docs'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleOpenGoogleSlides()}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-bold transition ${
-              editorMode === 'slides'
-                ? 'bg-amber-500 text-white shadow-2xs'
-                : 'border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-            }`}
-            title={
-              googleSlidesUrl
-                ? 'Switch to embedded Google Slides editor'
-                : 'Create & embed Google Slides editor'
-            }
-          >
-            <Presentation className="h-3.5 w-3.5" />
-            {googleSlidesUrl ? 'Google Slides (Embedded)' : 'Google Slides'}
-          </button>
-
-          <span className="ml-1 font-medium text-slate-400">
+          </div>
+          <span className="text-[11px] font-medium text-slate-400">
             {lastDraftSavedAt
               ? `Saved ${new Date(lastDraftSavedAt).toLocaleTimeString([], {
                   hour: '2-digit',
@@ -570,35 +580,7 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
               : 'Auto-save'}
           </span>
         </div>
-
-        <div className="flex items-center gap-1.5">
-          {editorMode !== 'draft' && activeEmbedUrl && (
-            <button
-              type="button"
-              onClick={() => void invoke('open_external_url', { url: activeEmbedUrl })}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100"
-              title="Open in external browser"
-            >
-              <ExternalLink className="h-3 w-3" />
-              Browser
-            </button>
-          )}
-          {onClearDraft && (
-            <button
-              type="button"
-              onClick={() => {
-                setEditorMode('draft');
-                onClearDraft();
-              }}
-              className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold text-slate-500 hover:bg-slate-200 hover:text-slate-800"
-              title="Reset report draft & unbind Google Doc/Slides"
-            >
-              <RotateCcw className="h-3 w-3" />
-              New Draft
-            </button>
-          )}
-        </div>
-      </div>
+      )}
 
       {/* Inline VI -> EN Translator Panel */}
       {showTranslator && (

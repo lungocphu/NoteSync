@@ -143,6 +143,12 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
 
   const handleShorten = async (targetUrl: string) => {
     if (!targetUrl || shortening) return;
+    if (targetUrl.length > 3500) {
+      setShortenError(
+        `Link quá dài (${(targetUrl.length / 1024).toFixed(1)} KB > 3.5 KB) nên dịch vụ rút gọn sẽ cắt mất nội dung. Hãy bỏ chọn "Include compressed photos" hoặc dùng GitHub Gist bên dưới.`
+      );
+      return;
+    }
     setShortening(true);
     setShortenError(null);
     try {

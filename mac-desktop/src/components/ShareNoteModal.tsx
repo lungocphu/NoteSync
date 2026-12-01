@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Check, Copy, Download, ExternalLink, Link2, Scissors, Share2, X } from 'lucide-react';
 import type { SessionDetail } from '../types';
 import {
+  buildStandaloneShareHtml,
   compressAndEncodeSharePayload,
   compressImageDataUrlForShare,
   extractGistId,
@@ -130,6 +131,12 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
 
   const handleShorten = async (targetUrl: string) => {
     if (!targetUrl || shortening) return;
+    if (targetUrl.length > 3500) {
+      setShortenError(
+        `Link quá dài (${(targetUrl.length / 1024).toFixed(1)} KB > 3.5 KB) nên dịch vụ rút gọn sẽ cắt mất nội dung. Hãy bỏ chọn "Include compressed photos", hoặc dùng Export .html / GitHub Gist bên dưới.`
+      );
+      return;
+    }
     setShortening(true);
     setShortenError(null);
     try {
@@ -137,11 +144,23 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
       setShortUrl(result);
     } catch {
       setShortenError(
-        'Không rút gọn được (link quá dài do có ảnh hoặc mất mạng). Thử bỏ chọn "Include compressed photos" hoặc dùng GitHub Gist bên dưới.'
+        'Không rút gọn được (link quá dài hoặc mất mạng). Thử bỏ chọn "Include compressed photos" hoặc dùng Export .html / GitHub Gist.'
       );
     } finally {
       setShortening(false);
     }
+  };
+
+  const handleDownloadHtml = async () => {
+    const payload = await buildPayload(true);
+    const html = buildStandaloneShareHtml(payload);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(session.title || 'notesync-share').replace(/[^a-zA-Z0-9_-]+/g, '-')}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleDownloadJson = async () => {
@@ -255,15 +274,26 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
 
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-800">2. Short Link via GitHub Gist (HD Photos)</span>
-              <button
-                type="button"
-                onClick={() => void handleDownloadJson()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-              >
-                <Download className="h-3 w-3" />
-                Download .json
-              </button>
+              <span className="font-bold text-slate-800">2. Offline HTML / GitHub Gist (HD Photos)</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadHtml()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-bold text-blue-700 hover:bg-blue-100"
+                  title="Tải file HTML độc lập, mở trực tiếp bằng mọi trình duyệt (không cần mạng)"
+                >
+                  <Download className="h-3 w-3" />
+                  Export .html
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadJson()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <Download className="h-3 w-3" />
+                  .json
+                </button>
+              </div>
             </div>
             <p className="mb-2 text-[11px] text-slate-500">
               Nếu Note có nhiều ảnh HD: tải file <code>.json</code> → tạo public Gist trên{' '}

@@ -119,3 +119,80 @@ export async function shortenShareUrl(longUrl: string): Promise<string> {
     window.clearTimeout(timer);
   }
 }
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function buildStandaloneShareHtml(payload: SharedNotePayload): string {
+  const tagsHtml = (payload.tags || [])
+    .map((t) => `<span class="tag">#${escapeHtml(t)}</span>`)
+    .join('');
+
+  const entriesHtml = payload.entries
+    .map((e) => {
+      let body = '';
+      if (e.type === 'text_note') {
+        body = `<div class="text">${escapeHtml(e.content || '')}</div>`;
+      } else if (e.type === 'image_note') {
+        const img = e.imageDataUrl ? `<img src="${e.imageDataUrl}" alt="${escapeHtml(e.caption || '')}" />` : '';
+        const cap = e.caption ? `<div class="caption">${escapeHtml(e.caption)}</div>` : '';
+        body = `${img}${cap}`;
+      } else if (e.type === 'table_note' && e.rows) {
+        const rows = e.rows
+          .map(
+            (r, idx) =>
+              `<tr>${r
+                .map((c) => (idx === 0 ? `<th>${escapeHtml(c)}</th>` : `<td>${escapeHtml(c)}</td>`))
+                .join('')}</tr>`
+          )
+          .join('');
+        const title = e.title ? `<div class="table-title">${escapeHtml(e.title)}</div>` : '';
+        body = `${title}<div class="table-wrap"><table>${rows}</table></div>`;
+      }
+      return `<section class="card"><div class="ts">${escapeHtml(e.timestamp)}</div>${body}</section>`;
+    })
+    .join('');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${escapeHtml(payload.title || 'Shared Note')} — NoteSync</title>
+<style>
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; }
+  .wrap { max-width: 820px; margin: 24px auto; padding: 0 16px; }
+  .header { background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 20px; margin-bottom: 16px; }
+  .header h1 { margin: 0 0 8px; font-size: 22px; }
+  .meta { font-size: 12px; color: #64748b; }
+  .tags { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag { background: #fef3c7; color: #92400e; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden; margin-bottom: 12px; }
+  .ts { background: #f8fafc; border-bottom: 1px solid #f1f5f9; padding: 6px 14px; font-size: 11px; font-weight: 600; color: #64748b; }
+  .text { padding: 14px; font-size: 14px; line-height: 1.6; white-space: pre-wrap; }
+  .card img { display: block; max-width: 100%; height: auto; margin: 0 auto; background: #f1f5f9; }
+  .caption { padding: 10px 14px; font-size: 13px; color: #334155; }
+  .table-title { padding: 10px 14px 4px; font-size: 13px; font-weight: 700; }
+  .table-wrap { overflow-x: auto; padding: 8px 14px 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
+  th { background: #f1f5f9; font-weight: 700; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <h1>${escapeHtml(payload.title || 'Shared Note')}</h1>
+      <div class="meta">${escapeHtml(payload.created_at || '')} • ${payload.entries.length} items</div>
+      ${tagsHtml ? `<div class="tags">${tagsHtml}</div>` : ''}
+    </div>
+    ${entriesHtml}
+  </div>
+</body>
+</html>`;
+}
