@@ -40,6 +40,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     refreshSessions,
     selectSession,
     createNoteSession,
+    updateNoteMeta,
     deleteNoteSession,
   } = useAppStore();
 
@@ -50,6 +51,8 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   const [showFilters, setShowFilters] = useState(true);
   const [showCategoryManager, setShowCategoryManager] = useState(true);
   const [newCategoryInput, setNewCategoryInput] = useState('');
+  const [draggedNotePath, setDraggedNotePath] = useState<string | null>(null);
+  const [dragOverCat, setDragOverCat] = useState<string | null>(null);
 
   const handleDriveSync = async () => {
     if (!watchFolder || driveSyncing) return;
@@ -91,6 +94,17 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     if (!newCategoryInput.trim()) return;
     addCategory(newCategoryInput);
     setNewCategoryInput('');
+  };
+
+  const handleDropOnCategory = async (e: React.DragEvent, targetCat: string | null) => {
+    e.preventDefault();
+    const path = e.dataTransfer.getData('text/plain') || draggedNotePath;
+    setDraggedNotePath(null);
+    setDragOverCat(null);
+    if (!path) return;
+    const target = sessions.find((s) => s.session_path === path);
+    if (!target) return;
+    await updateNoteMeta(target.session_path, target.title, target.tags, target.pinned, targetCat);
   };
 
   const filtered = sessions.filter((s) => {
@@ -361,15 +375,26 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               {allTopics.map((cat) => {
                 const isSelected = selectedTopic === cat;
                 const isSaved = categories.includes(cat);
+                const isDropTarget = dragOverCat === cat;
                 return (
                   <span
                     key={cat}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragOverCat(cat);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverCat === cat) setDragOverCat(null);
+                    }}
+                    onDrop={(e) => void handleDropOnCategory(e, cat)}
                     className={`inline-flex items-center gap-1 rounded-full border py-0.5 pl-2 text-[10px] font-semibold transition ${
                       isSaved ? 'pr-1' : 'pr-2'
                     } ${
-                      isSelected
-                        ? 'border-amber-500 bg-amber-500 text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:border-amber-400'
+                      isDropTarget
+                        ? 'scale-105 border-amber-500 bg-amber-100 text-amber-900 ring-2 ring-amber-400'
+                        : isSelected
+                          ? 'border-amber-500 bg-amber-500 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-amber-400'
                     }`}
                   >
                     <button
@@ -404,15 +429,25 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               {sessions.some((s) => !s.topic?.trim()) && (
                 <button
                   type="button"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverCat('__uncategorized__');
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverCat === '__uncategorized__') setDragOverCat(null);
+                  }}
+                  onDrop={(e) => void handleDropOnCategory(e, null)}
                   onClick={() =>
                     setSelectedTopic(
                       selectedTopic === '__uncategorized__' ? 'all' : '__uncategorized__'
                     )
                   }
                   className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                    selectedTopic === '__uncategorized__'
-                      ? 'bg-slate-700 text-white'
-                      : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
+                    dragOverCat === '__uncategorized__'
+                      ? 'border border-amber-500 bg-amber-100 text-amber-900 ring-2 ring-amber-400'
+                      : selectedTopic === '__uncategorized__'
+                        ? 'bg-slate-700 text-white'
+                        : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
                   }`}
                 >
                   Uncategorized
@@ -434,8 +469,23 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
         ) : (
           grouped.map((group) => {
             const isCollapsed = Boolean(collapsedTopics[group.key]);
+            const isGroupDrop = dragOverCat === `group::${group.key}`;
+            const targetCat = group.key === '__uncategorized__' ? null : group.key;
             return (
-              <div key={group.key} className="space-y-1">
+              <div
+                key={group.key}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverCat(`group::${group.key}`);
+                }}
+                onDragLeave={() => {
+                  if (dragOverCat === `group::${group.key}`) setDragOverCat(null);
+                }}
+                onDrop={(e) => void handleDropOnCategory(e, targetCat)}
+                className={`space-y-1 rounded-lg transition ${
+                  isGroupDrop ? 'bg-amber-50/80 ring-2 ring-amber-400' : ''
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() =>
@@ -467,12 +517,22 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                     return (
                       <div
                         key={s.session_path}
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData('text/plain', s.session_path);
+                          e.dataTransfer.effectAllowed = 'move';
+                          setDraggedNotePath(s.session_path);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedNotePath(null);
+                          setDragOverCat(null);
+                        }}
                         onClick={() => selectSession(s.session_path)}
-                        className={`group cursor-pointer rounded-xl px-2.5 py-2 text-left transition ${
+                        className={`group cursor-grab rounded-xl px-2.5 py-2 text-left transition active:cursor-grabbing ${
                           active
                             ? 'bg-amber-50 text-amber-950 ring-1 ring-amber-400'
                             : 'text-slate-700 hover:bg-white'
-                        }`}
+                        } ${draggedNotePath === s.session_path ? 'opacity-50' : ''}`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <div className="flex min-w-0 items-center gap-1">

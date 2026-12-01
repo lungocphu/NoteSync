@@ -15,6 +15,7 @@ import {
   Italic,
   Languages,
   Layers,
+  LayoutTemplate,
   Move,
   PanelLeftClose,
   PanelLeftOpen,
@@ -40,6 +41,13 @@ import type {
 import { buildPptxBlob, exportSlideDeckToPptx } from '../utils/exportPptx';
 import { exportPptxToGoogleSlides } from '../services/driveSyncDesktop';
 import { translateViToEn } from '../utils/translateViToEn';
+import {
+  BUILTIN_SLIDE_TEMPLATES,
+  deleteCustomSlideTemplate,
+  loadCustomSlideTemplates,
+  saveCustomSlideTemplate,
+  type SlideTemplate,
+} from '../utils/slideTemplates';
 import { DiagramEditorModal } from './DiagramEditorModal';
 
 const SLIDE_BG_PRESETS = [
@@ -274,6 +282,11 @@ export const SlideReportEditor: React.FC<SlideReportEditorProps> = ({
   const [showNotes, setShowNotes] = useState(false);
   const [showTranslator, setShowTranslator] = useState(false);
   const [showDiagramModal, setShowDiagramModal] = useState(false);
+  const [showTemplatesModal, setShowTemplatesModal] = useState(false);
+  const [customTemplates, setCustomTemplates] = useState<SlideTemplate[]>(() =>
+    loadCustomSlideTemplates()
+  );
+  const [newTemplateName, setNewTemplateName] = useState('');
   const [selectedElId, setSelectedElId] = useState<string | null>(null);
   const [newSlideLayout, setNewSlideLayout] = useState<SlideLayout>('content');
   const [exportStatus, setExportStatus] = useState<string | null>(null);
@@ -649,6 +662,15 @@ export const SlideReportEditor: React.FC<SlideReportEditorProps> = ({
           {exportStatus && (
             <span className="text-[11px] font-semibold text-blue-700">{exportStatus}</span>
           )}
+          <button
+            type="button"
+            onClick={() => setShowTemplatesModal(true)}
+            className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+            title="Use Report Form Template or Save Current Form"
+          >
+            <LayoutTemplate className="h-3.5 w-3.5 text-amber-500" />
+            Templates
+          </button>
           <button
             type="button"
             onClick={() => setShowTranslator((v) => !v)}
@@ -1403,6 +1425,129 @@ export const SlideReportEditor: React.FC<SlideReportEditorProps> = ({
             setShowDiagramModal(false);
           }}
         />
+      )}
+
+      {/* Report Form Templates Modal */}
+      {showTemplatesModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-6 backdrop-blur-xs"
+          onClick={() => setShowTemplatesModal(false)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <LayoutTemplate className="h-4 w-4 text-amber-500" />
+                <h3 className="text-sm font-bold">Report Form Templates</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTemplatesModal(false)}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto p-4 text-xs">
+              {/* Save Current Deck as Custom Form */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!newTemplateName.trim()) return;
+                  saveCustomSlideTemplate(newTemplateName, deck.slides);
+                  setCustomTemplates(loadCustomSlideTemplates());
+                  setNewTemplateName('');
+                }}
+                className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/60 p-3"
+              >
+                <input
+                  type="text"
+                  value={newTemplateName}
+                  onChange={(e) => setNewTemplateName(e.target.value)}
+                  placeholder="Save current slides as form template..."
+                  className="min-w-0 flex-1 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs focus:border-amber-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!newTemplateName.trim()}
+                  className="shrink-0 rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-white hover:bg-amber-600 disabled:opacity-40"
+                >
+                  Save Form
+                </button>
+              </form>
+
+              <div className="space-y-2">
+                {[...customTemplates, ...BUILTIN_SLIDE_TEMPLATES].map((tpl) => (
+                  <div
+                    key={tpl.id}
+                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                        <span>{tpl.name}</span>
+                        {tpl.isCustom && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                            Custom
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-500">{tpl.description}</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const slides = tpl.buildSlides();
+                          onChangeDeck((prev) => ({
+                            ...prev,
+                            title: tpl.name,
+                            slides,
+                          }));
+                          if (slides[0]) onSelectSlide(slides[0].id);
+                          setShowTemplatesModal(false);
+                        }}
+                        className="rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-700"
+                      >
+                        Use Form
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const slides = tpl.buildSlides();
+                          onChangeDeck((prev) => ({
+                            ...prev,
+                            slides: [...prev.slides, ...slides],
+                          }));
+                          if (slides[0]) onSelectSlide(slides[0].id);
+                          setShowTemplatesModal(false);
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        + Append
+                      </button>
+                      {tpl.isCustom && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            deleteCustomSlideTemplate(tpl.id);
+                            setCustomTemplates(loadCustomSlideTemplates());
+                          }}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title="Delete custom form"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </main>
   );
