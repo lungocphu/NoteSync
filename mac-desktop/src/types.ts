@@ -35,3 +35,39 @@ export interface SessionDetail {
   session_path: string;
   entries: ResolvedEntry[];
 }
+
+export type SlideLayout = 'title' | 'content' | 'two_column' | 'media_caption' | 'table';
+export type SlideAspect = '16:9' | '4:3';
+
+export interface SlideElementImage {
+  id: string;
+  src: string;
+  caption?: string;
+}
+
+export interface SlideTableData {
+  title?: string;
+  rows: string[][];
+}
+
+export interface SlideItem {
+  id: string;
+  layout: SlideLayout;
+  title: string;
+  subtitle?: string;
+  body: string;
+  rightBody?: string;
+  images: SlideElementImage[];
+  table?: SlideTableData | null;
+  bgColor?: string;
+  accentColor?: string;
+  notes?: string;
+}
+
+export interface SlideDeck {
+  title: string;
+  aspect: SlideAspect;
+  fontSizePt: number;
+  slides: SlideItem[];
+  updatedAt: string;
+}

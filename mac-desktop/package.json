@@ -23,6 +23,7 @@
     "@tiptap/starter-kit": "^2.11.5",
     "docx": "^9.2.0",
     "lucide-react": "^0.475.0",
+    "pptxgenjs": "^4.0.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "xlsx": "^0.18.5",

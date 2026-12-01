@@ -342,24 +342,43 @@ export async function exportReportToGoogleDocs(
   return { id: data.id, webViewLink };
 }
 
-export async function createGoogleSlidesPresentation(
+export async function exportPptxToGoogleSlides(
+  pptxBlob: Blob,
   title: string
 ): Promise<{ id: string; webViewLink: string }> {
   const token = await authorizeDesktopDrive();
   const noteSyncRootId = await ensureFolder(token, 'NoteSync');
   const reportsFolderId = await ensureFolder(token, 'Reports', noteSyncRootId);
 
-  const res = await driveFetch(`${DRIVE_API}/files?fields=id,webViewLink`, token, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name: title.trim() || 'NoteSync Presentation',
-      mimeType: 'application/vnd.google-apps.presentation',
-      parents: [reportsFolderId],
-    }),
+  const boundary = `-------notesync_gslides_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const meta = {
+    name: title.trim() || 'NoteSync Presentation',
+    mimeType: 'application/vnd.google-apps.presentation',
+    parents: [reportsFolderId],
+  };
+
+  const pptxMime =
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  const preamble =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${pptxMime}\r\n\r\n`;
+  const epilogue = `\r\n--${boundary}--`;
+
+  const body = new Blob([preamble, pptxBlob, epilogue], {
+    type: `multipart/related; boundary=${boundary}`,
   });
+
+  const res = await driveFetch(
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,webViewLink`,
+    token,
+    {
+      method: 'POST',
+      body,
+    }
+  );
   const data = (await res.json()) as { id: string; webViewLink?: string };
   const webViewLink =
     data.webViewLink || `https://docs.google.com/presentation/d/${data.id}/edit`;
+  await invoke('open_external_url', { url: webViewLink });
   return { id: data.id, webViewLink };
 }

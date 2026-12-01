@@ -55,9 +55,39 @@ async function convertBlobToPngBytes(blob: Blob, maxWidth = 1600): Promise<Uint8
   }
 }
 
+const CATEGORIES_KEY = 'notesync_categories_v1';
+
+function loadSavedCategories(): string[] {
+  try {
+    const raw = localStorage.getItem(CATEGORIES_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x.trim()) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCategories(list: string[]): string[] {
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of list) {
+    const t = item.trim();
+    if (!t) continue;
+    const lower = t.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    cleaned.push(t);
+  }
+  cleaned.sort((a, b) => a.localeCompare(b));
+  localStorage.setItem(CATEGORIES_KEY, JSON.stringify(cleaned));
+  return cleaned;
+}
+
 interface AppState {
   watchFolder: string | null;
   sessions: SessionSummary[];
+  categories: string[];
   searchQuery: string;
   filterMode: 'all' | 'pinned';
   selectedTag: string | null;
@@ -67,6 +97,8 @@ interface AppState {
   lastUpdatedAt: string | null;
   error: string | null;
 
+  addCategory: (name: string) => void;
+  removeCategory: (name: string) => void;
   setSearchQuery: (q: string) => void;
   setFilterMode: (mode: 'all' | 'pinned') => void;
   setSelectedTag: (tag: string | null) => void;
@@ -111,6 +143,7 @@ interface AppState {
 export const useAppStore = create<AppState>((set, get) => ({
   watchFolder: null,
   sessions: [],
+  categories: loadSavedCategories(),
   searchQuery: '',
   filterMode: 'all',
   selectedTag: null,
@@ -120,6 +153,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   lastUpdatedAt: null,
   error: null,
 
+  addCategory: (name) => {
+    const next = saveCategories([...get().categories, name]);
+    set({ categories: next });
+  },
+  removeCategory: (name) => {
+    const lower = name.trim().toLowerCase();
+    const next = saveCategories(get().categories.filter((c) => c.toLowerCase() !== lower));
+    set({ categories: next });
+  },
   setSearchQuery: (q) => set({ searchQuery: q }),
   setFilterMode: (filterMode) => set({ filterMode }),
   setSelectedTag: (selectedTag) => set({ selectedTag }),
@@ -155,6 +197,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       const list = await invoke<SessionSummary[]>('list_sessions', {
         rootPath: watchFolder,
       });
+      if (localStorage.getItem(CATEGORIES_KEY) === null) {
+        const discovered = list
+          .map((s) => s.topic?.trim())
+          .filter(Boolean) as string[];
+        if (discovered.length > 0) {
+          set({ categories: saveCategories(discovered) });
+        }
+      }
       set({
         sessions: list,
         lastUpdatedAt: new Date().toLocaleTimeString(),

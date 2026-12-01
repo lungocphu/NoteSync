@@ -1,49 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { useEditor, type JSONContent } from '@tiptap/react';
-import StarterKit from '@tiptap/starter-kit';
-import Image from '@tiptap/extension-image';
-import Table from '@tiptap/extension-table';
-import TableRow from '@tiptap/extension-table-row';
-import { CustomTableCell, CustomTableHeader } from './extensions/CustomTableCells';
 import { useAppStore } from './store/useAppStore';
 import { SessionsSidebar } from './components/SessionsSidebar';
 import { FieldLogViewer } from './components/FieldLogViewer';
-import { ReportEditor } from './components/ReportEditor';
-import type { ResolvedEntry } from './types';
+import { createEmptySlide, SlideReportEditor } from './components/SlideReportEditor';
+import type { ResolvedEntry, SlideDeck, SlideItem } from './types';
 
-const REPORT_DRAFT_KEY = 'notesync_report_draft_v1';
+const SLIDE_DECK_KEY = 'notesync_slide_deck_v1';
 const SHOW_REPORT_KEY = 'notesync_show_report';
-const DEFAULT_REPORT_HTML = `
-  <h1>Field Trial Report</h1>
-  <p>Select a session on the left and click <strong>Insert →</strong> on any field note or photo to build your report. You can also insert free-resizable tables and export directly to <code>.docx</code>.</p>
-`;
 
-interface ReportDraftStorage {
-  content?: JSONContent;
-  googleDocUrl?: string;
-  googleSlidesUrl?: string;
-  updatedAt?: string;
+function createDefaultDeck(title = 'Field Trial Presentation'): SlideDeck {
+  return {
+    title,
+    aspect: '16:9',
+    fontSizePt: 14,
+    slides: [createEmptySlide('title', title)],
+    updatedAt: new Date().toISOString(),
+  };
 }
 
-function loadSavedReportDraft(): ReportDraftStorage {
+function loadSavedDeck(): SlideDeck {
   try {
-    const raw = localStorage.getItem(REPORT_DRAFT_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw) as ReportDraftStorage;
+    const raw = localStorage.getItem(SLIDE_DECK_KEY);
+    if (!raw) return createDefaultDeck();
+    const parsed = JSON.parse(raw) as SlideDeck;
+    if (!parsed || !Array.isArray(parsed.slides) || parsed.slides.length === 0) {
+      return createDefaultDeck();
+    }
+    return parsed;
   } catch {
-    return {};
+    return createDefaultDeck();
   }
 }
 
 export function App() {
   const { activeSession, imageCache, initWatchFolder, refreshSessions, getImageBase64, error } =
     useAppStore();
-
-  const initialDraftRef = useRef<ReportDraftStorage | null>(null);
-  if (initialDraftRef.current === null) {
-    initialDraftRef.current = loadSavedReportDraft();
-  }
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('notesync_sidebar_width'));
@@ -56,20 +48,12 @@ export function App() {
   const [viewerWidth, setViewerWidth] = useState(380);
   const [showReport, setShowReport] = useState<boolean>(() => {
     const saved = localStorage.getItem(SHOW_REPORT_KEY);
-    if (saved !== null) return saved === '1';
-    return Boolean(initialDraftRef.current?.content);
+    return saved === null ? true : saved === '1';
   });
-  const [printingNote, setPrintingNote] = useState(false);
-  const [lastDraftSavedAt, setLastDraftSavedAt] = useState<string | null>(
-    initialDraftRef.current.updatedAt || null
-  );
-  const [googleDocUrl, setGoogleDocUrl] = useState<string>(
-    initialDraftRef.current.googleDocUrl || ''
-  );
-  const [googleSlidesUrl, setGoogleSlidesUrl] = useState<string>(
-    initialDraftRef.current.googleSlidesUrl || ''
-  );
-  const draftSaveTimerRef = useRef<number | null>(null);
+  const [deck, setDeck] = useState<SlideDeck>(() => loadSavedDeck());
+  const [activeSlideId, setActiveSlideId] = useState<string>(() => deck.slides[0]?.id || '');
+  const [printingMode, setPrintingMode] = useState<'none' | 'note' | 'slides'>('none');
+
   const sidebarDraggingRef = useRef(false);
   const draggingRef = useRef(false);
 
@@ -85,55 +69,19 @@ export function App() {
     localStorage.setItem(SHOW_REPORT_KEY, showReport ? '1' : '0');
   }, [showReport]);
 
-  const persistDraft = useCallback(
-    (
-      content: JSONContent,
-      links?: { googleDocUrl?: string; googleSlidesUrl?: string }
-    ) => {
-      const now = new Date().toISOString();
-      const payload: ReportDraftStorage = {
-        content,
-        googleDocUrl: links?.googleDocUrl ?? googleDocUrl,
-        googleSlidesUrl: links?.googleSlidesUrl ?? googleSlidesUrl,
-        updatedAt: now,
-      };
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
       try {
-        localStorage.setItem(REPORT_DRAFT_KEY, JSON.stringify(payload));
-        setLastDraftSavedAt(now);
+        localStorage.setItem(
+          SLIDE_DECK_KEY,
+          JSON.stringify({ ...deck, updatedAt: new Date().toISOString() })
+        );
       } catch {
         // Ignore storage quota errors
       }
-    },
-    [googleDocUrl, googleSlidesUrl]
-  );
-
-  const editor = useEditor({
-    extensions: [
-      StarterKit,
-      Image.configure({
-        inline: false,
-        allowBase64: true,
-      }),
-      Table.configure({
-        resizable: true,
-        handleWidth: 5,
-        cellMinWidth: 60,
-        lastColumnResizable: true,
-      }),
-      TableRow,
-      CustomTableHeader,
-      CustomTableCell,
-    ],
-    content: initialDraftRef.current.content || DEFAULT_REPORT_HTML,
-    onUpdate: ({ editor: ed }) => {
-      if (draftSaveTimerRef.current !== null) {
-        window.clearTimeout(draftSaveTimerRef.current);
-      }
-      draftSaveTimerRef.current = window.setTimeout(() => {
-        persistDraft(ed.getJSON());
-      }, 400);
-    },
-  });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [deck]);
 
   useEffect(() => {
     void initWatchFolder();
@@ -177,107 +125,154 @@ export function App() {
     };
   }, [showSidebar, sidebarWidth]);
 
-  const appendEntryToEditor = useCallback(
+  const appendEntryToSlide = useCallback(
     async (entry: ResolvedEntry) => {
-      if (!editor) return;
       setShowReport(true);
+
       if (entry.type === 'image_note' && entry.image_path) {
-        const base64 = await getImageBase64(entry.image_path);
-        const nodes: JSONContent[] = [];
-        if (base64) {
-          nodes.push({
-            type: 'image',
-            attrs: {
-              src: base64,
-              alt: entry.caption || entry.image_file || '',
-            },
-          });
-        }
-        nodes.push({
-          type: 'paragraph',
-          content: [
-            { type: 'text', marks: [{ type: 'bold' }], text: `[${entry.timestamp}] ` },
-            { type: 'text', text: entry.caption || entry.image_file || '' },
-          ],
+        const base64 = imageCache[entry.image_path] || (await getImageBase64(entry.image_path));
+        if (!base64) return;
+        const caption = entry.caption || entry.image_file || '';
+        const imgObj = { id: `img_${Date.now()}`, src: base64, caption };
+
+        let createdId: string | null = null;
+        setDeck((prev) => {
+          const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
+          const current = prev.slides[idx] || prev.slides[0];
+          if (!current || current.layout === 'title' || current.images.length >= 2) {
+            const newSlide: SlideItem = {
+              ...createEmptySlide('media_caption', caption || `Photo (${entry.timestamp})`),
+              body: caption ? `[${entry.timestamp}] ${caption}` : '',
+              images: [imgObj],
+            };
+            createdId = newSlide.id;
+            const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
+            const slides = [...prev.slides];
+            slides.splice(insertAt, 0, newSlide);
+            return { ...prev, slides };
+          }
+          return {
+            ...prev,
+            slides: prev.slides.map((s) =>
+              s.id === current.id
+                ? {
+                    ...s,
+                    layout: s.images.length === 0 && !s.body.trim() ? 'media_caption' : s.layout,
+                    images: [...s.images, imgObj],
+                    body: caption
+                      ? s.body
+                        ? `${s.body}\n[${entry.timestamp}] ${caption}`
+                        : `[${entry.timestamp}] ${caption}`
+                      : s.body,
+                  }
+                : s
+            ),
+          };
         });
-        editor.chain().focus('end').insertContent(nodes).run();
+        if (createdId) setActiveSlideId(createdId);
       } else if (entry.type === 'table_note' && entry.rows && entry.rows.length > 0) {
-        const nodes: JSONContent[] = [];
-        if (entry.title) {
-          nodes.push({
-            type: 'heading',
-            attrs: { level: 3 },
-            content: [{ type: 'text', text: `[${entry.timestamp}] ${entry.title}` }],
-          });
-        }
-        nodes.push({
-          type: 'table',
-          content: entry.rows.map((row, rIdx) => ({
-            type: 'tableRow',
-            content: row.map((cell) => ({
-              type: rIdx === 0 ? 'tableHeader' : 'tableCell',
-              content: [
-                {
-                  type: 'paragraph',
-                  content: cell ? [{ type: 'text', text: cell }] : [],
-                },
-              ],
-            })),
-          })),
+        const newSlide: SlideItem = {
+          ...createEmptySlide('table', entry.title || `Table (${entry.timestamp})`),
+          table: {
+            title: entry.title || 'Standard Table',
+            rows: entry.rows.map((r) => [...r]),
+          },
+        };
+        setDeck((prev) => {
+          const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
+          const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
+          const slides = [...prev.slides];
+          slides.splice(insertAt, 0, newSlide);
+          return { ...prev, slides };
         });
-        editor.chain().focus('end').insertContent(nodes).run();
-      } else if (entry.type === 'text_note' && entry.content) {
-        editor
-          .chain()
-          .focus('end')
-          .insertContent({
-            type: 'paragraph',
-            content: [
-              { type: 'text', marks: [{ type: 'bold' }], text: `[${entry.timestamp}] ` },
-              { type: 'text', text: entry.content },
-            ],
-          })
-          .run();
+        setActiveSlideId(newSlide.id);
+      } else {
+        const line = `[${entry.timestamp}] ${entry.content || ''}`;
+        let createdId: string | null = null;
+        setDeck((prev) => {
+          const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
+          const current = prev.slides[idx] || prev.slides[0];
+          if (!current || current.layout === 'title') {
+            const newSlide: SlideItem = {
+              ...createEmptySlide('content', activeSession?.title || 'Field Notes'),
+              body: line,
+            };
+            createdId = newSlide.id;
+            const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
+            const slides = [...prev.slides];
+            slides.splice(insertAt, 0, newSlide);
+            return { ...prev, slides };
+          }
+          return {
+            ...prev,
+            slides: prev.slides.map((s) =>
+              s.id === current.id
+                ? { ...s, body: s.body ? `${s.body}\n${line}` : line }
+                : s
+            ),
+          };
+        });
+        if (createdId) setActiveSlideId(createdId);
       }
     },
-    [editor, getImageBase64]
+    [activeSession, activeSlideId, getImageBase64, imageCache]
   );
 
   const handleInsertCroppedImage = useCallback(
     (dataUrl: string, caption: string) => {
-      if (!editor) return;
       setShowReport(true);
-      const nodes: JSONContent[] = [
-        { type: 'image', attrs: { src: dataUrl, alt: caption || 'Cropped image' } },
-      ];
-      if (caption.trim()) {
-        nodes.push({
-          type: 'paragraph',
-          content: [{ type: 'text', text: caption.trim() }],
-        });
-      }
-      editor.chain().focus('end').insertContent(nodes).run();
+      const newSlide: SlideItem = {
+        ...createEmptySlide('media_caption', caption || 'Cropped Image'),
+        body: caption.trim(),
+        images: [{ id: `img_${Date.now()}`, src: dataUrl, caption: caption.trim() }],
+      };
+      setDeck((prev) => {
+        const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
+        const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
+        const slides = [...prev.slides];
+        slides.splice(insertAt, 0, newSlide);
+        return { ...prev, slides };
+      });
+      setActiveSlideId(newSlide.id);
     },
-    [editor]
+    [activeSlideId]
   );
 
   const handleInsertAll = useCallback(async () => {
-    if (!editor || !activeSession) return;
+    if (!activeSession) return;
     setShowReport(true);
-    editor
-      .chain()
-      .focus('end')
-      .insertContent({
-        type: 'heading',
-        attrs: { level: 2 },
-        content: [{ type: 'text', text: activeSession.title }],
-      })
-      .run();
+    const titleSlide = createEmptySlide('title', activeSession.title);
+    titleSlide.subtitle = `${new Date(activeSession.created_at).toLocaleDateString()}${
+      activeSession.tags?.length ? ` · ${activeSession.tags.map((t) => `#${t}`).join(' ')}` : ''
+    }`;
 
+    const generated: SlideItem[] = [titleSlide];
     for (const entry of activeSession.entries) {
-      await appendEntryToEditor(entry);
+      if (entry.type === 'image_note' && entry.image_path) {
+        const base64 = imageCache[entry.image_path] || (await getImageBase64(entry.image_path));
+        const cap = entry.caption || entry.image_file || '';
+        const s = createEmptySlide('media_caption', cap || `Photo (${entry.timestamp})`);
+        s.body = cap ? `[${entry.timestamp}] ${cap}` : '';
+        if (base64) s.images = [{ id: `img_${Date.now()}_${entry.id}`, src: base64, caption: cap }];
+        generated.push(s);
+      } else if (entry.type === 'table_note' && entry.rows && entry.rows.length > 0) {
+        const s = createEmptySlide('table', entry.title || `Table (${entry.timestamp})`);
+        s.table = { title: entry.title || 'Standard Table', rows: entry.rows.map((r) => [...r]) };
+        generated.push(s);
+      } else {
+        const s = createEmptySlide('content', `${activeSession.title} (${entry.timestamp})`);
+        s.body = entry.content || '';
+        generated.push(s);
+      }
     }
-  }, [editor, activeSession, appendEntryToEditor]);
+
+    setDeck((prev) => ({
+      ...prev,
+      title: activeSession.title,
+      slides: [...prev.slides, ...generated],
+    }));
+    setActiveSlideId(generated[0].id);
+  }, [activeSession, getImageBase64, imageCache]);
 
   const handleExportNotePdf = useCallback(async () => {
     if (!activeSession) return;
@@ -286,22 +281,22 @@ export function App() {
         await getImageBase64(entry.image_path);
       }
     }
-    setPrintingNote(true);
+    setPrintingMode('note');
   }, [activeSession, imageCache, getImageBase64]);
 
   useEffect(() => {
-    if (!printingNote) return;
-    const onAfterPrint = () => setPrintingNote(false);
+    if (printingMode === 'none') return;
+    const onAfterPrint = () => setPrintingMode('none');
     window.addEventListener('afterprint', onAfterPrint);
     const timer = window.setTimeout(() => {
       window.print();
-      setPrintingNote(false);
+      setPrintingMode('none');
     }, 100);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener('afterprint', onAfterPrint);
     };
-  }, [printingNote]);
+  }, [printingMode]);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-100 text-slate-900 print:h-auto print:overflow-visible print:bg-white">
@@ -310,7 +305,7 @@ export function App() {
           {error}
         </div>
       )}
-      <div className={`flex min-h-0 flex-1 ${printingNote ? 'print:hidden' : ''}`}>
+      <div className={`flex min-h-0 flex-1 ${printingMode !== 'none' ? 'print:hidden' : ''}`}>
         {/* Column 1: Resizable & Collapsible Sessions Sidebar */}
         {showSidebar && (
           <>
@@ -325,55 +320,48 @@ export function App() {
           </>
         )}
 
-        {/* Column 2: Field Log Stream Viewer (flex-1 when report hidden, resizable when report visible) */}
+        {/* Column 2: Field Log Stream Viewer */}
         <FieldLogViewer
           width={viewerWidth}
           showSidebar={showSidebar}
           onShowSidebar={() => setShowSidebar(true)}
           showReport={showReport}
           onToggleReport={() => setShowReport((prev) => !prev)}
-          onInsertEntry={appendEntryToEditor}
+          onInsertEntry={appendEntryToSlide}
           onInsertCroppedImage={handleInsertCroppedImage}
           onInsertAll={handleInsertAll}
           onExportNotePdf={() => void handleExportNotePdf()}
         />
 
-        {/* Drag Handle & Column 3: TipTap Report Editor */}
+        {/* Drag Handle & Column 3: Slide-Style Report Editor */}
         {showReport && (
           <>
             <div
               onMouseDown={() => {
                 draggingRef.current = true;
               }}
-              className="w-1 cursor-col-resize bg-slate-200 transition hover:bg-amber-500 print:hidden"
+              className="w-1 cursor-col-resize bg-slate-200 transition hover:bg-amber-500"
               title="Drag to resize Field Log panel"
             />
-            <ReportEditor
-              editor={editor}
-              reportTitle={activeSession?.title}
-              lastDraftSavedAt={lastDraftSavedAt}
-              googleDocUrl={googleDocUrl}
-              googleSlidesUrl={googleSlidesUrl}
-              onUpdateGoogleLinks={(links) => {
-                if (links.googleDocUrl !== undefined) setGoogleDocUrl(links.googleDocUrl);
-                if (links.googleSlidesUrl !== undefined) setGoogleSlidesUrl(links.googleSlidesUrl);
-                if (editor) persistDraft(editor.getJSON(), links);
+            <SlideReportEditor
+              deck={deck}
+              activeSlideId={activeSlideId}
+              onSelectSlide={setActiveSlideId}
+              onChangeDeck={(updater) => setDeck((prev) => updater(prev))}
+              onResetDeck={() => {
+                const fresh = createDefaultDeck(activeSession?.title || 'Field Trial Presentation');
+                setDeck(fresh);
+                setActiveSlideId(fresh.slides[0].id);
               }}
-              onClearDraft={() => {
-                localStorage.removeItem(REPORT_DRAFT_KEY);
-                setGoogleDocUrl('');
-                setGoogleSlidesUrl('');
-                setLastDraftSavedAt(null);
-                editor?.commands.setContent(DEFAULT_REPORT_HTML);
-              }}
+              onPrintSlides={() => setPrintingMode('slides')}
               onHide={() => setShowReport(false)}
             />
           </>
         )}
       </div>
 
-      {/* Dedicated Printable Note View when exporting Note directly to PDF */}
-      {printingNote && activeSession && (
+      {/* Dedicated Printable Note View */}
+      {printingMode === 'note' && activeSession && (
         <article className="hidden bg-white p-8 text-slate-900 print:block">
           <h1 className="text-2xl font-bold text-slate-950">{activeSession.title}</h1>
           <p className="mt-1 text-xs text-slate-500">
@@ -444,6 +432,68 @@ export function App() {
             ))}
           </div>
         </article>
+      )}
+
+      {/* Dedicated Printable Slides View */}
+      {printingMode === 'slides' && (
+        <div className="hidden bg-white print:block">
+          {deck.slides.map((s, idx) => (
+            <section
+              key={s.id}
+              style={{ backgroundColor: s.bgColor || '#FFFFFF' }}
+              className="flex h-[95vh] break-after-page flex-col justify-between border border-slate-200 p-10"
+            >
+              <div>
+                <div
+                  style={{ backgroundColor: s.accentColor || '#F59E0B' }}
+                  className="mb-6 h-1.5 w-full"
+                />
+                <h2 className="text-2xl font-bold text-slate-900">{s.title}</h2>
+                {s.subtitle && <p className="mt-2 text-base text-slate-600">{s.subtitle}</p>}
+                {s.body && (
+                  <p className="mt-4 whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
+                    {s.body}
+                  </p>
+                )}
+                {s.images.length > 0 && (
+                  <div className="mt-4 grid grid-cols-2 gap-4">
+                    {s.images.map((im) => (
+                      <img
+                        key={im.id}
+                        src={im.src}
+                        alt={im.caption || ''}
+                        className="max-h-[420px] w-full object-contain"
+                      />
+                    ))}
+                  </div>
+                )}
+                {s.table && s.table.rows.length > 0 && (
+                  <table className="mt-4 w-full border-collapse text-xs">
+                    <tbody>
+                      {s.table.rows.map((row, rIdx) => (
+                        <tr key={rIdx}>
+                          {row.map((cell, cIdx) => (
+                            <td
+                              key={cIdx}
+                              className={`border border-slate-300 px-2 py-1 ${
+                                rIdx === 0 ? 'bg-slate-100 font-bold' : ''
+                              }`}
+                            >
+                              {cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+              <div className="text-right text-[10px] text-slate-400">
+                Slide {idx + 1} / {deck.slides.length}
+              </div>
+            </section>
+          ))}
+        </div>
       )}
     </div>
   );

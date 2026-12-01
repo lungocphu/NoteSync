@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { syncDesktopWithGoogleDrive } from '../services/driveSyncDesktop';
@@ -24,11 +25,14 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   const {
     watchFolder,
     sessions,
+    categories,
     searchQuery,
     filterMode,
     selectedTag,
     selectedSessionPath,
     lastUpdatedAt,
+    addCategory,
+    removeCategory,
     setSearchQuery,
     setFilterMode,
     setSelectedTag,
@@ -43,6 +47,9 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   const [driveStatus, setDriveStatus] = useState<string | null>(null);
   const [selectedTopic, setSelectedTopic] = useState<string>('all');
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
+  const [showFilters, setShowFilters] = useState(true);
+  const [showCategoryManager, setShowCategoryManager] = useState(true);
+  const [newCategoryInput, setNewCategoryInput] = useState('');
 
   const handleDriveSync = async () => {
     if (!watchFolder || driveSyncing) return;
@@ -71,13 +78,20 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   }, [sessions]);
 
   const allTopics = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(categories);
     for (const s of sessions) {
       const t = s.topic?.trim();
       if (t) set.add(t);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [sessions]);
+  }, [categories, sessions]);
+
+  const handleAddCategory = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCategoryInput.trim()) return;
+    addCategory(newCategoryInput);
+    setNewCategoryInput('');
+  };
 
   const filtered = sessions.filter((s) => {
     if (filterMode === 'pinned' && !s.pinned) return false;
@@ -217,92 +231,180 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
         )}
       </div>
 
-      {/* Search & Filter */}
-      <div className="space-y-2 border-b border-slate-200 p-2.5">
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search notes or tags..."
-            className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
-          />
-        </div>
+      {/* Collapsible Search & Filter */}
+      <div className="border-b border-slate-200 px-2.5 py-2">
+        <button
+          type="button"
+          onClick={() => setShowFilters((v) => !v)}
+          className="flex w-full items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800"
+        >
+          <span className="flex items-center gap-1">
+            {showFilters ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronRight className="h-3 w-3" />
+            )}
+            Search & Filters
+          </span>
+        </button>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setFilterMode('all')}
-            className={`flex-1 rounded-md py-1 text-[11px] font-semibold ${
-              filterMode === 'all'
-                ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
-                : 'text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            All ({sessions.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilterMode('pinned')}
-            className={`flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11px] font-semibold ${
-              filterMode === 'pinned'
-                ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
-                : 'text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            <Pin className="h-3 w-3" />
-            Pinned
-          </button>
-        </div>
+        {showFilters && (
+          <div className="mt-2 space-y-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search notes or tags..."
+                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
 
-        {allTopics.length > 0 && (
-          <div className="flex flex-wrap gap-1 pt-0.5">
-            <button
-              type="button"
-              onClick={() => setSelectedTopic('all')}
-              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                selectedTopic === 'all'
-                  ? 'bg-slate-800 text-white'
-                  : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
-              }`}
-            >
-              All Folders
-            </button>
-            {allTopics.map((topic) => (
-              <button
-                key={topic}
-                type="button"
-                onClick={() => setSelectedTopic(selectedTopic === topic ? 'all' : topic)}
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                  selectedTopic === topic
-                    ? 'bg-amber-500 text-white'
-                    : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
-                }`}
-              >
-                <Folder className="h-2.5 w-2.5" />
-                {topic}
-              </button>
-            ))}
-            {sessions.some((s) => !s.topic?.trim()) && (
+            <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() =>
-                  setSelectedTopic(
-                    selectedTopic === '__uncategorized__' ? 'all' : '__uncategorized__'
-                  )
-                }
-                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                  selectedTopic === '__uncategorized__'
-                    ? 'bg-slate-700 text-white'
-                    : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
+                onClick={() => setFilterMode('all')}
+                className={`flex-1 rounded-md py-1 text-[11px] font-semibold ${
+                  filterMode === 'all'
+                    ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
+                    : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                Uncategorized
+                All ({sessions.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('pinned')}
+                className={`flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11px] font-semibold ${
+                  filterMode === 'pinned'
+                    ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Pin className="h-3 w-3" />
+                Pinned
+              </button>
+            </div>
+
+            {allTopics.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedTopic('all')}
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                    selectedTopic === 'all'
+                      ? 'bg-slate-800 text-white'
+                      : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
+                  }`}
+                >
+                  All Categories
+                </button>
+                {allTopics.map((topic) => (
+                  <button
+                    key={topic}
+                    type="button"
+                    onClick={() => setSelectedTopic(selectedTopic === topic ? 'all' : topic)}
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                      selectedTopic === topic
+                        ? 'bg-amber-500 text-white'
+                        : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
+                    }`}
+                  >
+                    <Folder className="h-2.5 w-2.5" />
+                    {topic}
+                  </button>
+                ))}
+                {sessions.some((s) => !s.topic?.trim()) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedTopic(
+                        selectedTopic === '__uncategorized__' ? 'all' : '__uncategorized__'
+                      )
+                    }
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                      selectedTopic === '__uncategorized__'
+                        ? 'bg-slate-700 text-white'
+                        : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
+                    }`}
+                  >
+                    Uncategorized
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
+      </div>
+
+      {/* Collapsible Category Manager */}
+      <div className="border-b border-slate-200 px-2.5 py-2">
+        <button
+          type="button"
+          onClick={() => setShowCategoryManager((v) => !v)}
+          className="flex w-full items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800"
+        >
+          <span className="flex items-center gap-1">
+            {showCategoryManager ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronRight className="h-3 w-3" />
+            )}
+            Categories ({categories.length})
+          </span>
+        </button>
+
+        {showCategoryManager && (
+          <div className="mt-2 space-y-1.5">
+            <form onSubmit={handleAddCategory} className="flex items-center gap-1">
+              <input
+                type="text"
+                value={newCategoryInput}
+                onChange={(e) => setNewCategoryInput(e.target.value)}
+                placeholder="New category..."
+                className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!newCategoryInput.trim()}
+                className="rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-white hover:bg-amber-600 disabled:opacity-40"
+                title="Add Category"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            </form>
+
+            {categories.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {categories.map((cat) => (
+                  <span
+                    key={cat}
+                    className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white py-0.5 pl-2 pr-1 text-[10px] font-semibold text-slate-700"
+                  >
+                    <Folder className="h-2.5 w-2.5 text-amber-500" />
+                    {cat}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedTopic === cat) setSelectedTopic('all');
+                        removeCategory(cat);
+                      }}
+                      className="rounded-full p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      title={`Remove category "${cat}"`}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Tags Filter */}
+      <div className="px-2.5 pt-1.5">
 
         {allTags.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">

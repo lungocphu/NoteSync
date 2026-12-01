@@ -60,8 +60,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   onExportNotePdf,
 }) => {
   const {
-    sessions,
     activeSession,
+    categories,
     imageCache,
     getImageBase64,
     updateNoteMeta,
@@ -84,8 +84,6 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [titleDraft, setTitleDraft] = useState('');
   const [quickNote, setQuickNote] = useState('');
   const [customTag, setCustomTag] = useState('');
-  const [addingTopic, setAddingTopic] = useState(false);
-  const [topicInput, setTopicInput] = useState('');
 
   // Pending image note state (from file picker, paste Cmd+V, or drag-and-drop)
   const [pendingImageBlob, setPendingImageBlob] = useState<Blob | null>(null);
@@ -226,12 +224,13 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       activeSession.pinned,
       nextTopic?.trim() || null
     );
-    setAddingTopic(false);
-    setTopicInput('');
   };
 
-  const existingTopics = Array.from(
-    new Set(sessions.map((s) => s.topic?.trim()).filter(Boolean) as string[])
+  const categoryOptions = Array.from(
+    new Set([
+      ...categories,
+      ...(activeSession?.topic?.trim() ? [activeSession.topic.trim()] : []),
+    ])
   ).sort((a, b) => a.localeCompare(b));
 
   const handleAddQuickNote = async (e: React.FormEvent) => {
@@ -378,69 +377,27 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           </div>
         )}
 
-        {/* Category/Folder + Tags Editor */}
+        {/* Category (from Sidebar list) + Tags Editor */}
         {activeSession && (
           <div className="mt-2 flex flex-wrap items-center gap-1">
-            <div className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+            <div
+              className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-700"
+              title="Select category (manage categories in Notebooks sidebar)"
+            >
               <Folder className="h-3 w-3 text-amber-500" />
-              {addingTopic ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    handleChangeTopic(topicInput);
-                  }}
-                  className="inline-flex items-center gap-1"
-                >
-                  <input
-                    type="text"
-                    value={topicInput}
-                    onChange={(e) => setTopicInput(e.target.value)}
-                    placeholder="Category..."
-                    autoFocus
-                    className="w-20 bg-transparent text-[10px] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="text-amber-600 hover:text-amber-700"
-                    title="Save category"
-                  >
-                    <Check className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddingTopic(false);
-                      setTopicInput('');
-                    }}
-                    className="text-slate-400 hover:text-slate-600"
-                    title="Cancel"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </form>
-              ) : (
-                <select
-                  value={activeSession.topic || ''}
-                  onChange={(e) => {
-                    if (e.target.value === '__new_topic__') {
-                      setAddingTopic(true);
-                      setTopicInput('');
-                    } else {
-                      handleChangeTopic(e.target.value || null);
-                    }
-                  }}
-                  aria-label="Note Category"
-                  className="bg-transparent text-[10px] font-semibold focus:outline-none"
-                >
-                  <option value="">Uncategorized</option>
-                  {existingTopics.map((topic) => (
-                    <option key={topic} value={topic}>
-                      {topic}
-                    </option>
-                  ))}
-                  <option value="__new_topic__">+ New category...</option>
-                </select>
-              )}
+              <select
+                value={activeSession.topic || ''}
+                onChange={(e) => handleChangeTopic(e.target.value || null)}
+                aria-label="Note Category"
+                className="bg-transparent text-[10px] font-semibold focus:outline-none"
+              >
+                <option value="">Uncategorized</option>
+                {categoryOptions.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
             </div>
 
             {(activeSession.tags || []).map((tag) => (
