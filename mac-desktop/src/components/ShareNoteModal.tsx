@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Check, Copy, Download, ExternalLink, Link2, Scissors, Share2, X } from 'lucide-react';
 import type { SessionDetail } from '../types';
 import {
@@ -111,6 +112,15 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, includeImages]);
+
+  const handleOpenInBrowser = async (url: string) => {
+    if (!url) return;
+    try {
+      await invoke('open_external_url', { url });
+    } catch {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   const handleCopy = async (text: string, kind: 'url' | 'short' | 'gist') => {
     await navigator.clipboard.writeText(text);
@@ -232,14 +242,13 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
             {shareUrl && (
               <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
                 <span>Link size: {(shareUrl.length / 1024).toFixed(1)} KB</span>
-                <a
-                  href={shareUrl}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => void handleOpenInBrowser(shortUrl || shareUrl)}
                   className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline"
                 >
                   Open in Browser <ExternalLink className="h-3 w-3" />
-                </a>
+                </button>
               </div>
             )}
           </div>
