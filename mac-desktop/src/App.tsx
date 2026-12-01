@@ -3,10 +3,15 @@ import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from './store/useAppStore';
 import { SessionsSidebar } from './components/SessionsSidebar';
 import { FieldLogViewer } from './components/FieldLogViewer';
-import { createEmptySlide, SlideReportEditor } from './components/SlideReportEditor';
-import type { ResolvedEntry, SlideDeck, SlideItem } from './types';
+import {
+  createElementsForLayout,
+  createEmptySlide,
+  makeElementId,
+  SlideReportEditor,
+} from './components/SlideReportEditor';
+import type { ResolvedEntry, SlideDeck, SlideElement, SlideItem } from './types';
 
-const SLIDE_DECK_KEY = 'notesync_slide_deck_v1';
+const SLIDE_DECK_KEY = 'notesync_slide_deck_v2';
 const SHOW_REPORT_KEY = 'notesync_show_report';
 
 function createDefaultDeck(title = 'Field Trial Presentation'): SlideDeck {
@@ -24,7 +29,12 @@ function loadSavedDeck(): SlideDeck {
     const raw = localStorage.getItem(SLIDE_DECK_KEY);
     if (!raw) return createDefaultDeck();
     const parsed = JSON.parse(raw) as SlideDeck;
-    if (!parsed || !Array.isArray(parsed.slides) || parsed.slides.length === 0) {
+    if (
+      !parsed ||
+      !Array.isArray(parsed.slides) ||
+      parsed.slides.length === 0 ||
+      !Array.isArray(parsed.slides[0]?.elements)
+    ) {
       return createDefaultDeck();
     }
     return parsed;
@@ -133,17 +143,57 @@ export function App() {
         const base64 = imageCache[entry.image_path] || (await getImageBase64(entry.image_path));
         if (!base64) return;
         const caption = entry.caption || entry.image_file || '';
-        const imgObj = { id: `img_${Date.now()}`, src: base64, caption };
+        const newImgEl: SlideElement = {
+          id: makeElementId(),
+          kind: 'image',
+          x: 15,
+          y: 20,
+          w: 70,
+          h: 54,
+          src: base64,
+        };
 
         let createdId: string | null = null;
         setDeck((prev) => {
           const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
           const current = prev.slides[idx] || prev.slides[0];
-          if (!current || current.layout === 'title' || current.images.length >= 2) {
+          const existingImgs = current ? current.elements.filter((e) => e.kind === 'image') : [];
+
+          if (!current || current.layout === 'title' || existingImgs.length >= 2) {
+            const elements: SlideElement[] = [
+              {
+                id: makeElementId(),
+                kind: 'text',
+                x: 5,
+                y: 5,
+                w: 90,
+                h: 11,
+                text: caption || `Photo (${entry.timestamp})`,
+                fontSize: 18,
+                bold: true,
+                color: '#0F172A',
+              },
+              newImgEl,
+            ];
+            if (caption) {
+              elements.push({
+                id: makeElementId(),
+                kind: 'text',
+                x: 5,
+                y: 77,
+                w: 90,
+                h: 15,
+                text: `[${entry.timestamp}] ${caption}`,
+                fontSize: 13,
+                color: '#334155',
+              });
+            }
             const newSlide: SlideItem = {
-              ...createEmptySlide('media_caption', caption || `Photo (${entry.timestamp})`),
-              body: caption ? `[${entry.timestamp}] ${caption}` : '',
-              images: [imgObj],
+              id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              layout: 'media_caption',
+              elements,
+              bgColor: '#FFFFFF',
+              accentColor: '#F59E0B',
             };
             createdId = newSlide.id;
             const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
@@ -151,32 +201,50 @@ export function App() {
             slides.splice(insertAt, 0, newSlide);
             return { ...prev, slides };
           }
+
+          // Insert into current slide (offset if an image already exists)
+          const placedImg: SlideElement =
+            existingImgs.length === 1
+              ? { ...newImgEl, x: 52, y: 20, w: 43, h: 52 }
+              : { ...newImgEl, x: 10, y: 20, w: 45, h: 52 };
           return {
             ...prev,
             slides: prev.slides.map((s) =>
-              s.id === current.id
-                ? {
-                    ...s,
-                    layout: s.images.length === 0 && !s.body.trim() ? 'media_caption' : s.layout,
-                    images: [...s.images, imgObj],
-                    body: caption
-                      ? s.body
-                        ? `${s.body}\n[${entry.timestamp}] ${caption}`
-                        : `[${entry.timestamp}] ${caption}`
-                      : s.body,
-                  }
-                : s
+              s.id === current.id ? { ...s, elements: [...s.elements, placedImg] } : s
             ),
           };
         });
         if (createdId) setActiveSlideId(createdId);
       } else if (entry.type === 'table_note' && entry.rows && entry.rows.length > 0) {
         const newSlide: SlideItem = {
-          ...createEmptySlide('table', entry.title || `Table (${entry.timestamp})`),
-          table: {
-            title: entry.title || 'Standard Table',
-            rows: entry.rows.map((r) => [...r]),
-          },
+          id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          layout: 'table',
+          elements: [
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 5,
+              y: 5,
+              w: 90,
+              h: 11,
+              text: entry.title || `Table (${entry.timestamp})`,
+              fontSize: 18,
+              bold: true,
+              color: '#0F172A',
+            },
+            {
+              id: makeElementId(),
+              kind: 'table',
+              x: 5,
+              y: 19,
+              w: 90,
+              h: 72,
+              rows: entry.rows.map((r) => [...r]),
+              fontSize: 12,
+            },
+          ],
+          bgColor: '#FFFFFF',
+          accentColor: '#F59E0B',
         };
         setDeck((prev) => {
           const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
@@ -194,8 +262,35 @@ export function App() {
           const current = prev.slides[idx] || prev.slides[0];
           if (!current || current.layout === 'title') {
             const newSlide: SlideItem = {
-              ...createEmptySlide('content', activeSession?.title || 'Field Notes'),
-              body: line,
+              id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              layout: 'content',
+              elements: [
+                {
+                  id: makeElementId(),
+                  kind: 'text',
+                  x: 5,
+                  y: 6,
+                  w: 90,
+                  h: 11,
+                  text: activeSession?.title || 'Field Notes',
+                  fontSize: 20,
+                  bold: true,
+                  color: '#0F172A',
+                },
+                {
+                  id: makeElementId(),
+                  kind: 'text',
+                  x: 5,
+                  y: 20,
+                  w: 90,
+                  h: 70,
+                  text: line,
+                  fontSize: 14,
+                  color: '#1E293B',
+                },
+              ],
+              bgColor: '#FFFFFF',
+              accentColor: '#F59E0B',
             };
             createdId = newSlide.id;
             const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
@@ -203,12 +298,42 @@ export function App() {
             slides.splice(insertAt, 0, newSlide);
             return { ...prev, slides };
           }
+
+          // Append to the last non-title text element, or add a new text box
+          const textEls = current.elements.filter((e) => e.kind === 'text');
+          const bodyEl = textEls.length > 1 ? textEls[textEls.length - 1] : textEls[0];
+          if (bodyEl) {
+            return {
+              ...prev,
+              slides: prev.slides.map((s) =>
+                s.id === current.id
+                  ? {
+                      ...s,
+                      elements: s.elements.map((el) =>
+                        el.id === bodyEl.id
+                          ? { ...el, text: el.text ? `${el.text}\n${line}` : line }
+                          : el
+                      ),
+                    }
+                  : s
+              ),
+            };
+          }
+          const addedText: SlideElement = {
+            id: makeElementId(),
+            kind: 'text',
+            x: 5,
+            y: 20,
+            w: 90,
+            h: 35,
+            text: line,
+            fontSize: 14,
+            color: '#1E293B',
+          };
           return {
             ...prev,
             slides: prev.slides.map((s) =>
-              s.id === current.id
-                ? { ...s, body: s.body ? `${s.body}\n${line}` : line }
-                : s
+              s.id === current.id ? { ...s, elements: [...s.elements, addedText] } : s
             ),
           };
         });
@@ -221,10 +346,35 @@ export function App() {
   const handleInsertCroppedImage = useCallback(
     (dataUrl: string, caption: string) => {
       setShowReport(true);
+      const elements: SlideElement[] = [
+        {
+          id: makeElementId(),
+          kind: 'text',
+          x: 5,
+          y: 5,
+          w: 90,
+          h: 11,
+          text: caption.trim() || 'Cropped Image',
+          fontSize: 18,
+          bold: true,
+          color: '#0F172A',
+        },
+        {
+          id: makeElementId(),
+          kind: 'image',
+          x: 12,
+          y: 19,
+          w: 76,
+          h: 62,
+          src: dataUrl,
+        },
+      ];
       const newSlide: SlideItem = {
-        ...createEmptySlide('media_caption', caption || 'Cropped Image'),
-        body: caption.trim(),
-        images: [{ id: `img_${Date.now()}`, src: dataUrl, caption: caption.trim() }],
+        id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        layout: 'media_caption',
+        elements,
+        bgColor: '#FFFFFF',
+        accentColor: '#F59E0B',
       };
       setDeck((prev) => {
         const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
@@ -241,28 +391,133 @@ export function App() {
   const handleInsertAll = useCallback(async () => {
     if (!activeSession) return;
     setShowReport(true);
-    const titleSlide = createEmptySlide('title', activeSession.title);
-    titleSlide.subtitle = `${new Date(activeSession.created_at).toLocaleDateString()}${
-      activeSession.tags?.length ? ` · ${activeSession.tags.map((t) => `#${t}`).join(' ')}` : ''
-    }`;
+    const titleEls = createElementsForLayout('title', activeSession.title);
+    if (titleEls[1]) {
+      titleEls[1].text = `${new Date(activeSession.created_at).toLocaleDateString()}${
+        activeSession.tags?.length ? ` · ${activeSession.tags.map((t) => `#${t}`).join(' ')}` : ''
+      }`;
+    }
+    const titleSlide: SlideItem = {
+      id: `slide_${Date.now()}_title`,
+      layout: 'title',
+      elements: titleEls,
+      bgColor: '#FFFFFF',
+      accentColor: '#F59E0B',
+    };
 
     const generated: SlideItem[] = [titleSlide];
     for (const entry of activeSession.entries) {
       if (entry.type === 'image_note' && entry.image_path) {
         const base64 = imageCache[entry.image_path] || (await getImageBase64(entry.image_path));
         const cap = entry.caption || entry.image_file || '';
-        const s = createEmptySlide('media_caption', cap || `Photo (${entry.timestamp})`);
-        s.body = cap ? `[${entry.timestamp}] ${cap}` : '';
-        if (base64) s.images = [{ id: `img_${Date.now()}_${entry.id}`, src: base64, caption: cap }];
-        generated.push(s);
+        const els: SlideElement[] = [
+          {
+            id: makeElementId(),
+            kind: 'text',
+            x: 5,
+            y: 5,
+            w: 90,
+            h: 11,
+            text: cap || `Photo (${entry.timestamp})`,
+            fontSize: 18,
+            bold: true,
+            color: '#0F172A',
+          },
+        ];
+        if (base64) {
+          els.push({
+            id: makeElementId(),
+            kind: 'image',
+            x: 15,
+            y: 19,
+            w: 70,
+            h: 58,
+            src: base64,
+          });
+        }
+        if (cap) {
+          els.push({
+            id: makeElementId(),
+            kind: 'text',
+            x: 5,
+            y: 80,
+            w: 90,
+            h: 12,
+            text: `[${entry.timestamp}] ${cap}`,
+            fontSize: 12,
+            color: '#334155',
+          });
+        }
+        generated.push({
+          id: `slide_${Date.now()}_${entry.id}`,
+          layout: 'media_caption',
+          elements: els,
+          bgColor: '#FFFFFF',
+          accentColor: '#F59E0B',
+        });
       } else if (entry.type === 'table_note' && entry.rows && entry.rows.length > 0) {
-        const s = createEmptySlide('table', entry.title || `Table (${entry.timestamp})`);
-        s.table = { title: entry.title || 'Standard Table', rows: entry.rows.map((r) => [...r]) };
-        generated.push(s);
+        generated.push({
+          id: `slide_${Date.now()}_${entry.id}`,
+          layout: 'table',
+          elements: [
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 5,
+              y: 5,
+              w: 90,
+              h: 11,
+              text: entry.title || `Table (${entry.timestamp})`,
+              fontSize: 18,
+              bold: true,
+              color: '#0F172A',
+            },
+            {
+              id: makeElementId(),
+              kind: 'table',
+              x: 5,
+              y: 19,
+              w: 90,
+              h: 72,
+              rows: entry.rows.map((r) => [...r]),
+              fontSize: 12,
+            },
+          ],
+          bgColor: '#FFFFFF',
+          accentColor: '#F59E0B',
+        });
       } else {
-        const s = createEmptySlide('content', `${activeSession.title} (${entry.timestamp})`);
-        s.body = entry.content || '';
-        generated.push(s);
+        generated.push({
+          id: `slide_${Date.now()}_${entry.id}`,
+          layout: 'content',
+          elements: [
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 5,
+              y: 5,
+              w: 90,
+              h: 11,
+              text: `${activeSession.title} (${entry.timestamp})`,
+              fontSize: 18,
+              bold: true,
+              color: '#0F172A',
+            },
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 5,
+              y: 20,
+              w: 90,
+              h: 70,
+              text: entry.content || '',
+              fontSize: 14,
+              color: '#1E293B',
+            },
+          ],
+          bgColor: '#FFFFFF',
+          accentColor: '#F59E0B',
+        });
       }
     }
 
@@ -333,7 +588,7 @@ export function App() {
           onExportNotePdf={() => void handleExportNotePdf()}
         />
 
-        {/* Drag Handle & Column 3: Slide-Style Report Editor */}
+        {/* Drag Handle & Column 3: Free-Canvas Slide Report Editor */}
         {showReport && (
           <>
             <div
@@ -349,7 +604,9 @@ export function App() {
               onSelectSlide={setActiveSlideId}
               onChangeDeck={(updater) => setDeck((prev) => updater(prev))}
               onResetDeck={() => {
-                const fresh = createDefaultDeck(activeSession?.title || 'Field Trial Presentation');
+                const fresh = createDefaultDeck(
+                  activeSession?.title || 'Field Trial Presentation'
+                );
                 setDeck(fresh);
                 setActiveSlideId(fresh.slides[0].id);
               }}
@@ -434,61 +691,77 @@ export function App() {
         </article>
       )}
 
-      {/* Dedicated Printable Slides View */}
+      {/* Dedicated Printable Slides View (1:1 Free-Canvas Layout) */}
       {printingMode === 'slides' && (
         <div className="hidden bg-white print:block">
           {deck.slides.map((s, idx) => (
             <section
               key={s.id}
-              style={{ backgroundColor: s.bgColor || '#FFFFFF' }}
-              className="flex h-[95vh] break-after-page flex-col justify-between border border-slate-200 p-10"
+              style={{
+                backgroundColor: s.bgColor || '#FFFFFF',
+                aspectRatio: deck.aspect === '16:9' ? '16 / 9' : '4 / 3',
+              }}
+              className="relative mx-auto mb-4 w-full break-after-page overflow-hidden border border-slate-200"
             >
-              <div>
+              <div
+                style={{ backgroundColor: s.accentColor || '#F59E0B' }}
+                className="absolute inset-x-0 top-0 h-1.5"
+              />
+              {s.elements.map((el) => (
                 <div
-                  style={{ backgroundColor: s.accentColor || '#F59E0B' }}
-                  className="mb-6 h-1.5 w-full"
-                />
-                <h2 className="text-2xl font-bold text-slate-900">{s.title}</h2>
-                {s.subtitle && <p className="mt-2 text-base text-slate-600">{s.subtitle}</p>}
-                {s.body && (
-                  <p className="mt-4 whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
-                    {s.body}
-                  </p>
-                )}
-                {s.images.length > 0 && (
-                  <div className="mt-4 grid grid-cols-2 gap-4">
-                    {s.images.map((im) => (
-                      <img
-                        key={im.id}
-                        src={im.src}
-                        alt={im.caption || ''}
-                        className="max-h-[420px] w-full object-contain"
-                      />
-                    ))}
-                  </div>
-                )}
-                {s.table && s.table.rows.length > 0 && (
-                  <table className="mt-4 w-full border-collapse text-xs">
-                    <tbody>
-                      {s.table.rows.map((row, rIdx) => (
-                        <tr key={rIdx}>
-                          {row.map((cell, cIdx) => (
-                            <td
-                              key={cIdx}
-                              className={`border border-slate-300 px-2 py-1 ${
-                                rIdx === 0 ? 'bg-slate-100 font-bold' : ''
-                              }`}
-                            >
-                              {cell}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-              <div className="text-right text-[10px] text-slate-400">
+                  key={el.id}
+                  style={{
+                    left: `${el.x}%`,
+                    top: `${el.y}%`,
+                    width: `${el.w}%`,
+                    height: `${el.h}%`,
+                    backgroundColor:
+                      el.kind === 'text' && el.fillColor && el.fillColor !== 'transparent'
+                        ? el.fillColor
+                        : undefined,
+                  }}
+                  className="absolute overflow-hidden"
+                >
+                  {el.kind === 'text' && (
+                    <div
+                      style={{
+                        fontSize: `${el.fontSize || 14}pt`,
+                        fontWeight: el.bold ? 700 : 400,
+                        fontStyle: el.italic ? 'italic' : 'normal',
+                        textAlign: el.align || 'left',
+                        color: el.color || '#0F172A',
+                      }}
+                      className="whitespace-pre-wrap p-1.5 leading-snug"
+                    >
+                      {el.text}
+                    </div>
+                  )}
+                  {el.kind === 'image' && el.src && (
+                    <img src={el.src} alt="" className="h-full w-full object-contain" />
+                  )}
+                  {el.kind === 'table' && el.rows && (
+                    <table className="w-full border-collapse text-xs">
+                      <tbody>
+                        {el.rows.map((row, rIdx) => (
+                          <tr key={rIdx}>
+                            {row.map((cell, cIdx) => (
+                              <td
+                                key={cIdx}
+                                className={`border border-slate-300 px-1.5 py-1 ${
+                                  rIdx === 0 ? 'bg-slate-100 font-bold' : ''
+                                }`}
+                              >
+                                {cell}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ))}
+              <div className="absolute bottom-2 right-4 text-[10px] text-slate-400">
                 Slide {idx + 1} / {deck.slides.length}
               </div>
             </section>

@@ -36,29 +36,37 @@ export interface SessionDetail {
   entries: ResolvedEntry[];
 }
 
-export type SlideLayout = 'title' | 'content' | 'two_column' | 'media_caption' | 'table';
+export type SlideLayout = 'title' | 'content' | 'two_column' | 'media_caption' | 'table' | 'blank';
 export type SlideAspect = '16:9' | '4:3';
+export type SlideElementKind = 'text' | 'image' | 'table';
 
-export interface SlideElementImage {
+export interface SlideElement {
   id: string;
-  src: string;
-  caption?: string;
-}
-
-export interface SlideTableData {
-  title?: string;
-  rows: string[][];
+  kind: SlideElementKind;
+  // Percentage coordinates (0..100) relative to slide canvas -> 1:1 with PPTX
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  // Text properties
+  text?: string;
+  fontSize?: number; // pt
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right';
+  color?: string;
+  fillColor?: string;
+  borderColor?: string;
+  // Image properties
+  src?: string;
+  // Table properties
+  rows?: string[][];
 }
 
 export interface SlideItem {
   id: string;
-  layout: SlideLayout;
-  title: string;
-  subtitle?: string;
-  body: string;
-  rightBody?: string;
-  images: SlideElementImage[];
-  table?: SlideTableData | null;
+  layout?: SlideLayout;
+  elements: SlideElement[];
   bgColor?: string;
   accentColor?: string;
   notes?: string;

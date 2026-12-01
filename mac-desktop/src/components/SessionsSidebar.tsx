@@ -287,58 +287,29 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               </button>
             </div>
 
-            {allTopics.length > 0 && (
+            {allTags.length > 0 && (
               <div className="flex flex-wrap gap-1 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setSelectedTopic('all')}
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                    selectedTopic === 'all'
-                      ? 'bg-slate-800 text-white'
-                      : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
-                  }`}
-                >
-                  All Categories
-                </button>
-                {allTopics.map((topic) => (
+                {allTags.map((tag) => (
                   <button
-                    key={topic}
+                    key={tag}
                     type="button"
-                    onClick={() => setSelectedTopic(selectedTopic === topic ? 'all' : topic)}
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                      selectedTopic === topic
+                    onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                      selectedTag === tag
                         ? 'bg-amber-500 text-white'
                         : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
                     }`}
                   >
-                    <Folder className="h-2.5 w-2.5" />
-                    {topic}
+                    #{tag}
                   </button>
                 ))}
-                {sessions.some((s) => !s.topic?.trim()) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedTopic(
-                        selectedTopic === '__uncategorized__' ? 'all' : '__uncategorized__'
-                      )
-                    }
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                      selectedTopic === '__uncategorized__'
-                        ? 'bg-slate-700 text-white'
-                        : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
-                    }`}
-                  >
-                    Uncategorized
-                  </button>
-                )}
               </div>
             )}
           </div>
         )}
       </div>
 
-      {/* Collapsible Category Manager */}
+      {/* Unified Collapsible Category Filter & Manager */}
       <div className="border-b border-slate-200 px-2.5 py-2">
         <button
           type="button"
@@ -375,53 +346,79 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               </button>
             </form>
 
-            {categories.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                {categories.map((cat) => (
-                  <span
-                    key={cat}
-                    className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white py-0.5 pl-2 pr-1 text-[10px] font-semibold text-slate-700"
-                  >
-                    <Folder className="h-2.5 w-2.5 text-amber-500" />
-                    {cat}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (selectedTopic === cat) setSelectedTopic('all');
-                        removeCategory(cat);
-                      }}
-                      className="rounded-full p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      title={`Remove category "${cat}"`}
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Tags Filter */}
-      <div className="px-2.5 pt-1.5">
-
-        {allTags.length > 0 && (
-          <div className="flex flex-wrap gap-1 pt-0.5">
-            {allTags.map((tag) => (
+            <div className="flex flex-wrap gap-1">
               <button
-                key={tag}
                 type="button"
-                onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
+                onClick={() => setSelectedTopic('all')}
                 className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                  selectedTag === tag
-                    ? 'bg-amber-500 text-white'
-                    : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
+                  selectedTopic === 'all'
+                    ? 'bg-slate-800 text-white'
+                    : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
                 }`}
               >
-                #{tag}
+                All
               </button>
-            ))}
+              {allTopics.map((cat) => {
+                const isSelected = selectedTopic === cat;
+                const isSaved = categories.includes(cat);
+                return (
+                  <span
+                    key={cat}
+                    className={`inline-flex items-center gap-1 rounded-full border py-0.5 pl-2 text-[10px] font-semibold transition ${
+                      isSaved ? 'pr-1' : 'pr-2'
+                    } ${
+                      isSelected
+                        ? 'border-amber-500 bg-amber-500 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-amber-400'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTopic(isSelected ? 'all' : cat)}
+                      className="inline-flex items-center gap-1"
+                      title={`Filter by "${cat}"`}
+                    >
+                      <Folder className={`h-2.5 w-2.5 ${isSelected ? 'text-white' : 'text-amber-500'}`} />
+                      {cat}
+                    </button>
+                    {isSaved && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedTopic === cat) setSelectedTopic('all');
+                          removeCategory(cat);
+                        }}
+                        className={`rounded-full p-0.5 ${
+                          isSelected
+                            ? 'text-white/80 hover:bg-amber-600 hover:text-white'
+                            : 'text-slate-400 hover:bg-rose-50 hover:text-rose-600'
+                        }`}
+                        title={`Remove category "${cat}"`}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+              {sessions.some((s) => !s.topic?.trim()) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedTopic(
+                      selectedTopic === '__uncategorized__' ? 'all' : '__uncategorized__'
+                    )
+                  }
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                    selectedTopic === '__uncategorized__'
+                      ? 'bg-slate-700 text-white'
+                      : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
+                  }`}
+                >
+                  Uncategorized
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
