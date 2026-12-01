@@ -3,15 +3,20 @@ import type {
   ImageNoteEntry,
   LocalImageBlob,
   LocalSession,
+  LocalTag,
   SessionEntry,
   SessionJson,
   TableNoteEntry,
   TextNoteEntry,
 } from './types';
 
+export const DEFAULT_PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
+const TAGS_SEEDED_KEY = 'linelog_tags_seeded';
+
 class LineLogDatabase extends Dexie {
   sessions!: EntityTable<LocalSession, 'session_id'>;
   images!: EntityTable<LocalImageBlob, 'key'>;
+  tags!: EntityTable<LocalTag, 'name'>;
 
   constructor() {
     super('LineLogDB');
@@ -19,6 +24,37 @@ class LineLogDatabase extends Dexie {
       sessions: 'session_id, updated_at, created_at',
       images: 'key, session_id, sync_status',
     });
+    this.version(2)
+      .stores({
+        sessions: 'session_id, updated_at, created_at, topic',
+        images: 'key, session_id, sync_status',
+        tags: 'name, created_at',
+      })
+      .upgrade(async (tx) => {
+        const nowIso = formatLocalIsoWithOffset(new Date());
+        const seenLower = new Set<string>();
+        const toPut: LocalTag[] = [];
+
+        const addUnique = (raw: string) => {
+          const trimmed = raw.trim();
+          if (!trimmed) return;
+          const lower = trimmed.toLowerCase();
+          if (seenLower.has(lower)) return;
+          seenLower.add(lower);
+          toPut.push({ name: trimmed, created_at: nowIso });
+        };
+
+        for (const preset of DEFAULT_PRESET_TAGS) addUnique(preset);
+        const existingSessions = (await tx.table('sessions').toArray()) as LocalSession[];
+        for (const s of existingSessions) {
+          for (const t of s.tags || []) addUnique(t);
+        }
+
+        if (toPut.length > 0) {
+          await tx.table('tags').bulkPut(toPut);
+        }
+        localStorage.setItem(TAGS_SEEDED_KEY, '1');
+      });
   }
 }
 
@@ -105,11 +141,59 @@ export async function togglePinSession(sessionId: string): Promise<void> {
 export async function updateSessionTags(sessionId: string, tags: string[]): Promise<void> {
   const session = await db.sessions.get(sessionId);
   if (!session) return;
-  const cleaned = Array.from(new Set(tags.map((t) => t.trim()).filter(Boolean)));
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of tags) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    cleaned.push(trimmed);
+  }
   await db.sessions.update(sessionId, {
     tags: cleaned,
     updated_at: formatLocalIsoWithOffset(new Date()),
   });
+}
+
+export async function getAllTags(): Promise<string[]> {
+  if (!localStorage.getItem(TAGS_SEEDED_KEY)) {
+    const existing = await db.tags.toArray();
+    if (existing.length === 0) {
+      const nowIso = formatLocalIsoWithOffset(new Date());
+      await db.tags.bulkPut(
+        DEFAULT_PRESET_TAGS.map((name) => ({ name, created_at: nowIso }))
+      );
+    }
+    localStorage.setItem(TAGS_SEEDED_KEY, '1');
+  }
+  const all = await db.tags.toArray();
+  return all.map((t) => t.name).sort((a, b) => a.localeCompare(b));
+}
+
+export async function addCustomTag(rawName: string): Promise<string | null> {
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  const existing = await db.tags.toArray();
+  const match = existing.find((t) => t.name.toLowerCase() === lower);
+  if (match) return match.name;
+
+  await db.tags.put({
+    name: trimmed,
+    created_at: formatLocalIsoWithOffset(new Date()),
+  });
+  return trimmed;
+}
+
+export async function removeCustomTag(name: string): Promise<void> {
+  const lower = name.trim().toLowerCase();
+  const existing = await db.tags.toArray();
+  const matches = existing.filter((t) => t.name.toLowerCase() === lower).map((t) => t.name);
+  if (matches.length > 0) {
+    await db.tags.bulkDelete(matches);
+  }
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {

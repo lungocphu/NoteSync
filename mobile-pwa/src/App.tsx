@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addCustomTag,
   addImageNote,
   addTableNote,
   addTextNote,
@@ -31,6 +32,8 @@ import {
   db,
   deleteSession,
   deleteSessionEntry,
+  getAllTags,
+  removeCustomTag,
   togglePinSession,
   updateEntryContent,
   updateSessionTags,
@@ -57,7 +60,6 @@ import {
 } from './services/driveSync';
 
 const ACTIVE_SESSION_KEY = 'linelog_active_session_id';
-const PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
 const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
 
 export function App() {
@@ -87,6 +89,7 @@ export function App() {
   const [noteFilter, setNoteFilter] = useState<'all' | 'pinned'>('all');
   const [showTagPicker, setShowTagPicker] = useState(false);
   const [customTagInput, setCustomTagInput] = useState('');
+  const [globalTags, setGlobalTags] = useState<string[]>([]);
 
   const [showSettings, setShowSettings] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -195,7 +198,11 @@ export function App() {
   }, [clearRetryTimer]);
 
   const loadSessions = useCallback(async () => {
-    const all = await db.sessions.orderBy('updated_at').reverse().toArray();
+    const [all, tags] = await Promise.all([
+      db.sessions.orderBy('updated_at').reverse().toArray(),
+      getAllTags(),
+    ]);
+    setGlobalTags(tags);
     if (all.length === 0) {
       const initial = await createNewSession('Quick Note 1', ['Work']);
       setSessions([initial]);
@@ -355,11 +362,42 @@ export function App() {
   const handleAddCustomTag = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeSession || !customTagInput.trim()) return;
+    const canonical = await addCustomTag(customTagInput);
+    if (!canonical) return;
     const current = activeSession.tags || [];
-    await updateSessionTags(activeSession.session_id, [...current, customTagInput.trim()]);
+    const alreadyOnSession = current.some(
+      (t) => t.toLowerCase() === canonical.toLowerCase()
+    );
+    if (!alreadyOnSession) {
+      await updateSessionTags(activeSession.session_id, [...current, canonical]);
+    }
     setCustomTagInput('');
     await loadSessions();
   };
+
+  const handleRemoveGlobalTag = async (tag: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    await removeCustomTag(tag);
+    await loadSessions();
+  };
+
+  const sortedAvailableTags = useMemo(() => {
+    const activeLower = new Set((activeSession?.tags || []).map((t) => t.toLowerCase()));
+    const usageCounts = new Map<string, number>();
+    for (const s of sessions) {
+      for (const t of s.tags || []) {
+        const lower = t.toLowerCase();
+        usageCounts.set(lower, (usageCounts.get(lower) || 0) + 1);
+      }
+    }
+    return globalTags
+      .filter((t) => !activeLower.has(t.toLowerCase()))
+      .sort((a, b) => {
+        const diff =
+          (usageCounts.get(b.toLowerCase()) || 0) - (usageCounts.get(a.toLowerCase()) || 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
+  }, [globalTags, activeSession, sessions]);
 
   const handlePhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -709,15 +747,28 @@ export function App() {
 
               {showTagPicker && (
                 <>
-                  {PRESET_TAGS.filter((t) => !(activeSession?.tags || []).includes(t)).map((tag) => (
-                    <button
+                  {sortedAvailableTags.map((tag) => (
+                    <span
                       key={tag}
-                      type="button"
-                      onClick={() => handleToggleTag(tag)}
-                      className="rounded-full border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-amber-500 dark:border-slate-700 dark:text-slate-400"
+                      className="inline-flex items-center gap-1 rounded-full border border-slate-300 pl-2 pr-1 py-0.5 text-[11px] font-medium text-slate-600 hover:border-amber-500 dark:border-slate-700 dark:text-slate-400"
                     >
-                      + {tag}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTag(tag)}
+                        className="hover:text-amber-600 dark:hover:text-amber-400"
+                      >
+                        + {tag}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => handleRemoveGlobalTag(tag, e)}
+                        className="rounded-full p-0.5 text-slate-400 hover:bg-slate-200 hover:text-rose-500 dark:hover:bg-slate-700"
+                        title={`Remove "${tag}" from tag list`}
+                        aria-label={`Remove ${tag} from tag list`}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </span>
                   ))}
                   <form onSubmit={handleAddCustomTag} className="inline-flex items-center gap-1">
                     <input

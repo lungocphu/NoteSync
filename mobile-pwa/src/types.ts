@@ -54,4 +54,9 @@ export interface LocalImageBlob {
   drive_file_id?: string;
 }
 
+export interface LocalTag {
+  name: string;
+  created_at: string;
+}
+
 export type GlobalSyncState = 'offline' | 'pending' | 'syncing' | 'synced' | 'error';
