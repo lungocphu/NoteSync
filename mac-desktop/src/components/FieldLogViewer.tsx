@@ -7,11 +7,13 @@ import {
   FileSpreadsheet,
   Image as ImageIcon,
   ImagePlus,
+  Languages,
   MessageSquareText,
   PanelRightClose,
   PanelRightOpen,
   Pin,
   Plus,
+  Printer,
   Send,
   Share2,
   Trash2,
@@ -23,6 +25,7 @@ import { ImageCropEditModal } from './ImageCropEditModal';
 import { TableImportModal } from './TableImportModal';
 import { ResizableTable } from './ResizableTable';
 import { ShareNoteModal } from './ShareNoteModal';
+import { translateViToEn } from '../utils/translateViToEn';
 
 const PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
 const IMAGE_SIZES = [
@@ -39,6 +42,7 @@ interface FieldLogViewerProps {
   onInsertEntry: (entry: ResolvedEntry) => Promise<void> | void;
   onInsertCroppedImage: (dataUrl: string, caption: string) => void;
   onInsertAll: () => Promise<void> | void;
+  onExportNotePdf: () => void;
 }
 
 export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
@@ -48,6 +52,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   onInsertEntry,
   onInsertCroppedImage,
   onInsertAll,
+  onExportNotePdf,
 }) => {
   const {
     activeSession,
@@ -81,6 +86,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [imageMaxWidth, setImageMaxWidth] = useState<number>(1600);
   const [savingImage, setSavingImage] = useState(false);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [translatingId, setTranslatingId] = useState<string | null>(null);
+  const [translateError, setTranslateError] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -194,6 +202,38 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     setQuickNote('');
   };
 
+  const handleTranslateEntry = async (entry: ResolvedEntry) => {
+    const sourceText =
+      entry.type === 'text_note'
+        ? entry.content || ''
+        : entry.type === 'image_note'
+          ? entry.caption || ''
+          : entry.title || '';
+    if (!sourceText.trim()) return;
+    setTranslatingId(entry.id);
+    setTranslateError(null);
+    try {
+      const en = await translateViToEn(sourceText);
+      setTranslations((prev) => ({ ...prev, [entry.id]: en }));
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : 'Translation failed');
+    } finally {
+      setTranslatingId(null);
+    }
+  };
+
+  const handleInsertTranslatedEntry = async (entry: ResolvedEntry) => {
+    const enText = translations[entry.id];
+    if (!enText) return;
+    if (entry.type === 'text_note') {
+      await onInsertEntry({ ...entry, content: enText });
+    } else if (entry.type === 'image_note') {
+      await onInsertEntry({ ...entry, caption: enText });
+    } else if (entry.type === 'table_note') {
+      await onInsertEntry({ ...entry, title: enText });
+    }
+  };
+
   return (
     <section
       style={showReport ? { width } : undefined}
@@ -244,6 +284,15 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
 
                 {activeSession.entries.length > 0 && (
                   <>
+                    <button
+                      type="button"
+                      onClick={onExportNotePdf}
+                      className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                      title="Export Note directly to PDF"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      PDF
+                    </button>
                     <button
                       type="button"
                       onClick={() => setShowShareModal(true)}
@@ -383,6 +432,14 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
 
       {/* Entries Stream */}
       <div className="flex-1 space-y-3 overflow-y-auto bg-slate-50/50 p-3">
+        {translateError && (
+          <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
+            <span>{translateError}</span>
+            <button type="button" onClick={() => setTranslateError(null)}>
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {!activeSession ? (
           <div className="mt-10 text-center text-xs text-slate-400">
             Select or create a note from the sidebar.
@@ -431,6 +488,18 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                       >
                         <Crop className="h-3 w-3" />
                         Crop
+                      </button>
+                    )}
+                    {(entry.content || entry.caption || entry.title) && (
+                      <button
+                        type="button"
+                        disabled={translatingId === entry.id}
+                        onClick={() => void handleTranslateEntry(entry)}
+                        className="flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                        title="Translate Vietnamese to English"
+                      >
+                        <Languages className="h-3 w-3" />
+                        {translatingId === entry.id ? '...' : 'VI→EN'}
                       </button>
                     )}
                     <button
@@ -538,6 +607,52 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                   <p className="whitespace-pre-wrap px-3 py-2.5 text-xs leading-relaxed text-slate-800">
                     {entry.content}
                   </p>
+                )}
+
+                {translations[entry.id] && (
+                  <div className="border-t border-blue-100 bg-blue-50/60 px-3 py-2">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wide text-blue-700">
+                        English (VI → EN)
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(translations[entry.id]);
+                          }}
+                          className="rounded border border-blue-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-100"
+                        >
+                          Copy EN
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleInsertTranslatedEntry(entry)}
+                          className="flex items-center gap-0.5 rounded bg-blue-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-blue-700"
+                        >
+                          Insert EN
+                          <ArrowRight className="h-2.5 w-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTranslations((prev) => {
+                              const next = { ...prev };
+                              delete next[entry.id];
+                              return next;
+                            })
+                          }
+                          className="text-slate-400 hover:text-slate-700"
+                          title="Close translation"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-800">
+                      {translations[entry.id]}
+                    </p>
+                  </div>
                 )}
               </div>
             );

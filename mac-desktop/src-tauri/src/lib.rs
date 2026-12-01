@@ -802,6 +802,90 @@ fn shorten_url(url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn translate_text(text: String, source_lang: String, target_lang: String) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let sl = if source_lang.trim().is_empty() { "vi" } else { source_lang.trim() };
+    let tl = if target_lang.trim().is_empty() { "en" } else { target_lang.trim() };
+    let q_arg = format!("q={trimmed}");
+    let sl_arg = format!("sl={sl}");
+    let tl_arg = format!("tl={tl}");
+
+    let output = Command::new("curl")
+        .args([
+            "-sS",
+            "-f",
+            "--max-time",
+            "10",
+            "-X",
+            "POST",
+            "-d",
+            "client=gtx",
+            "-d",
+            &sl_arg,
+            "-d",
+            &tl_arg,
+            "-d",
+            "dt=t",
+            "--data-urlencode",
+            &q_arg,
+            "https://translate.googleapis.com/translate_a/single",
+        ])
+        .output()
+        .map_err(|e| format!("Failed to invoke curl for translation: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Translation request failed: {stderr}"));
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Failed to parse translation response: {e}"))?;
+    let mut translated = String::new();
+    if let Some(segments) = json.get(0).and_then(|v| v.as_array()) {
+        for seg in segments {
+            if let Some(part) = seg.get(0).and_then(|v| v.as_str()) {
+                translated.push_str(part);
+            }
+        }
+    }
+    if translated.is_empty() {
+        return Err("Translation returned empty result".to_string());
+    }
+    Ok(translated)
+}
+
+#[tauri::command]
+fn open_google_editor_window(
+    app: AppHandle,
+    url: String,
+    title: String,
+) -> Result<(), String> {
+    let parsed: tauri::Url = url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
+    if let Some(existing) = app.get_webview_window("google-editor") {
+        let _ = existing.set_focus();
+        let _ = existing.navigate(parsed);
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        "google-editor",
+        tauri::WebviewUrl::External(parsed),
+    )
+    .title(if title.trim().is_empty() {
+        "NoteSync — Google Docs / Slides".to_string()
+    } else {
+        title
+    })
+    .inner_size(1180.0, 820.0)
+    .build()
+    .map_err(|e| format!("Failed to open Google Editor window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 fn read_image_base64(image_path: String) -> Result<String, String> {
     let path = Path::new(&image_path);
     let bytes = fs::read(path).map_err(|e| format!("Failed to read image {image_path}: {e}"))?;
@@ -846,7 +930,9 @@ pub fn run() {
             write_session_file_bytes,
             start_google_oauth_desktop,
             open_external_url,
-            shorten_url
+            shorten_url,
+            translate_text,
+            open_google_editor_window
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

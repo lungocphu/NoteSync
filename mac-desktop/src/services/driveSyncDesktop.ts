@@ -302,7 +302,8 @@ export async function syncDesktopWithGoogleDrive(
 
 export async function exportReportToGoogleDocs(
   docxBlob: Blob,
-  title: string
+  title: string,
+  openInExternalBrowser = true
 ): Promise<{ id: string; webViewLink: string }> {
   const token = await authorizeDesktopDrive();
   const noteSyncRootId = await ensureFolder(token, 'NoteSync');
@@ -335,6 +336,30 @@ export async function exportReportToGoogleDocs(
   );
   const data = (await res.json()) as { id: string; webViewLink?: string };
   const webViewLink = data.webViewLink || `https://docs.google.com/document/d/${data.id}/edit`;
-  await invoke('open_external_url', { url: webViewLink });
+  if (openInExternalBrowser) {
+    await invoke('open_external_url', { url: webViewLink });
+  }
+  return { id: data.id, webViewLink };
+}
+
+export async function createGoogleSlidesPresentation(
+  title: string
+): Promise<{ id: string; webViewLink: string }> {
+  const token = await authorizeDesktopDrive();
+  const noteSyncRootId = await ensureFolder(token, 'NoteSync');
+  const reportsFolderId = await ensureFolder(token, 'Reports', noteSyncRootId);
+
+  const res = await driveFetch(`${DRIVE_API}/files?fields=id,webViewLink`, token, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: title.trim() || 'NoteSync Presentation',
+      mimeType: 'application/vnd.google-apps.presentation',
+      parents: [reportsFolderId],
+    }),
+  });
+  const data = (await res.json()) as { id: string; webViewLink?: string };
+  const webViewLink =
+    data.webViewLink || `https://docs.google.com/presentation/d/${data.id}/edit`;
   return { id: data.id, webViewLink };
 }

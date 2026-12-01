@@ -12,6 +12,16 @@ import {
 } from 'lucide-react';
 
 type EditTool = 'crop' | 'pen' | 'arrow' | 'rect' | 'text';
+type CropAspect = 'free' | '3:2' | '3:4' | '4:3' | '16:9' | '1:1';
+
+const CROP_ASPECTS: Array<{ id: CropAspect; label: string; ratio: number | null }> = [
+  { id: 'free', label: 'Free', ratio: null },
+  { id: '3:2', label: '3:2', ratio: 3 / 2 },
+  { id: '3:4', label: '3:4', ratio: 3 / 4 },
+  { id: '4:3', label: '4:3', ratio: 4 / 3 },
+  { id: '16:9', label: '16:9', ratio: 16 / 9 },
+  { id: '1:1', label: '1:1', ratio: 1 },
+];
 
 const COLORS = ['#EF4444', '#2563EB', '#F59E0B', '#16A34A', '#0F172A'] as const;
 const IMAGE_SIZES = [
@@ -124,6 +134,7 @@ export const ImageCropEditModal: React.FC<ImageCropEditModalProps> = ({
   const [caption, setCaption] = useState<string>(initialCaption);
 
   const [imgSize, setImgSize] = useState<{ w: number; h: number } | null>(null);
+  const [cropAspect, setCropAspect] = useState<CropAspect>('free');
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
   const [shapes, setShapes] = useState<Shape[]>([]);
   const [draftShape, setDraftShape] = useState<Shape | null>(null);
@@ -219,17 +230,71 @@ export const ImageCropEditModal: React.FC<ImageCropEditModalProps> = ({
     }
   };
 
+  const applyCenteredAspectCrop = (aspect: CropAspect) => {
+    setCropAspect(aspect);
+    setTool('crop');
+    const entry = CROP_ASPECTS.find((a) => a.id === aspect);
+    const canvas = canvasRef.current;
+    if (!entry || entry.ratio === null || !canvas) return;
+    const ratio = entry.ratio;
+    const maxW = canvas.width * 0.85;
+    const maxH = canvas.height * 0.85;
+    let w = maxW;
+    let h = w / ratio;
+    if (h > maxH) {
+      h = maxH;
+      w = h * ratio;
+    }
+    setCropRect({
+      x: (canvas.width - w) / 2,
+      y: (canvas.height - h) / 2,
+      w,
+      h,
+    });
+  };
+
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!dragStartRef.current) return;
     const pt = toCanvasPoint(e);
     if (tool === 'crop') {
       const start = dragStartRef.current;
-      setCropRect({
-        x: Math.min(start.x, pt.x),
-        y: Math.min(start.y, pt.y),
-        w: Math.abs(pt.x - start.x),
-        h: Math.abs(pt.y - start.y),
-      });
+      const canvas = canvasRef.current;
+      const ratio = CROP_ASPECTS.find((a) => a.id === cropAspect)?.ratio ?? null;
+      if (ratio === null || !canvas) {
+        setCropRect({
+          x: Math.min(start.x, pt.x),
+          y: Math.min(start.y, pt.y),
+          w: Math.abs(pt.x - start.x),
+          h: Math.abs(pt.y - start.y),
+        });
+      } else {
+        const dx = pt.x - start.x;
+        const dy = pt.y - start.y;
+        const signX = dx >= 0 ? 1 : -1;
+        const signY = dy >= 0 ? 1 : -1;
+        let w = Math.abs(dx);
+        let h = w / ratio;
+        if (Math.abs(dy) > h) {
+          h = Math.abs(dy);
+          w = h * ratio;
+        }
+        const maxW = signX > 0 ? canvas.width - start.x : start.x;
+        const maxH = signY > 0 ? canvas.height - start.y : start.y;
+        if (w > maxW) {
+          w = maxW;
+          h = w / ratio;
+        }
+        if (h > maxH) {
+          h = maxH;
+          w = h * ratio;
+        }
+        setCropRect({
+          x: signX > 0 ? start.x : start.x - w,
+          y: signY > 0 ? start.y : start.y - h,
+          w,
+          h,
+        });
+      }
     } else if (draftShape) {
       if (draftShape.kind === 'pen') {
         setDraftShape({ ...draftShape, points: [...draftShape.points, pt] });
@@ -410,16 +475,23 @@ export const ImageCropEditModal: React.FC<ImageCropEditModalProps> = ({
 
             <div className="mx-1 h-5 w-px bg-slate-300" />
 
-            <select
-              value={strokeSize}
-              onChange={(e) => setStrokeSize(Number(e.target.value))}
-              className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-700"
-              title="Stroke size"
-            >
-              <option value={2}>Thin</option>
-              <option value={4}>Medium</option>
-              <option value={8}>Thick</option>
-            </select>
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] font-semibold text-slate-500">Ratio:</span>
+              {CROP_ASPECTS.map((aspect) => (
+                <button
+                  key={aspect.id}
+                  type="button"
+                  onClick={() => applyCenteredAspectCrop(aspect.id)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${
+                    cropAspect === aspect.id
+                      ? 'bg-amber-100 text-amber-800 ring-1 ring-amber-400'
+                      : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {aspect.label}
+                </button>
+              ))}
+            </div>
 
             <div className="mx-1 h-5 w-px bg-slate-300" />
 

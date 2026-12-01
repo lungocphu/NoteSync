@@ -1,22 +1,28 @@
 import React, { useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { EditorContent, type Editor } from '@tiptap/react';
 import {
   Bold,
   Columns,
   Download,
+  ExternalLink,
   FileSpreadsheet,
+  FileText,
   Heading1,
   Heading2,
   Heading3,
   Italic,
+  Languages,
   List,
   ListOrdered,
   Merge,
   Minus,
   PanelRightClose,
+  Presentation,
   Printer,
   Quote,
   Redo2,
+  RotateCcw,
   Rows,
   Shapes,
   Split,
@@ -24,9 +30,14 @@ import {
   Table as TableIcon,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
 import { buildDocxBlob, exportTipTapToDocx } from '../utils/exportDocx';
-import { exportReportToGoogleDocs } from '../services/driveSyncDesktop';
+import {
+  createGoogleSlidesPresentation,
+  exportReportToGoogleDocs,
+} from '../services/driveSyncDesktop';
+import { translateViToEn } from '../utils/translateViToEn';
 import { DiagramEditorModal } from './DiagramEditorModal';
 
 const CELL_COLORS = [
@@ -41,12 +52,30 @@ const CELL_COLORS = [
 interface ReportEditorProps {
   editor: Editor | null;
   reportTitle?: string;
+  lastDraftSavedAt?: string | null;
+  googleDocUrl?: string;
+  googleSlidesUrl?: string;
+  onUpdateGoogleLinks?: (links: { googleDocUrl?: string; googleSlidesUrl?: string }) => void;
+  onClearDraft?: () => void;
   onHide?: () => void;
 }
 
-export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle, onHide }) => {
+export const ReportEditor: React.FC<ReportEditorProps> = ({
+  editor,
+  reportTitle,
+  lastDraftSavedAt,
+  googleDocUrl,
+  googleSlidesUrl,
+  onUpdateGoogleLinks,
+  onClearDraft,
+  onHide,
+}) => {
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [showDiagramModal, setShowDiagramModal] = useState(false);
+  const [showTranslator, setShowTranslator] = useState(false);
+  const [viInput, setViInput] = useState('');
+  const [enOutput, setEnOutput] = useState('');
+  const [translating, setTranslating] = useState(false);
   const [exportFontSize, setExportFontSize] = useState<number>(() => {
     const saved = Number(localStorage.getItem('notesync_report_font_size'));
     return saved >= 8 && saved <= 18 ? saved : 11;
@@ -85,15 +114,92 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
     }
   };
 
+  const openGoogleEditorWindow = async (url: string, title: string) => {
+    try {
+      await invoke('open_google_editor_window', { url, title });
+    } catch {
+      await invoke('open_external_url', { url });
+    }
+  };
+
   const handleExportGoogleDocs = async () => {
     try {
-      setExportStatus('Uploading to Google Docs...');
+      setExportStatus('Opening Google Docs...');
       const blob = await buildDocxBlob(editor.getJSON(), exportFontSize);
-      await exportReportToGoogleDocs(blob, reportTitle || 'NoteSync Report');
+      const { webViewLink } = await exportReportToGoogleDocs(
+        blob,
+        reportTitle || 'NoteSync Report',
+        false
+      );
+      onUpdateGoogleLinks?.({ googleDocUrl: webViewLink });
+      await openGoogleEditorWindow(
+        webViewLink,
+        `Google Docs — ${reportTitle || 'NoteSync Report'}`
+      );
       setExportStatus('Opened in Google Docs!');
       setTimeout(() => setExportStatus(null), 3000);
     } catch (err) {
       setExportStatus(`Error: ${String(err)}`);
+    }
+  };
+
+  const handleOpenGoogleSlides = async () => {
+    try {
+      if (googleSlidesUrl) {
+        await openGoogleEditorWindow(
+          googleSlidesUrl,
+          `Google Slides — ${reportTitle || 'NoteSync Slides'}`
+        );
+        return;
+      }
+      setExportStatus('Creating Google Slides...');
+      const { webViewLink } = await createGoogleSlidesPresentation(
+        reportTitle || 'NoteSync Presentation'
+      );
+      onUpdateGoogleLinks?.({ googleSlidesUrl: webViewLink });
+      await openGoogleEditorWindow(
+        webViewLink,
+        `Google Slides — ${reportTitle || 'NoteSync Slides'}`
+      );
+      setExportStatus('Opened in Google Slides!');
+      setTimeout(() => setExportStatus(null), 3000);
+    } catch (err) {
+      setExportStatus(`Error: ${String(err)}`);
+    }
+  };
+
+  const handleTranslateSelectionOrToggle = async () => {
+    const { from, to } = editor.state.selection;
+    const selected = editor.state.doc.textBetween(from, to, '\n').trim();
+    if (selected) {
+      try {
+        setTranslating(true);
+        setExportStatus('Translating VI → EN...');
+        const en = await translateViToEn(selected);
+        editor.chain().focus().insertContent(en).run();
+        setExportStatus('Translated!');
+        setTimeout(() => setExportStatus(null), 2000);
+      } catch (err) {
+        setExportStatus(`Error: ${String(err)}`);
+      } finally {
+        setTranslating(false);
+      }
+    } else {
+      setShowTranslator((v) => !v);
+    }
+  };
+
+  const handleTranslateBox = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!viInput.trim() || translating) return;
+    setTranslating(true);
+    try {
+      const en = await translateViToEn(viInput);
+      setEnOutput(en);
+    } catch (err) {
+      setExportStatus(`Error: ${String(err)}`);
+    } finally {
+      setTranslating(false);
     }
   };
 
@@ -255,6 +361,21 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
             <Shapes className="h-3.5 w-3.5" />
             Diagram
           </button>
+
+          <button
+            type="button"
+            disabled={translating}
+            onClick={() => void handleTranslateSelectionOrToggle()}
+            className={`flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
+              showTranslator
+                ? 'border-blue-400 bg-blue-600 text-white'
+                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+            }`}
+            title="Translate selected text VI → EN, or open translator panel"
+          >
+            <Languages className="h-3.5 w-3.5" />
+            VI→EN
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -293,10 +414,19 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
             type="button"
             onClick={handleExportGoogleDocs}
             className="flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
-            title="Convert and open in Google Docs"
+            title="Convert draft and open in Google Docs editor"
           >
             <FileSpreadsheet className="h-3.5 w-3.5" />
             Google Docs
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleOpenGoogleSlides()}
+            className="flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100"
+            title="Create or continue in Google Slides editor"
+          >
+            <Presentation className="h-3.5 w-3.5" />
+            Google Slides
           </button>
           <button
             type="button"
@@ -320,6 +450,130 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({ editor, reportTitle,
           )}
         </div>
       </div>
+
+      {/* Auto-saved Draft + Linked Google Docs / Slides Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-600 print:hidden">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-slate-500">
+            {lastDraftSavedAt
+              ? `Draft saved ${new Date(lastDraftSavedAt).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}`
+              : 'Draft auto-saves locally'}
+          </span>
+          {googleDocUrl && (
+            <button
+              type="button"
+              onClick={() =>
+                void openGoogleEditorWindow(
+                  googleDocUrl,
+                  `Google Docs — ${reportTitle || 'NoteSync Report'}`
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-bold text-emerald-700 hover:bg-emerald-100"
+            >
+              <FileText className="h-3 w-3" />
+              Continue Google Doc
+              <ExternalLink className="h-2.5 w-2.5" />
+            </button>
+          )}
+          {googleSlidesUrl && (
+            <button
+              type="button"
+              onClick={() =>
+                void openGoogleEditorWindow(
+                  googleSlidesUrl,
+                  `Google Slides — ${reportTitle || 'NoteSync Slides'}`
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-bold text-amber-800 hover:bg-amber-100"
+            >
+              <Presentation className="h-3 w-3" />
+              Continue Google Slides
+              <ExternalLink className="h-2.5 w-2.5" />
+            </button>
+          )}
+        </div>
+
+        {onClearDraft && (
+          <button
+            type="button"
+            onClick={onClearDraft}
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+            title="Reset report draft"
+          >
+            <RotateCcw className="h-3 w-3" />
+            New Draft
+          </button>
+        )}
+      </div>
+
+      {/* Inline VI -> EN Translator Panel */}
+      {showTranslator && (
+        <div className="border-b border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs print:hidden">
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 font-bold text-blue-800">
+              <Languages className="h-3.5 w-3.5" />
+              Translator (Vietnamese → English)
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowTranslator(false)}
+              className="rounded p-0.5 text-slate-500 hover:bg-blue-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <form onSubmit={(e) => void handleTranslateBox(e)} className="flex flex-col gap-2 sm:flex-row">
+            <textarea
+              rows={2}
+              value={viInput}
+              onChange={(e) => setViInput(e.target.value)}
+              placeholder="Nhập hoặc dán tiếng Việt cần dịch sang tiếng Anh..."
+              className="min-w-0 flex-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+            />
+            <div className="flex shrink-0 flex-col justify-center gap-1">
+              <button
+                type="submit"
+                disabled={translating || !viInput.trim()}
+                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {translating ? 'Translating...' : 'Translate VI → EN'}
+              </button>
+            </div>
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <textarea
+                rows={2}
+                readOnly
+                value={enOutput}
+                placeholder="English translation..."
+                className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800"
+              />
+              {enOutput && (
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void navigator.clipboard.writeText(enOutput)}
+                    className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      editor.chain().focus().insertContent(enOutput).run();
+                    }}
+                    className="rounded bg-amber-500 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-amber-600"
+                  >
+                    Insert into Report
+                  </button>
+                </div>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Contextual Table Bubble Menu (active whenever cursor is inside a table) */}
       {isInTable && (
