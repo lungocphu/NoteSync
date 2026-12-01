@@ -34,6 +34,7 @@ export interface SessionJson {
   created_at: string;
   updated_at: string;
   tags?: string[];
+  topic?: string;
   pinned?: boolean;
   entries: SessionEntry[];
 }

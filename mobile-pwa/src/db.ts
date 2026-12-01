@@ -71,17 +71,20 @@ export function formatFolderName(date: Date, title: string): string {
 
 export async function createNewSession(
   title = 'Quick Note',
-  tags: string[] = []
+  tags: string[] = [],
+  topic?: string
 ): Promise<LocalSession> {
   const now = new Date();
   const session_id = formatSessionId(now);
   const iso = formatLocalIsoWithOffset(now);
+  const normalizedTopic = topic?.trim() || undefined;
   const session: LocalSession = {
     session_id,
     title,
     created_at: iso,
     updated_at: iso,
     tags,
+    ...(normalizedTopic ? { topic: normalizedTopic } : {}),
     pinned: false,
     folder_name: formatFolderName(now, title),
     entries: [],
@@ -299,6 +302,7 @@ export function buildSessionJson(session: LocalSession): SessionJson {
     created_at: session.created_at,
     updated_at: session.updated_at,
     ...(session.tags && session.tags.length > 0 ? { tags: session.tags } : {}),
+    ...(session.topic ? { topic: session.topic } : {}),
     ...(session.pinned ? { pinned: true } : {}),
     entries: session.entries,
   };

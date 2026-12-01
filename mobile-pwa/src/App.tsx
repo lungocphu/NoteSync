@@ -39,6 +39,7 @@ import {
 } from './db';
 import type { GlobalSyncState, LocalSession, SessionEntry } from './types';
 import { AnnotatorModal } from './components/AnnotatorModal';
+import { NewSessionDialog } from './components/NewSessionDialog';
 import { SettingsModal } from './components/SettingsModal';
 import { SharedNoteViewer } from './components/SharedNoteViewer';
 import { ShareNoteModal } from './components/ShareNoteModal';
@@ -89,6 +90,7 @@ export function App() {
 
   const [showSettings, setShowSettings] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [showNewSessionDialog, setShowNewSessionDialog] = useState(false);
   const [shareRoute, setShareRoute] = useState<{
     shareHash: string | null;
     gistId: string | null;
@@ -299,12 +301,21 @@ export function App() {
     }
   };
 
-  const handleCreateSession = async () => {
-    const num = sessions.length + 1;
-    const created = await createNewSession(`Note ${num}`);
+  const existingTopics = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sessions) {
+      const t = s.topic?.trim();
+      if (t) set.add(t);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [sessions]);
+
+  const handleCreateSession = async (title: string, topic?: string) => {
+    const created = await createNewSession(title, [], topic);
     localStorage.setItem(ACTIVE_SESSION_KEY, created.session_id);
     setActiveSessionId(created.session_id);
     setTitleDraft(created.title);
+    setShowNewSessionDialog(false);
     setShowSessionList(false);
     await loadSessions();
   };
@@ -479,7 +490,7 @@ export function App() {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={handleCreateSession}
+            onClick={() => setShowNewSessionDialog(true)}
             className="flex items-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950"
           >
             <FolderPlus className="h-3.5 w-3.5" />
@@ -1203,6 +1214,15 @@ export function App() {
           onClose={() => setShowShareModal(false)}
         />
       )}
+
+      {/* New Note Dialog */}
+      <NewSessionDialog
+        isOpen={showNewSessionDialog}
+        defaultTitle={`Note ${sessions.length + 1}`}
+        existingTopics={existingTopics}
+        onClose={() => setShowNewSessionDialog(false)}
+        onCreate={handleCreateSession}
+      />
 
       {/* Settings Modal */}
       {showSettings && (
