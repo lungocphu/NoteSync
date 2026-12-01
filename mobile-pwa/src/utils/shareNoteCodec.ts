@@ -62,17 +62,19 @@ export async function compressAndEncodeSharePayload(
 export async function decodeAndDecompressSharePayload(
   encoded: string
 ): Promise<SharedNotePayload> {
-  const isCompressed = encoded.startsWith('z:');
-  const body = encoded.startsWith('z:') || encoded.startsWith('r:') ? encoded.slice(2) : encoded;
+  const trimmed = encoded.trim();
+  const isCompressed = trimmed.startsWith('z:');
+  const body = trimmed.startsWith('z:') || trimmed.startsWith('r:') ? trimmed.slice(2) : trimmed;
   const bytes = base64UrlToBytes(body);
 
   let jsonText: string;
-  if (isCompressed && typeof DecompressionStream !== 'undefined') {
+  if (isCompressed) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Trình duyệt hiện tại không hỗ trợ giải nén dữ liệu chia sẻ.');
+    }
     const ds = new DecompressionStream('deflate-raw');
-    const writer = ds.writable.getWriter();
-    await writer.write(bytes as BufferSource);
-    await writer.close();
-    const decompressed = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    const decompressedStream = new Blob([bytes as BlobPart]).stream().pipeThrough(ds);
+    const decompressed = new Uint8Array(await new Response(decompressedStream).arrayBuffer());
     jsonText = new TextDecoder().decode(decompressed);
   } else {
     jsonText = new TextDecoder().decode(bytes);
