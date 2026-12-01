@@ -167,3 +167,27 @@ export async function compressImageBlobForShare(
     img.src = dataUrl;
   });
 }
+
+export async function shortenShareUrl(longUrl: string): Promise<string> {
+  const trimmed = longUrl.trim();
+  if (!trimmed) throw new Error('Empty URL');
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch('https://clck.ru/--', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ url: trimmed }).toString(),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = (await res.text()).trim();
+    if (!text.startsWith('https://') && !text.startsWith('http://')) {
+      throw new Error('Invalid shortener response');
+    }
+    return text;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}

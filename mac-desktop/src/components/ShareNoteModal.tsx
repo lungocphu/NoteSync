@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Download, ExternalLink, Link2, Share2, X } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, Link2, Scissors, Share2, X } from 'lucide-react';
 import type { SessionDetail } from '../types';
 import {
   compressAndEncodeSharePayload,
   compressImageDataUrlForShare,
   extractGistId,
   PUBLIC_WEB_SHARE_BASE,
+  shortenShareUrl,
   type SharedNoteEntry,
   type SharedNotePayload,
 } from '../utils/shareNoteCodec';
@@ -27,7 +28,10 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
   const [shareUrl, setShareUrl] = useState('');
   const [building, setBuilding] = useState(true);
   const [buildError, setBuildError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<'url' | 'gist' | null>(null);
+  const [copied, setCopied] = useState<'url' | 'short' | 'gist' | null>(null);
+  const [shortUrl, setShortUrl] = useState('');
+  const [shortening, setShortening] = useState(false);
+  const [shortenError, setShortenError] = useState<string | null>(null);
   const [gistInput, setGistInput] = useState('');
 
   const buildPayload = async (withFullImages: boolean): Promise<SharedNotePayload> => {
@@ -84,6 +88,8 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
     let cancelled = false;
     setBuilding(true);
     setBuildError(null);
+    setShortUrl('');
+    setShortenError(null);
     const run = async () => {
       try {
         const payload = await buildPayload(false);
@@ -106,10 +112,26 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, includeImages]);
 
-  const handleCopy = async (text: string, kind: 'url' | 'gist') => {
+  const handleCopy = async (text: string, kind: 'url' | 'short' | 'gist') => {
     await navigator.clipboard.writeText(text);
     setCopied(kind);
     setTimeout(() => setCopied(null), 2000);
+  };
+
+  const handleShorten = async (targetUrl: string) => {
+    if (!targetUrl || shortening) return;
+    setShortening(true);
+    setShortenError(null);
+    try {
+      const result = await shortenShareUrl(targetUrl);
+      setShortUrl(result);
+    } catch {
+      setShortenError(
+        'Không rút gọn được (link quá dài do có ảnh hoặc mất mạng). Thử bỏ chọn "Include compressed photos" hoặc dùng GitHub Gist bên dưới.'
+      );
+    } finally {
+      setShortening(false);
+    }
   };
 
   const handleDownloadJson = async () => {
@@ -168,6 +190,16 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
               />
               <button
                 type="button"
+                disabled={building || !shareUrl || shortening}
+                onClick={() => void handleShorten(shareUrl)}
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                title="Rút gọn link (clck.ru / is.gd / TinyURL)"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+                {shortening ? 'Shortening...' : 'Shorten'}
+              </button>
+              <button
+                type="button"
                 disabled={building || !shareUrl}
                 onClick={() => void handleCopy(shareUrl, 'url')}
                 className="flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 font-bold text-white hover:bg-blue-700 disabled:opacity-50"
@@ -176,6 +208,27 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
                 {copied === 'url' ? 'Copied' : 'Copy'}
               </button>
             </div>
+            {shortUrl && (
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={shortUrl}
+                  className="min-w-0 flex-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-emerald-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(shortUrl, 'short')}
+                  className="flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+                >
+                  {copied === 'short' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied === 'short' ? 'Copied' : 'Copy Short'}
+                </button>
+              </div>
+            )}
+            {shortenError && (
+              <p className="mt-1.5 text-[11px] text-amber-700">{shortenError}</p>
+            )}
             {shareUrl && (
               <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
                 <span>Link size: {(shareUrl.length / 1024).toFixed(1)} KB</span>
@@ -225,6 +278,16 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
                   value={shortGistUrl}
                   className="min-w-0 flex-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-mono text-[11px] text-emerald-800"
                 />
+                <button
+                  type="button"
+                  disabled={shortening}
+                  onClick={() => void handleShorten(shortGistUrl)}
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                  title="Rút gọn link Gist"
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  Shorten
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleCopy(shortGistUrl, 'gist')}

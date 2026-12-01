@@ -753,8 +753,52 @@ fn spawn_open_url(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    spawn_open_url(&url)
+fn open_external_url(url: String) -> Result<String, String> {
+    spawn_open_url(&url)?;
+    Ok(url)
+}
+
+fn try_shorten_with_curl(endpoint: &str, extra_args: &[&str], long_url: &str) -> Option<String> {
+    let url_arg = format!("url={long_url}");
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-f", "--max-time", "8", "-X", "POST"]);
+    cmd.args(extra_args);
+    cmd.arg("--data-urlencode");
+    cmd.arg(&url_arg);
+    cmd.arg(endpoint);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if body.starts_with("https://") || body.starts_with("http://") {
+        Some(body)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+fn shorten_url(url: String) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Invalid URL".to_string());
+    }
+
+    let providers: &[(&str, &[&str])] = &[
+        ("https://clck.ru/--", &[]),
+        ("https://is.gd/create.php", &["-d", "format=simple"]),
+        ("https://v.gd/create.php", &["-d", "format=simple"]),
+        ("https://tinyurl.com/api-create.php", &[]),
+    ];
+
+    for (endpoint, extra) in providers {
+        if let Some(short) = try_shorten_with_curl(endpoint, extra, trimmed) {
+            return Ok(short);
+        }
+    }
+
+    Err("All URL shortener services rejected or timed out (link may be too long).".to_string())
 }
 
 #[tauri::command]
@@ -801,7 +845,8 @@ pub fn run() {
             read_file_bytes,
             write_session_file_bytes,
             start_google_oauth_desktop,
-            open_external_url
+            open_external_url,
+            shorten_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
