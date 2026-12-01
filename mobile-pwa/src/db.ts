@@ -236,6 +236,20 @@ export async function updateSessionTitle(sessionId: string, newTitle: string): P
   return updated;
 }
 
+export async function updateSessionTopic(sessionId: string, topic?: string): Promise<void> {
+  const session = await db.sessions.get(sessionId);
+  if (!session) return;
+  const normalized = topic?.trim() || undefined;
+  const updated: LocalSession = { ...session };
+  if (normalized) {
+    updated.topic = normalized;
+  } else {
+    delete updated.topic;
+  }
+  updated.updated_at = formatLocalIsoWithOffset(new Date());
+  await db.sessions.put(updated);
+}
+
 function nextEntryNumber(entries: SessionEntry[]): string {
   const maxIdx = entries.reduce((max, entry) => {
     const match = /^entry_(\d+)$/.exec(entry.id);

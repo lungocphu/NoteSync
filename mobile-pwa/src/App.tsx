@@ -4,8 +4,11 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   CloudOff,
+  Folder,
   FolderPlus,
   ImagePlus,
   MessageSquarePlus,
@@ -38,6 +41,7 @@ import {
   updateEntryContent,
   updateSessionTags,
   updateSessionTitle,
+  updateSessionTopic,
   updateTableNoteEntry,
 } from './db';
 import type { GlobalSyncState, LocalSession, SessionEntry } from './types';
@@ -90,6 +94,10 @@ export function App() {
   const [showTagPicker, setShowTagPicker] = useState(false);
   const [customTagInput, setCustomTagInput] = useState('');
   const [globalTags, setGlobalTags] = useState<string[]>([]);
+  const [selectedTopicFilter, setSelectedTopicFilter] = useState<string>('all');
+  const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
+  const [addingHeaderTopic, setAddingHeaderTopic] = useState(false);
+  const [headerTopicInput, setHeaderTopicInput] = useState('');
 
   const [showSettings, setShowSettings] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -242,8 +250,18 @@ export function App() {
     const q = noteSearch.trim().toLowerCase();
     return sessions.filter((s) => {
       if (noteFilter === 'pinned' && !s.pinned) return false;
+      const sessionTopic = s.topic?.trim() || '';
+      if (selectedTopicFilter === '__uncategorized__' && sessionTopic !== '') return false;
+      if (
+        selectedTopicFilter !== 'all' &&
+        selectedTopicFilter !== '__uncategorized__' &&
+        sessionTopic !== selectedTopicFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       const inTitle = s.title.toLowerCase().includes(q);
+      const inTopic = sessionTopic.toLowerCase().includes(q);
       const inTags = (s.tags || []).some((t) => t.toLowerCase().includes(q));
       const inEntries = s.entries.some((e) =>
         e.type === 'text_note'
@@ -253,9 +271,42 @@ export function App() {
               e.rows.some((r) => r.some((c) => c.toLowerCase().includes(q)))
             : e.caption.toLowerCase().includes(q)
       );
-      return inTitle || inTags || inEntries;
+      return inTitle || inTopic || inTags || inEntries;
     });
-  }, [sessions, noteSearch, noteFilter]);
+  }, [sessions, noteSearch, noteFilter, selectedTopicFilter]);
+
+  const groupedSessions = useMemo(() => {
+    const groups = new Map<string, LocalSession[]>();
+    const uncategorized: LocalSession[] = [];
+    for (const s of filteredSessions) {
+      const t = s.topic?.trim();
+      if (!t) {
+        uncategorized.push(s);
+      } else {
+        const list = groups.get(t) || [];
+        list.push(s);
+        groups.set(t, list);
+      }
+    }
+    const result: Array<{ key: string; label: string; items: LocalSession[] }> = Array.from(
+      groups.entries()
+    )
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([topic, items]) => ({ key: topic, label: topic, items }));
+
+    if (uncategorized.length > 0) {
+      result.push({
+        key: '__uncategorized__',
+        label: 'Uncategorized',
+        items: uncategorized,
+      });
+    }
+    return result;
+  }, [filteredSessions]);
+
+  const toggleTopicCollapsed = (key: string) => {
+    setCollapsedTopics((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   useEffect(() => {
     let revoked = false;
@@ -348,6 +399,14 @@ export function App() {
   const handleTogglePin = async () => {
     if (!activeSession) return;
     await togglePinSession(activeSession.session_id);
+    await loadSessions();
+  };
+
+  const handleChangeActiveTopic = async (topic?: string) => {
+    if (!activeSession) return;
+    await updateSessionTopic(activeSession.session_id, topic);
+    setAddingHeaderTopic(false);
+    setHeaderTopicInput('');
     await loadSessions();
   };
 
@@ -573,55 +632,128 @@ export function App() {
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-        {filteredSessions.length === 0 ? (
+      {/* Topic Filter Pills */}
+      <div className="mb-2 flex shrink-0 items-center gap-1 overflow-x-auto pb-0.5">
+        <button
+          type="button"
+          onClick={() => setSelectedTopicFilter('all')}
+          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+            selectedTopicFilter === 'all'
+              ? 'bg-amber-500 text-slate-950'
+              : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+          }`}
+        >
+          All ({sessions.length})
+        </button>
+        {existingTopics.map((topic) => (
+          <button
+            key={topic}
+            type="button"
+            onClick={() => setSelectedTopicFilter(topic)}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+              selectedTopicFilter === topic
+                ? 'bg-amber-500 text-slate-950'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+            }`}
+          >
+            <Folder className="h-2.5 w-2.5" />
+            {topic}
+          </button>
+        ))}
+        {sessions.some((s) => !s.topic?.trim()) && (
+          <button
+            type="button"
+            onClick={() => setSelectedTopicFilter('__uncategorized__')}
+            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+              selectedTopicFilter === '__uncategorized__'
+                ? 'bg-amber-500 text-slate-950'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+            }`}
+          >
+            Uncategorized
+          </button>
+        )}
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
+        {groupedSessions.length === 0 ? (
           <p className="py-8 text-center text-xs text-slate-500">No matching notes.</p>
         ) : (
-          filteredSessions.map((s) => {
-            const pending = s.entries.filter((e) => e.sync_status !== 'synced').length;
-            const isActive = s.session_id === activeSession?.session_id;
+          groupedSessions.map((group) => {
+            const isCollapsed = Boolean(collapsedTopics[group.key]);
             return (
-              <div
-                key={s.session_id}
-                onClick={() => handleSelectSession(s)}
-                className={`cursor-pointer rounded-2xl border p-2.5 transition ${
-                  isActive
-                    ? 'border-amber-500 bg-amber-500/10'
-                    : 'border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1.5">
-                  <div className="flex min-w-0 items-center gap-1">
-                    {s.pinned && <Pin className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
-                    <span className="truncate text-xs font-bold">{s.title}</span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="text-[11px] text-slate-500">
-                      {s.entries.length}
-                      {pending > 0 ? ` · ${pending}p` : ''}
-                    </span>
-                    {sessions.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={(e) => handleDeleteSession(s.session_id, e)}
-                        className="rounded-lg p-1 text-slate-400 hover:text-rose-500"
-                        title="Delete note"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+              <div key={group.key} className="space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => toggleTopicCollapsed(group.key)}
+                  className="flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-left text-[11px] font-bold uppercase tracking-wide text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                >
+                  <span className="flex min-w-0 items-center gap-1">
+                    {isCollapsed ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                     )}
-                  </div>
-                </div>
-                {s.tags && s.tags.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {s.tags.map((tag) => (
-                      <span
-                        key={tag}
-                        className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
-                      >
-                        #{tag}
-                      </span>
-                    ))}
+                    <Folder className="h-3 w-3 shrink-0 text-amber-500" />
+                    <span className="truncate">{group.label}</span>
+                  </span>
+                  <span className="ml-2 shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {group.items.length}
+                  </span>
+                </button>
+
+                {!isCollapsed && (
+                  <div className="space-y-1.5 pl-1">
+                    {group.items.map((s) => {
+                      const pending = s.entries.filter((e) => e.sync_status !== 'synced').length;
+                      const isActive = s.session_id === activeSession?.session_id;
+                      return (
+                        <div
+                          key={s.session_id}
+                          onClick={() => handleSelectSession(s)}
+                          className={`cursor-pointer rounded-2xl border p-2.5 transition ${
+                            isActive
+                              ? 'border-amber-500 bg-amber-500/10'
+                              : 'border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex min-w-0 items-center gap-1">
+                              {s.pinned && <Pin className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                              <span className="truncate text-xs font-bold">{s.title}</span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="text-[11px] text-slate-500">
+                                {s.entries.length}
+                                {pending > 0 ? ` · ${pending}p` : ''}
+                              </span>
+                              {sessions.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteSession(s.session_id, e)}
+                                  className="rounded-lg p-1 text-slate-400 hover:text-rose-500"
+                                  title="Delete note"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {s.tags && s.tags.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap gap-1">
+                              {s.tags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
+                                >
+                                  #{tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -729,10 +861,73 @@ export function App() {
             </button>
           </div>
 
-          {/* Tag Pills Row */}
-          {((activeSession?.tags && activeSession.tags.length > 0) || showTagPicker) && (
+          {/* Topic + Tag Pills Row */}
+          {activeSession && (
             <div className="flex flex-wrap items-center gap-1.5">
-              {(activeSession?.tags || []).map((tag) => (
+              {/* Topic selector pill */}
+              <div className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                <Folder className="h-3 w-3 text-amber-500" />
+                {addingHeaderTopic ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleChangeActiveTopic(headerTopicInput);
+                    }}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <input
+                      type="text"
+                      value={headerTopicInput}
+                      onChange={(e) => setHeaderTopicInput(e.target.value)}
+                      placeholder="Topic name..."
+                      autoFocus
+                      className="w-24 bg-transparent text-[11px] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="text-amber-600 hover:text-amber-500"
+                      title="Save topic"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddingHeaderTopic(false);
+                        setHeaderTopicInput('');
+                      }}
+                      className="text-slate-400 hover:text-slate-600"
+                      title="Cancel"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </form>
+                ) : (
+                  <select
+                    value={activeSession.topic || ''}
+                    onChange={(e) => {
+                      if (e.target.value === '__new_topic__') {
+                        setAddingHeaderTopic(true);
+                        setHeaderTopicInput('');
+                      } else {
+                        void handleChangeActiveTopic(e.target.value || undefined);
+                      }
+                    }}
+                    aria-label="Note Topic"
+                    className="bg-transparent text-[11px] font-semibold focus:outline-none"
+                  >
+                    <option value="">Uncategorized</option>
+                    {existingTopics.map((topic) => (
+                      <option key={topic} value={topic}>
+                        {topic}
+                      </option>
+                    ))}
+                    <option value="__new_topic__">+ New topic...</option>
+                  </select>
+                )}
+              </div>
+
+              {(activeSession.tags || []).map((tag) => (
                 <button
                   key={tag}
                   type="button"
@@ -1271,6 +1466,11 @@ export function App() {
         isOpen={showNewSessionDialog}
         defaultTitle={`Note ${sessions.length + 1}`}
         existingTopics={existingTopics}
+        defaultTopic={
+          selectedTopicFilter !== 'all' && selectedTopicFilter !== '__uncategorized__'
+            ? selectedTopicFilter
+            : ''
+        }
         onClose={() => setShowNewSessionDialog(false)}
         onCreate={handleCreateSession}
       />
