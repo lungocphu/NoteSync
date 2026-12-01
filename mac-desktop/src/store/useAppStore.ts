@@ -74,12 +74,13 @@ interface AppState {
   pickWatchFolder: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   selectSession: (sessionPath: string) => Promise<void>;
-  createNoteSession: (title: string, tags?: string[]) => Promise<void>;
+  createNoteSession: (title: string, tags?: string[], topic?: string | null) => Promise<void>;
   updateNoteMeta: (
     sessionPath: string,
     title: string,
     tags: string[],
-    pinned: boolean
+    pinned: boolean,
+    topic?: string | null
   ) => Promise<void>;
   addTextNote: (sessionPath: string, content: string) => Promise<void>;
   addTableNote: (sessionPath: string, title: string, rows: string[][]) => Promise<void>;
@@ -196,7 +197,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  createNoteSession: async (title, tags = []) => {
+  createNoteSession: async (title, tags = [], topic = null) => {
     const { watchFolder } = get();
     if (!watchFolder) return;
     const now = new Date();
@@ -214,18 +215,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: title.trim() || 'Untitled Note',
       isoNow: formatLocalIso(now),
       tags,
+      topic: topic?.trim() || null,
     });
     set({ selectedSessionPath: createdPath });
     await get().refreshSessions();
   },
 
-  updateNoteMeta: async (sessionPath, title, tags, pinned) => {
+  updateNoteMeta: async (sessionPath, title, tags, pinned, topic) => {
     await invoke('update_note_meta', {
       sessionPath,
       title: title.trim() || 'Untitled Note',
       tags,
       pinned,
       isoNow: formatLocalIso(new Date()),
+      topic: topic?.trim() || null,
     });
     await get().refreshSessions();
   },

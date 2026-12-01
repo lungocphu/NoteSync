@@ -38,6 +38,8 @@ pub struct SessionJson {
     pub updated_at: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     pub entries: Vec<SessionEntry>,
@@ -50,6 +52,7 @@ pub struct SessionSummary {
     pub created_at: String,
     pub updated_at: String,
     pub tags: Vec<String>,
+    pub topic: Option<String>,
     pub pinned: bool,
     pub entry_count: usize,
     pub folder_name: String,
@@ -78,6 +81,7 @@ pub struct SessionDetail {
     pub created_at: String,
     pub updated_at: String,
     pub tags: Vec<String>,
+    pub topic: Option<String>,
     pub pinned: bool,
     pub session_path: String,
     pub entries: Vec<ResolvedEntry>,
@@ -321,6 +325,7 @@ fn list_sessions(root_path: String) -> Result<Vec<SessionSummary>, String> {
             created_at: parsed.created_at,
             updated_at: parsed.updated_at,
             tags: parsed.tags,
+            topic: parsed.topic,
             pinned: parsed.pinned,
             entry_count: parsed.entries.len(),
             folder_name,
@@ -384,9 +389,21 @@ fn load_session_detail(session_path: String) -> Result<SessionDetail, String> {
         created_at: parsed.created_at,
         updated_at: parsed.updated_at,
         tags: parsed.tags,
+        topic: parsed.topic,
         pinned: parsed.pinned,
         session_path,
         entries: resolved_entries,
+    })
+}
+
+fn normalize_topic(topic: Option<String>) -> Option<String> {
+    topic.and_then(|t| {
+        let trimmed = t.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
     })
 }
 
@@ -398,6 +415,7 @@ fn create_note_session(
     title: String,
     iso_now: String,
     tags: Vec<String>,
+    topic: Option<String>,
 ) -> Result<String, String> {
     let dir = Path::new(&root_path).join(&folder_name);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create note folder: {e}"))?;
@@ -408,6 +426,7 @@ fn create_note_session(
         created_at: iso_now.clone(),
         updated_at: iso_now,
         tags,
+        topic: normalize_topic(topic),
         pinned: false,
         entries: vec![],
     };
@@ -422,11 +441,13 @@ fn update_note_meta(
     tags: Vec<String>,
     pinned: bool,
     iso_now: String,
+    topic: Option<String>,
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
     parsed.title = title;
     parsed.tags = tags;
+    parsed.topic = normalize_topic(topic);
     parsed.pinned = pinned;
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)

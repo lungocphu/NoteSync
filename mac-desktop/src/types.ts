@@ -4,6 +4,7 @@ export interface SessionSummary {
   created_at: string;
   updated_at: string;
   tags: string[];
+  topic?: string | null;
   pinned: boolean;
   entry_count: number;
   folder_name: string;
@@ -29,6 +30,7 @@ export interface SessionDetail {
   created_at: string;
   updated_at: string;
   tags: string[];
+  topic?: string | null;
   pinned: boolean;
   session_path: string;
   entries: ResolvedEntry[];

@@ -5,10 +5,12 @@ import {
   Crop,
   FilePlus2,
   FileSpreadsheet,
+  Folder,
   Image as ImageIcon,
   ImagePlus,
   Languages,
   MessageSquareText,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Pin,
@@ -37,6 +39,8 @@ const IMAGE_SIZES = [
 
 interface FieldLogViewerProps {
   width: number;
+  showSidebar: boolean;
+  onShowSidebar: () => void;
   showReport: boolean;
   onToggleReport: () => void;
   onInsertEntry: (entry: ResolvedEntry) => Promise<void> | void;
@@ -47,6 +51,8 @@ interface FieldLogViewerProps {
 
 export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   width,
+  showSidebar,
+  onShowSidebar,
   showReport,
   onToggleReport,
   onInsertEntry,
@@ -55,6 +61,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   onExportNotePdf,
 }) => {
   const {
+    sessions,
     activeSession,
     imageCache,
     getImageBase64,
@@ -78,6 +85,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [titleDraft, setTitleDraft] = useState('');
   const [quickNote, setQuickNote] = useState('');
   const [customTag, setCustomTag] = useState('');
+  const [addingTopic, setAddingTopic] = useState(false);
+  const [topicInput, setTopicInput] = useState('');
 
   // Pending image note state (from file picker, paste Cmd+V, or drag-and-drop)
   const [pendingImageBlob, setPendingImageBlob] = useState<Blob | null>(null);
@@ -165,7 +174,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
         activeSession.session_path,
         titleDraft,
         activeSession.tags,
-        activeSession.pinned
+        activeSession.pinned,
+        activeSession.topic
       );
     }
   };
@@ -176,7 +186,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       activeSession.session_path,
       activeSession.title,
       activeSession.tags,
-      !activeSession.pinned
+      !activeSession.pinned,
+      activeSession.topic
     );
   };
 
@@ -184,16 +195,45 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     if (!activeSession) return;
     const current = activeSession.tags || [];
     const next = current.includes(tag) ? current.filter((t) => t !== tag) : [...current, tag];
-    void updateNoteMeta(activeSession.session_path, activeSession.title, next, activeSession.pinned);
+    void updateNoteMeta(
+      activeSession.session_path,
+      activeSession.title,
+      next,
+      activeSession.pinned,
+      activeSession.topic
+    );
   };
 
   const handleAddCustomTag = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeSession || !customTag.trim()) return;
     const next = Array.from(new Set([...(activeSession.tags || []), customTag.trim()]));
-    void updateNoteMeta(activeSession.session_path, activeSession.title, next, activeSession.pinned);
+    void updateNoteMeta(
+      activeSession.session_path,
+      activeSession.title,
+      next,
+      activeSession.pinned,
+      activeSession.topic
+    );
     setCustomTag('');
   };
+
+  const handleChangeTopic = (nextTopic: string | null) => {
+    if (!activeSession) return;
+    void updateNoteMeta(
+      activeSession.session_path,
+      activeSession.title,
+      activeSession.tags,
+      activeSession.pinned,
+      nextTopic?.trim() || null
+    );
+    setAddingTopic(false);
+    setTopicInput('');
+  };
+
+  const existingTopics = Array.from(
+    new Set(sessions.map((s) => s.topic?.trim()).filter(Boolean) as string[])
+  ).sort((a, b) => a.localeCompare(b));
 
   const handleAddQuickNote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -251,6 +291,16 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       {/* Header: Editable Note Title, Pin, Insert All */}
       <div className="border-b border-slate-200 bg-white px-3.5 py-2.5">
         <div className="flex items-center justify-between gap-2">
+          {!showSidebar && (
+            <button
+              type="button"
+              onClick={onShowSidebar}
+              className="shrink-0 rounded-lg border border-slate-200 bg-slate-50 p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+              title="Show Notebooks sidebar"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          )}
           {activeSession ? (
             <input
               type="text"
@@ -335,9 +385,71 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           </div>
         </div>
 
-        {/* Tags Editor */}
+        {/* Category/Folder + Tags Editor */}
         {activeSession && (
           <div className="mt-2 flex flex-wrap items-center gap-1">
+            <div className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+              <Folder className="h-3 w-3 text-amber-500" />
+              {addingTopic ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleChangeTopic(topicInput);
+                  }}
+                  className="inline-flex items-center gap-1"
+                >
+                  <input
+                    type="text"
+                    value={topicInput}
+                    onChange={(e) => setTopicInput(e.target.value)}
+                    placeholder="Category..."
+                    autoFocus
+                    className="w-20 bg-transparent text-[10px] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="text-amber-600 hover:text-amber-700"
+                    title="Save category"
+                  >
+                    <Check className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddingTopic(false);
+                      setTopicInput('');
+                    }}
+                    className="text-slate-400 hover:text-slate-600"
+                    title="Cancel"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </form>
+              ) : (
+                <select
+                  value={activeSession.topic || ''}
+                  onChange={(e) => {
+                    if (e.target.value === '__new_topic__') {
+                      setAddingTopic(true);
+                      setTopicInput('');
+                    } else {
+                      handleChangeTopic(e.target.value || null);
+                    }
+                  }}
+                  aria-label="Note Category"
+                  className="bg-transparent text-[10px] font-semibold focus:outline-none"
+                >
+                  <option value="">Uncategorized</option>
+                  {existingTopics.map((topic) => (
+                    <option key={topic} value={topic}>
+                      {topic}
+                    </option>
+                  ))}
+                  <option value="__new_topic__">+ New category...</option>
+                </select>
+              )}
+            </div>
+
             {(activeSession.tags || []).map((tag) => (
               <button
                 key={tag}

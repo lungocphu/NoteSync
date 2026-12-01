@@ -45,6 +45,14 @@ export function App() {
     initialDraftRef.current = loadSavedReportDraft();
   }
 
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('notesync_sidebar_width'));
+    return saved >= 180 && saved <= 420 ? saved : 248;
+  });
+  const [showSidebar, setShowSidebar] = useState<boolean>(() => {
+    const saved = localStorage.getItem('notesync_show_sidebar');
+    return saved === null ? true : saved === '1';
+  });
   const [viewerWidth, setViewerWidth] = useState(380);
   const [showReport, setShowReport] = useState<boolean>(() => {
     const saved = localStorage.getItem(SHOW_REPORT_KEY);
@@ -62,7 +70,16 @@ export function App() {
     initialDraftRef.current.googleSlidesUrl || ''
   );
   const draftSaveTimerRef = useRef<number | null>(null);
+  const sidebarDraggingRef = useRef(false);
   const draggingRef = useRef(false);
+
+  useEffect(() => {
+    localStorage.setItem('notesync_sidebar_width', String(sidebarWidth));
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    localStorage.setItem('notesync_show_sidebar', showSidebar ? '1' : '0');
+  }, [showSidebar]);
 
   useEffect(() => {
     localStorage.setItem(SHOW_REPORT_KEY, showReport ? '1' : '0');
@@ -135,14 +152,21 @@ export function App() {
     };
   }, [refreshSessions]);
 
-  // Resizable splitter between Column 2 and Column 3
+  // Resizable splitters for Column 1 (Sidebar) and Column 2 (Field Log)
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
+      if (sidebarDraggingRef.current) {
+        const nextSidebar = Math.min(420, Math.max(180, e.clientX));
+        setSidebarWidth(nextSidebar);
+        return;
+      }
       if (!draggingRef.current) return;
-      const next = Math.min(620, Math.max(280, e.clientX - 248));
+      const offset = showSidebar ? sidebarWidth : 0;
+      const next = Math.min(620, Math.max(280, e.clientX - offset));
       setViewerWidth(next);
     };
     const onMouseUp = () => {
+      sidebarDraggingRef.current = false;
       draggingRef.current = false;
     };
     window.addEventListener('mousemove', onMouseMove);
@@ -151,7 +175,7 @@ export function App() {
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
-  }, []);
+  }, [showSidebar, sidebarWidth]);
 
   const appendEntryToEditor = useCallback(
     async (entry: ResolvedEntry) => {
@@ -287,12 +311,25 @@ export function App() {
         </div>
       )}
       <div className={`flex min-h-0 flex-1 ${printingNote ? 'print:hidden' : ''}`}>
-        {/* Column 1: Sessions Sidebar (248px) */}
-        <SessionsSidebar />
+        {/* Column 1: Resizable & Collapsible Sessions Sidebar */}
+        {showSidebar && (
+          <>
+            <SessionsSidebar width={sidebarWidth} onHide={() => setShowSidebar(false)} />
+            <div
+              onMouseDown={() => {
+                sidebarDraggingRef.current = true;
+              }}
+              className="w-1 cursor-col-resize bg-slate-200 transition hover:bg-amber-500"
+              title="Drag to resize Notebooks sidebar"
+            />
+          </>
+        )}
 
         {/* Column 2: Field Log Stream Viewer (flex-1 when report hidden, resizable when report visible) */}
         <FieldLogViewer
           width={viewerWidth}
+          showSidebar={showSidebar}
+          onShowSidebar={() => setShowSidebar(true)}
           showReport={showReport}
           onToggleReport={() => setShowReport((prev) => !prev)}
           onInsertEntry={appendEntryToEditor}

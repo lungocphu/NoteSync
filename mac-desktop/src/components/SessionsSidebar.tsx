@@ -1,9 +1,26 @@
 import React, { useMemo, useState } from 'react';
-import { Cloud, FolderOpen, Pin, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Folder,
+  FolderOpen,
+  PanelLeftClose,
+  Pin,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+} from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { syncDesktopWithGoogleDrive } from '../services/driveSyncDesktop';
 
-export const SessionsSidebar: React.FC = () => {
+interface SessionsSidebarProps {
+  width: number;
+  onHide?: () => void;
+}
+
+export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide }) => {
   const {
     watchFolder,
     sessions,
@@ -24,6 +41,8 @@ export const SessionsSidebar: React.FC = () => {
 
   const [driveSyncing, setDriveSyncing] = useState(false);
   const [driveStatus, setDriveStatus] = useState<string | null>(null);
+  const [selectedTopic, setSelectedTopic] = useState<string>('all');
+  const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
 
   const handleDriveSync = async () => {
     if (!watchFolder || driveSyncing) return;
@@ -51,26 +70,76 @@ export const SessionsSidebar: React.FC = () => {
     return Array.from(set).sort();
   }, [sessions]);
 
+  const allTopics = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sessions) {
+      const t = s.topic?.trim();
+      if (t) set.add(t);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [sessions]);
+
   const filtered = sessions.filter((s) => {
     if (filterMode === 'pinned' && !s.pinned) return false;
     if (selectedTag && !(s.tags || []).includes(selectedTag)) return false;
+    const topicVal = s.topic?.trim() || '';
+    if (selectedTopic === '__uncategorized__' && topicVal !== '') return false;
+    if (
+      selectedTopic !== 'all' &&
+      selectedTopic !== '__uncategorized__' &&
+      topicVal !== selectedTopic
+    ) {
+      return false;
+    }
     const q = searchQuery.trim().toLowerCase();
     if (!q) return true;
     return (
       s.title.toLowerCase().includes(q) ||
+      topicVal.toLowerCase().includes(q) ||
       s.folder_name.toLowerCase().includes(q) ||
       (s.tags || []).some((t) => t.toLowerCase().includes(q)) ||
       s.created_at.toLowerCase().includes(q)
     );
   });
 
+  const grouped = useMemo(() => {
+    const map = new Map<string, typeof filtered>();
+    const uncategorized: typeof filtered = [];
+    for (const s of filtered) {
+      const t = s.topic?.trim();
+      if (!t) {
+        uncategorized.push(s);
+      } else {
+        const list = map.get(t) || [];
+        list.push(s);
+        map.set(t, list);
+      }
+    }
+    const result = Array.from(map.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([topic, items]) => ({ key: topic, label: topic, items }));
+    if (uncategorized.length > 0) {
+      result.push({
+        key: '__uncategorized__',
+        label: 'Uncategorized',
+        items: uncategorized,
+      });
+    }
+    return result;
+  }, [filtered]);
+
   const handleNewNote = () => {
     const num = sessions.length + 1;
-    void createNoteSession(`Note ${num}`, selectedTag ? [selectedTag] : []);
+    const targetTopic =
+      selectedTopic !== 'all' && selectedTopic !== '__uncategorized__' ? selectedTopic : null;
+    void createNoteSession(`Note ${num}`, selectedTag ? [selectedTag] : [], targetTopic);
   };
 
   return (
-    <aside className="flex w-[248px] shrink-0 flex-col border-r border-slate-200 bg-slate-50 text-slate-800">
+    <aside
+      style={{ width }}
+      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 text-slate-800"
+    >
       {/* Watch Folder & New Note Header */}
       <div className="border-b border-slate-200 bg-white p-3">
         <div className="mb-2 flex items-center justify-between">
@@ -97,6 +166,16 @@ export const SessionsSidebar: React.FC = () => {
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
+            {onHide && (
+              <button
+                type="button"
+                onClick={onHide}
+                className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                title="Hide Notebooks sidebar"
+              >
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -177,6 +256,54 @@ export const SessionsSidebar: React.FC = () => {
           </button>
         </div>
 
+        {allTopics.length > 0 && (
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            <button
+              type="button"
+              onClick={() => setSelectedTopic('all')}
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                selectedTopic === 'all'
+                  ? 'bg-slate-800 text-white'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
+              }`}
+            >
+              All Folders
+            </button>
+            {allTopics.map((topic) => (
+              <button
+                key={topic}
+                type="button"
+                onClick={() => setSelectedTopic(selectedTopic === topic ? 'all' : topic)}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                  selectedTopic === topic
+                    ? 'bg-amber-500 text-white'
+                    : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
+                }`}
+              >
+                <Folder className="h-2.5 w-2.5" />
+                {topic}
+              </button>
+            ))}
+            {sessions.some((s) => !s.topic?.trim()) && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedTopic(
+                    selectedTopic === '__uncategorized__' ? 'all' : '__uncategorized__'
+                  )
+                }
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                  selectedTopic === '__uncategorized__'
+                    ? 'bg-slate-700 text-white'
+                    : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
+                }`}
+              >
+                Uncategorized
+              </button>
+            )}
+          </div>
+        )}
+
         {allTags.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">
             {allTags.map((tag) => (
@@ -197,65 +324,97 @@ export const SessionsSidebar: React.FC = () => {
         )}
       </div>
 
-      {/* Notes List */}
-      <div className="flex-1 space-y-1 overflow-y-auto p-2">
+      {/* Notes List Grouped by Category / Folder */}
+      <div className="flex-1 space-y-2 overflow-y-auto p-2">
         {!watchFolder ? (
           <p className="p-3 text-center text-xs text-slate-500">
             Select your <code className="text-slate-700">~/NoteSync</code> folder to manage notes.
           </p>
-        ) : filtered.length === 0 ? (
+        ) : grouped.length === 0 ? (
           <p className="p-3 text-center text-xs text-slate-500">No notes found.</p>
         ) : (
-          filtered.map((s) => {
-            const active = s.session_path === selectedSessionPath;
-            const dateLabel = s.created_at.slice(0, 16).replace('T', ' ');
+          grouped.map((group) => {
+            const isCollapsed = Boolean(collapsedTopics[group.key]);
             return (
-              <div
-                key={s.session_path}
-                onClick={() => selectSession(s.session_path)}
-                className={`group cursor-pointer rounded-xl px-2.5 py-2 text-left transition ${
-                  active
-                    ? 'bg-amber-50 text-amber-950 ring-1 ring-amber-400'
-                    : 'text-slate-700 hover:bg-white'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1.5">
-                  <div className="flex min-w-0 items-center gap-1">
-                    {s.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}
-                    <span className="truncate text-xs font-bold">{s.title}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void deleteNoteSession(s.session_path);
-                    }}
-                    className="hidden rounded p-0.5 text-slate-400 hover:text-rose-500 group-hover:block"
-                    title="Delete note"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </div>
-
-                {s.tags && s.tags.length > 0 && (
-                  <div className="mt-1 flex flex-wrap gap-1">
-                    {s.tags.map((tag) => (
-                      <span
-                        key={tag}
-                        className="rounded bg-amber-100/80 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800"
-                      >
-                        #{tag}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-                  <span>{dateLabel}</span>
-                  <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-slate-700">
-                    {s.entry_count}
+              <div key={group.key} className="space-y-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedTopics((prev) => ({
+                      ...prev,
+                      [group.key]: !prev[group.key],
+                    }))
+                  }
+                  className="flex w-full items-center justify-between rounded-md px-1.5 py-1 text-left text-[10px] font-bold uppercase tracking-wider text-slate-500 hover:bg-slate-200/70"
+                >
+                  <span className="flex min-w-0 items-center gap-1">
+                    {isCollapsed ? (
+                      <ChevronRight className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0" />
+                    )}
+                    <Folder className="h-3 w-3 shrink-0 text-amber-500" />
+                    <span className="truncate">{group.label}</span>
                   </span>
-                </div>
+                  <span className="ml-1 shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[9px] text-slate-600">
+                    {group.items.length}
+                  </span>
+                </button>
+
+                {!isCollapsed &&
+                  group.items.map((s) => {
+                    const active = s.session_path === selectedSessionPath;
+                    const dateLabel = s.created_at.slice(0, 16).replace('T', ' ');
+                    return (
+                      <div
+                        key={s.session_path}
+                        onClick={() => selectSession(s.session_path)}
+                        className={`group cursor-pointer rounded-xl px-2.5 py-2 text-left transition ${
+                          active
+                            ? 'bg-amber-50 text-amber-950 ring-1 ring-amber-400'
+                            : 'text-slate-700 hover:bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1">
+                            {s.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}
+                            <span className="truncate text-xs font-bold">{s.title}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteNoteSession(s.session_path);
+                            }}
+                            className="hidden rounded p-0.5 text-slate-400 hover:text-rose-500 group-hover:block"
+                            title="Delete note"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        {s.tags && s.tags.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {s.tags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="rounded bg-amber-100/80 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800"
+                              >
+                                #{tag}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
+                          <span>{dateLabel}</span>
+                          <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-slate-700">
+                            {s.entry_count}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
               </div>
             );
           })
