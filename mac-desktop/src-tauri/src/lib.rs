@@ -886,6 +886,81 @@ fn open_google_editor_window(
 }
 
 #[tauri::command]
+fn open_embedded_google_editor(
+    app: AppHandle,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let parsed: tauri::Url = url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
+    let w = width.max(100.0);
+    let h = height.max(100.0);
+    let bounds = tauri::Rect {
+        position: tauri::LogicalPosition::new(x, y).into(),
+        size: tauri::LogicalSize::new(w, h).into(),
+    };
+
+    if let Some(existing) = app.get_webview("google-editor-pane") {
+        let _ = existing.navigate(parsed);
+        let _ = existing.set_bounds(bounds);
+        let _ = existing.show();
+        return Ok(());
+    }
+
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let builder = tauri::WebviewBuilder::new(
+        "google-editor-pane",
+        tauri::WebviewUrl::External(parsed),
+    )
+    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15");
+
+    window
+        .add_child(
+            builder,
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(w, h),
+        )
+        .map_err(|e| format!("Failed to embed Google Editor: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_embedded_google_editor(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> Result<(), String> {
+    if let Some(webview) = app.get_webview("google-editor-pane") {
+        if visible && width > 50.0 && height > 50.0 {
+            let bounds = tauri::Rect {
+                position: tauri::LogicalPosition::new(x, y).into(),
+                size: tauri::LogicalSize::new(width, height).into(),
+            };
+            let _ = webview.set_bounds(bounds);
+            let _ = webview.show();
+        } else {
+            let _ = webview.hide();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_embedded_google_editor(app: AppHandle) -> Result<(), String> {
+    if let Some(webview) = app.get_webview("google-editor-pane") {
+        let _ = webview.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn read_image_base64(image_path: String) -> Result<String, String> {
     let path = Path::new(&image_path);
     let bytes = fs::read(path).map_err(|e| format!("Failed to read image {image_path}: {e}"))?;
@@ -932,7 +1007,10 @@ pub fn run() {
             open_external_url,
             shorten_url,
             translate_text,
-            open_google_editor_window
+            open_google_editor_window,
+            open_embedded_google_editor,
+            sync_embedded_google_editor,
+            close_embedded_google_editor
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

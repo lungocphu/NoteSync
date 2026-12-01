@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { EditorContent, type Editor } from '@tiptap/react';
 import {
@@ -71,6 +71,7 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
   onHide,
 }) => {
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [editorMode, setEditorMode] = useState<'draft' | 'docs' | 'slides'>('draft');
   const [showDiagramModal, setShowDiagramModal] = useState(false);
   const [showTranslator, setShowTranslator] = useState(false);
   const [viInput, setViInput] = useState('');
@@ -80,6 +81,76 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
     const saved = Number(localStorage.getItem('notesync_report_font_size'));
     return saved >= 8 && saved <= 18 ? saved : 11;
   });
+  const embedContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const activeEmbedUrl =
+    editorMode === 'docs' ? googleDocUrl : editorMode === 'slides' ? googleSlidesUrl : '';
+
+  const syncEmbedBounds = useCallback(
+    async (visible: boolean) => {
+      const el = embedContainerRef.current;
+      if (!visible || !el || showDiagramModal) {
+        await invoke('close_embedded_google_editor').catch(() => {});
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 50 || rect.height < 50) {
+        await invoke('close_embedded_google_editor').catch(() => {});
+        return;
+      }
+      await invoke('sync_embedded_google_editor', {
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+        visible: true,
+      }).catch(() => {});
+    },
+    [showDiagramModal]
+  );
+
+  useEffect(() => {
+    if (editorMode === 'draft' || !activeEmbedUrl || showDiagramModal) {
+      void invoke('close_embedded_google_editor').catch(() => {});
+      return;
+    }
+    const el = embedContainerRef.current;
+    if (!el) return;
+
+    const openOrSync = async () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 50 || rect.height < 50) return;
+      await invoke('open_embedded_google_editor', {
+        url: activeEmbedUrl,
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+      }).catch(async () => {
+        await invoke('open_external_url', { url: activeEmbedUrl });
+      });
+    };
+    void openOrSync();
+
+    const observer = new ResizeObserver(() => {
+      void syncEmbedBounds(true);
+    });
+    observer.observe(el);
+    const onResize = () => void syncEmbedBounds(true);
+    window.addEventListener('resize', onResize);
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', onResize);
+      void invoke('close_embedded_google_editor').catch(() => {});
+    };
+  }, [editorMode, activeEmbedUrl, showDiagramModal, syncEmbedBounds]);
+
+  useEffect(() => {
+    return () => {
+      void invoke('close_embedded_google_editor').catch(() => {});
+    };
+  }, []);
 
   if (!editor) {
     return (
@@ -114,17 +185,13 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
     }
   };
 
-  const openGoogleEditorWindow = async (url: string, title: string) => {
-    try {
-      await invoke('open_google_editor_window', { url, title });
-    } catch {
-      await invoke('open_external_url', { url });
-    }
-  };
-
   const handleExportGoogleDocs = async () => {
     try {
-      setExportStatus('Opening Google Docs...');
+      if (googleDocUrl) {
+        setEditorMode('docs');
+        return;
+      }
+      setExportStatus('Creating Google Doc...');
       const blob = await buildDocxBlob(editor.getJSON(), exportFontSize);
       const { webViewLink } = await exportReportToGoogleDocs(
         blob,
@@ -132,12 +199,9 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
         false
       );
       onUpdateGoogleLinks?.({ googleDocUrl: webViewLink });
-      await openGoogleEditorWindow(
-        webViewLink,
-        `Google Docs — ${reportTitle || 'NoteSync Report'}`
-      );
-      setExportStatus('Opened in Google Docs!');
-      setTimeout(() => setExportStatus(null), 3000);
+      setEditorMode('docs');
+      setExportStatus('Embedded Google Docs ready!');
+      setTimeout(() => setExportStatus(null), 2500);
     } catch (err) {
       setExportStatus(`Error: ${String(err)}`);
     }
@@ -146,10 +210,7 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
   const handleOpenGoogleSlides = async () => {
     try {
       if (googleSlidesUrl) {
-        await openGoogleEditorWindow(
-          googleSlidesUrl,
-          `Google Slides — ${reportTitle || 'NoteSync Slides'}`
-        );
+        setEditorMode('slides');
         return;
       }
       setExportStatus('Creating Google Slides...');
@@ -157,12 +218,9 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
         reportTitle || 'NoteSync Presentation'
       );
       onUpdateGoogleLinks?.({ googleSlidesUrl: webViewLink });
-      await openGoogleEditorWindow(
-        webViewLink,
-        `Google Slides — ${reportTitle || 'NoteSync Slides'}`
-      );
-      setExportStatus('Opened in Google Slides!');
-      setTimeout(() => setExportStatus(null), 3000);
+      setEditorMode('slides');
+      setExportStatus('Embedded Google Slides ready!');
+      setTimeout(() => setExportStatus(null), 2500);
     } catch (err) {
       setExportStatus(`Error: ${String(err)}`);
     }
@@ -451,62 +509,95 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
         </div>
       </div>
 
-      {/* Auto-saved Draft + Linked Google Docs / Slides Bar */}
+      {/* Mode Switcher (Draft / Embedded Google Docs / Embedded Google Slides) + Auto-saved Draft Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-[11px] text-slate-600 print:hidden">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-slate-500">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setEditorMode('draft')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-bold transition ${
+              editorMode === 'draft'
+                ? 'bg-white text-slate-900 shadow-2xs ring-1 ring-slate-300'
+                : 'text-slate-600 hover:bg-slate-200/70'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5 text-blue-600" />
+            NoteSync Draft
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleExportGoogleDocs()}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-bold transition ${
+              editorMode === 'docs'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+            }`}
+            title={
+              googleDocUrl
+                ? 'Switch to embedded Google Docs editor'
+                : 'Convert draft & embed Google Docs editor'
+            }
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            {googleDocUrl ? 'Google Docs (Embedded)' : 'Google Docs'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleOpenGoogleSlides()}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-bold transition ${
+              editorMode === 'slides'
+                ? 'bg-amber-500 text-white shadow-2xs'
+                : 'border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+            }`}
+            title={
+              googleSlidesUrl
+                ? 'Switch to embedded Google Slides editor'
+                : 'Create & embed Google Slides editor'
+            }
+          >
+            <Presentation className="h-3.5 w-3.5" />
+            {googleSlidesUrl ? 'Google Slides (Embedded)' : 'Google Slides'}
+          </button>
+
+          <span className="ml-1 font-medium text-slate-400">
             {lastDraftSavedAt
-              ? `Draft saved ${new Date(lastDraftSavedAt).toLocaleTimeString([], {
+              ? `Saved ${new Date(lastDraftSavedAt).toLocaleTimeString([], {
                   hour: '2-digit',
                   minute: '2-digit',
                 })}`
-              : 'Draft auto-saves locally'}
+              : 'Auto-save'}
           </span>
-          {googleDocUrl && (
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {editorMode !== 'draft' && activeEmbedUrl && (
             <button
               type="button"
-              onClick={() =>
-                void openGoogleEditorWindow(
-                  googleDocUrl,
-                  `Google Docs — ${reportTitle || 'NoteSync Report'}`
-                )
-              }
-              className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-bold text-emerald-700 hover:bg-emerald-100"
+              onClick={() => void invoke('open_external_url', { url: activeEmbedUrl })}
+              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100"
+              title="Open in external browser"
             >
-              <FileText className="h-3 w-3" />
-              Continue Google Doc
-              <ExternalLink className="h-2.5 w-2.5" />
+              <ExternalLink className="h-3 w-3" />
+              Browser
             </button>
           )}
-          {googleSlidesUrl && (
+          {onClearDraft && (
             <button
               type="button"
-              onClick={() =>
-                void openGoogleEditorWindow(
-                  googleSlidesUrl,
-                  `Google Slides — ${reportTitle || 'NoteSync Slides'}`
-                )
-              }
-              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-bold text-amber-800 hover:bg-amber-100"
+              onClick={() => {
+                setEditorMode('draft');
+                onClearDraft();
+              }}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+              title="Reset report draft & unbind Google Doc/Slides"
             >
-              <Presentation className="h-3 w-3" />
-              Continue Google Slides
-              <ExternalLink className="h-2.5 w-2.5" />
+              <RotateCcw className="h-3 w-3" />
+              New Draft
             </button>
           )}
         </div>
-
-        {onClearDraft && (
-          <button
-            type="button"
-            onClick={onClearDraft}
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold text-slate-500 hover:bg-slate-200 hover:text-slate-800"
-            title="Reset report draft"
-          >
-            <RotateCcw className="h-3 w-3" />
-            New Draft
-          </button>
-        )}
       </div>
 
       {/* Inline VI -> EN Translator Panel */}
@@ -679,15 +770,24 @@ export const ReportEditor: React.FC<ReportEditorProps> = ({
         </div>
       )}
 
-      {/* Document Page Canvas */}
-      <div className="flex-1 overflow-y-auto p-6 print:overflow-visible print:p-0">
-        <div
-          style={{ fontSize: `${exportFontSize}pt` }}
-          className="mx-auto min-h-[760px] max-w-[820px] rounded-lg border border-slate-300 bg-white px-10 py-8 shadow-md print:min-h-0 print:max-w-none print:rounded-none print:border-none print:px-4 print:py-2 print:shadow-none"
-        >
-          <EditorContent editor={editor} />
+      {/* Document Page Canvas or Embedded Google Docs / Slides Webview */}
+      {editorMode === 'draft' ? (
+        <div className="flex-1 overflow-y-auto p-6 print:overflow-visible print:p-0">
+          <div
+            style={{ fontSize: `${exportFontSize}pt` }}
+            className="mx-auto min-h-[760px] max-w-[820px] rounded-lg border border-slate-300 bg-white px-10 py-8 shadow-md print:min-h-0 print:max-w-none print:rounded-none print:border-none print:px-4 print:py-2 print:shadow-none"
+          >
+            <EditorContent editor={editor} />
+          </div>
         </div>
-      </div>
+      ) : (
+        <div
+          ref={embedContainerRef}
+          className="relative flex min-h-0 flex-1 items-center justify-center bg-white text-xs text-slate-400 print:hidden"
+        >
+          Loading embedded {editorMode === 'docs' ? 'Google Docs' : 'Google Slides'}...
+        </div>
+      )}
 
       {/* Shapes & Diagram Drawing Modal */}
       {showDiagramModal && (
