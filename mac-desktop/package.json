@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:install": "tauri build --bundles app && rm -rf /Applications/NoteSync.app && cp -R src-tauri/target/release/bundle/macos/NoteSync.app /Applications/NoteSync.app && rm -rf src-tauri/target/release/bundle",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -80,7 +80,8 @@ export function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
 
   // Note management & editing states
-  const [pendingPhoto, setPendingPhoto] = useState<File | null>(null);
+  const [pendingPhotos, setPendingPhotos] = useState<File[]>([]);
+  const [pendingPhotoIndex, setPendingPhotoIndex] = useState(0);
   const [showTextComposer, setShowTextComposer] = useState(false);
   const [showTableModal, setShowTableModal] = useState(false);
   const [textNoteInput, setTextNoteInput] = useState('');
@@ -144,6 +145,8 @@ export function App() {
   const syncAbortRef = useRef<AbortController | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef<number>(0);
+  const isSyncingRef = useRef<boolean>(false);
+  const pendingAutoSyncRef = useRef<boolean>(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -179,31 +182,47 @@ export function App() {
     }, delay);
   }, [clearRetryTimer]);
 
+  const triggerAutoSync = useCallback(async (preferredSessionId?: string) => {
+    if (!navigator.onLine || !hasStoredGoogleAuth()) return;
+    if (isSyncingRef.current) {
+      pendingAutoSyncRef.current = true;
+      return;
+    }
+    const all = await db.sessions.toArray();
+    if (all.length === 0) return;
+    const target =
+      (preferredSessionId && all.find((s) => s.session_id === preferredSessionId)) ||
+      all.find((s) => !s.drive_json_file_id || s.entries.some((e) => e.sync_status !== 'synced')) ||
+      all[0];
+    if (target) {
+      void runSyncRef.current(target, false);
+    }
+  }, []);
+
   useEffect(() => {
     const onOnline = async () => {
       setIsOnline(true);
       setSyncError(null);
       retryAttemptRef.current = 0;
       clearRetryTimer();
-      if (hasStoredGoogleAuth()) {
-        const all = await db.sessions.toArray();
-        const pendingSession = all.find(
-          (s) => !s.drive_json_file_id || s.entries.some((e) => e.sync_status !== 'synced')
-        );
-        if (pendingSession) {
-          void runSyncRef.current(pendingSession, false);
-        }
-      }
+      void triggerAutoSync();
     };
     const onOffline = () => setIsOnline(false);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void triggerAutoSync();
+      }
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      document.removeEventListener('visibilitychange', onVisibility);
       clearRetryTimer();
     };
-  }, [clearRetryTimer]);
+  }, [clearRetryTimer, triggerAutoSync]);
 
   const loadSessions = useCallback(async () => {
     const [all, tags] = await Promise.all([
@@ -236,7 +255,9 @@ export function App() {
   }, [activeSessionId]);
 
   useEffect(() => {
-    loadSessions();
+    void loadSessions().then(() => {
+      void triggerAutoSync();
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -356,6 +377,7 @@ export function App() {
     if (titleDraft.trim() !== activeSession.title) {
       await updateSessionTitle(activeSession.session_id, titleDraft);
       await loadSessions();
+      void triggerAutoSync(activeSession.session_id);
     }
   };
 
@@ -376,6 +398,7 @@ export function App() {
     setShowNewSessionDialog(false);
     setShowSessionList(false);
     await loadSessions();
+    void triggerAutoSync(created.session_id);
   };
 
   const handleSelectSession = (session: LocalSession) => {
@@ -400,6 +423,7 @@ export function App() {
     if (!activeSession) return;
     await togglePinSession(activeSession.session_id);
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleChangeActiveTopic = async (topic?: string) => {
@@ -408,6 +432,7 @@ export function App() {
     setAddingHeaderTopic(false);
     setHeaderTopicInput('');
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleToggleTag = async (tag: string) => {
@@ -416,6 +441,7 @@ export function App() {
     const next = current.includes(tag) ? current.filter((t) => t !== tag) : [...current, tag];
     await updateSessionTags(activeSession.session_id, next);
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleAddCustomTag = async (e: React.FormEvent) => {
@@ -432,6 +458,7 @@ export function App() {
     }
     setCustomTagInput('');
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleRemoveGlobalTag = async (tag: string, e: React.MouseEvent) => {
@@ -458,17 +485,72 @@ export function App() {
       });
   }, [globalTags, activeSession, sessions]);
 
+  const resizeImageFileToPngBlob = async (file: File, maxWidth: number): Promise<Blob> => {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error('Failed to load image'));
+        image.src = url;
+      });
+      const targetWidth = maxWidth > 0 ? Math.min(maxWidth, img.naturalWidth) : img.naturalWidth;
+      const ratio = targetWidth / img.naturalWidth;
+      const targetHeight = Math.round(img.naturalHeight * ratio);
+      const canvas = document.createElement('canvas');
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Could not initialize canvas');
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+      return await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Failed to export PNG blob'))),
+          'image/png'
+        );
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
   const handlePhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) setPendingPhoto(file);
+    const files = Array.from(e.target.files || []).filter((f) => f.type.startsWith('image/'));
+    if (files.length > 0) {
+      setPendingPhotos(files);
+      setPendingPhotoIndex(0);
+    }
     e.target.value = '';
   };
 
   const handleSaveAnnotation = async (blob: Blob, caption: string) => {
     if (!activeSession) return;
     await addImageNote(activeSession.session_id, blob, caption);
-    setPendingPhoto(null);
+    if (pendingPhotoIndex + 1 < pendingPhotos.length) {
+      setPendingPhotoIndex((i) => i + 1);
+    } else {
+      setPendingPhotos([]);
+      setPendingPhotoIndex(0);
+    }
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
+  };
+
+  const handleSaveAllAnnotations = async (
+    firstBlob: Blob,
+    firstCaption: string,
+    maxWidth: number
+  ) => {
+    if (!activeSession) return;
+    await addImageNote(activeSession.session_id, firstBlob, firstCaption);
+    for (const file of pendingPhotos.slice(pendingPhotoIndex + 1)) {
+      const blob = await resizeImageFileToPngBlob(file, maxWidth);
+      await addImageNote(activeSession.session_id, blob, '');
+    }
+    setPendingPhotos([]);
+    setPendingPhotoIndex(0);
+    await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleAddTextNote = async (e: React.FormEvent) => {
@@ -478,6 +560,7 @@ export function App() {
     setTextNoteInput('');
     setShowTextComposer(false);
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleStartVoiceNote = async () => {
@@ -508,12 +591,14 @@ export function App() {
     setEditingEntryId(null);
     setEditingEntryText('');
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleDeleteEntry = async (entryId: string) => {
     if (!activeSession) return;
     await deleteSessionEntry(activeSession.session_id, entryId);
     await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleGoogleSignIn = async () => {
@@ -528,7 +613,8 @@ export function App() {
 
   const runSync = useCallback(
     async (targetSession: LocalSession, interactiveAuth: boolean) => {
-      if (isSyncing) return;
+      if (isSyncingRef.current || isSyncing) return;
+      isSyncingRef.current = true;
       clearRetryTimer();
       const controller = new AbortController();
       syncAbortRef.current = controller;
@@ -550,10 +636,14 @@ export function App() {
         setSyncMessage(null);
         if (err instanceof SyncCancelledError) {
           setSyncError(null);
-        } else {
-          if (err instanceof OfflineError) {
+        } else if (err instanceof OfflineError) {
+          if (!navigator.onLine) {
             setIsOnline(false);
           }
+          // When internet is absent or very weak, stay Pending quietly and retry automatically
+          setSyncError(interactiveAuth ? err.message : null);
+          scheduleRetry();
+        } else {
           setSyncError(err instanceof Error ? err.message : 'Sync failed');
           scheduleRetry();
         }
@@ -561,10 +651,17 @@ export function App() {
         if (syncAbortRef.current === controller) {
           syncAbortRef.current = null;
         }
+        isSyncingRef.current = false;
         setIsSyncing(false);
+        if (pendingAutoSyncRef.current) {
+          pendingAutoSyncRef.current = false;
+          window.setTimeout(() => {
+            void triggerAutoSync();
+          }, 150);
+        }
       }
     },
-    [clearRetryTimer, isSyncing, loadSessions, scheduleRetry]
+    [clearRetryTimer, isSyncing, loadSessions, scheduleRetry, triggerAutoSync]
   );
 
   useEffect(() => {
@@ -1053,11 +1150,31 @@ export function App() {
           </div>
 
           {syncError && (
-            <div className="flex items-center justify-between rounded-xl bg-rose-500/15 px-3 py-1.5 text-xs text-rose-500">
-              <span>{syncError}</span>
-              <button type="button" onClick={() => setSyncError(null)}>
-                <X className="h-3.5 w-3.5" />
-              </button>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300">
+              <span className="min-w-0 flex-1 break-words">{syncError}</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(true)}
+                  className="rounded-lg bg-white px-2 py-1 text-[11px] font-bold text-rose-700 shadow-2xs ring-1 ring-rose-200 hover:bg-rose-100 dark:bg-slate-800 dark:text-rose-200 dark:ring-rose-500/30"
+                >
+                  Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSyncNow()}
+                  className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyncError(null)}
+                  className="p-0.5 text-rose-400 hover:text-rose-600"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1073,12 +1190,45 @@ export function App() {
         )}
 
         {!activeSession || activeSession.entries.length === 0 ? (
-          <div className="mt-12 rounded-3xl border border-dashed border-slate-300 bg-white/60 p-8 text-center dark:border-slate-800 dark:bg-slate-900/50">
-            <p className="text-base font-bold">Empty Notebook</p>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              Tap <strong>Sketch / Photo</strong> to capture &amp; annotate with your S Pen, or add
-              a <strong>Text Note</strong>.
+          <div className="mt-8 rounded-3xl border border-dashed border-slate-300 bg-white p-6 text-center shadow-xs dark:border-slate-800 dark:bg-slate-900/60">
+            <p className="text-base font-bold text-slate-900 dark:text-slate-100">Empty Note</p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Capture photos, add multiple images, dictate voice notes, or sync from Google Drive.
             </p>
+            <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <button
+                type="button"
+                onClick={() => cameraInputRef.current?.click()}
+                className="flex items-center justify-center gap-1.5 rounded-2xl bg-amber-500 px-3 py-2.5 text-xs font-extrabold text-slate-950 shadow-xs active:scale-95"
+              >
+                <Camera className="h-4 w-4" />
+                Camera
+              </button>
+              <button
+                type="button"
+                onClick={() => galleryInputRef.current?.click()}
+                className="flex items-center justify-center gap-1.5 rounded-2xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-bold text-amber-800 active:scale-95 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300"
+              >
+                <ImagePlus className="h-4 w-4" />
+                Add Images
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowTextComposer(true)}
+                className="flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs font-bold text-slate-700 active:scale-95 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <MessageSquarePlus className="h-4 w-4" />
+                Text Note
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSyncNow()}
+                className="flex items-center justify-center gap-1.5 rounded-2xl border border-blue-200 bg-blue-50 px-3 py-2.5 text-xs font-bold text-blue-700 active:scale-95 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Sync Drive
+              </button>
+            </div>
           </div>
         ) : (
           <div className="space-y-3">
@@ -1262,6 +1412,7 @@ export function App() {
               ref={galleryInputRef}
               type="file"
               accept="image/*"
+              multiple
               onChange={handlePhotoSelected}
               className="hidden"
             />
@@ -1424,12 +1575,18 @@ export function App() {
         </div>
       )}
 
-      {/* S Pen Full-Screen Annotator Modal */}
-      {pendingPhoto && (
+      {/* Image Caption & Optional Annotator Modal */}
+      {pendingPhotos[pendingPhotoIndex] && (
         <AnnotatorModal
-          imageFile={pendingPhoto}
-          onCancel={() => setPendingPhoto(null)}
+          imageFile={pendingPhotos[pendingPhotoIndex]}
+          currentIndex={pendingPhotoIndex}
+          totalCount={pendingPhotos.length}
+          onCancel={() => {
+            setPendingPhotos([]);
+            setPendingPhotoIndex(0);
+          }}
           onSave={handleSaveAnnotation}
+          onSaveAll={handleSaveAllAnnotations}
         />
       )}
 
@@ -1450,6 +1607,7 @@ export function App() {
             await addTableNote(activeSession.session_id, title, rows);
             setShowTableModal(false);
             await loadSessions();
+            void triggerAutoSync(activeSession.session_id);
           }}
         />
       )}
@@ -1480,7 +1638,12 @@ export function App() {
       {showSettings && (
         <SettingsModal
           darkMode={darkMode}
+          isSignedIn={isSignedIn}
           onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onAuthChanged={(signedIn) => {
+            setIsSignedIn(signedIn);
+            if (signedIn) setSyncError(null);
+          }}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -1491,6 +1654,14 @@ export function App() {
           onClick={() => setLightboxUrl(null)}
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
         >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="absolute right-4 top-4 rounded-full bg-white/95 p-2 text-slate-800 shadow-lg hover:bg-white"
+            title="Close preview"
+          >
+            <X className="h-5 w-5" />
+          </button>
           <img
             src={lightboxUrl}
             alt="Annotated preview"

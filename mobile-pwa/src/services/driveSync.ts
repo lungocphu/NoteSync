@@ -13,7 +13,7 @@ const IOS_CLIENT_ID_STORAGE_KEY = 'linelog_google_ios_client_id';
 const REFRESH_TOKEN_KEY = 'linelog_google_refresh_token';
 const ANDROID_REDIRECT_URI = 'com.notesync.mobile:/oauth2redirect';
 
-const PROBE_TIMEOUT_MS = 3_000;
+const PROBE_TIMEOUT_MS = 4_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 8_000;
 const DRIVE_JSON_TIMEOUT_MS = 15_000;
 const DRIVE_UPLOAD_TIMEOUT_MS = 60_000;
@@ -71,9 +71,29 @@ async function fetchWithTimeout(
   }
 }
 
-export async function probeNetworkConnectivity(signal?: AbortSignal): Promise<void> {
+function isVeryWeakConnection(): boolean {
+  const nav = navigator as Navigator & {
+    connection?: { effectiveType?: string; downlink?: number; rtt?: number };
+  };
+  const conn = nav.connection;
+  if (!conn) return false;
+  if (conn.effectiveType === 'slow-2g') return true;
+  if (conn.effectiveType === '2g' && (conn.downlink === undefined || conn.downlink < 0.25)) {
+    return true;
+  }
+  if (typeof conn.rtt === 'number' && conn.rtt > 2500) return true;
+  return false;
+}
+
+export async function probeNetworkConnectivity(
+  signal?: AbortSignal,
+  strictWeakCheck = true
+): Promise<void> {
   if (!navigator.onLine) {
     throw new OfflineError();
+  }
+  if (strictWeakCheck && isVeryWeakConnection()) {
+    throw new OfflineError('Weak internet — pending sync until connection improves');
   }
   try {
     // Lightweight probe to Google Drive API; any HTTP response (even 401) proves connectivity
@@ -87,7 +107,7 @@ export async function probeNetworkConnectivity(signal?: AbortSignal): Promise<vo
     if (err instanceof SyncCancelledError) {
       throw err;
     }
-    throw new OfflineError();
+    throw new OfflineError('Weak or unreachable internet — pending sync');
   }
 }
 
@@ -708,7 +728,7 @@ export async function syncSessionToDrive(
   signal?: AbortSignal,
   options?: { skipPull?: boolean; interactiveAuth?: boolean }
 ): Promise<LocalSession> {
-  await probeNetworkConnectivity(signal);
+  await probeNetworkConnectivity(signal, !options?.interactiveAuth);
 
   const token = await requestGoogleAccessToken(options?.interactiveAuth ?? true, signal);
 

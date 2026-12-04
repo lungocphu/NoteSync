@@ -551,7 +551,7 @@ fn add_image_entry_desktop(
     caption: String,
     timestamp_hms: String,
     iso_now: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
 
@@ -580,7 +580,8 @@ fn add_image_entry_desktop(
         sync_status: Some("synced".to_string()),
     });
     parsed.updated_at = iso_now;
-    write_session_file(dir, &parsed)
+    write_session_file(dir, &parsed)?;
+    Ok(dest_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -623,9 +624,26 @@ fn delete_entry_desktop(
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
+    let removed_images: Vec<String> = parsed
+        .entries
+        .iter()
+        .filter(|e| e.id == entry_id)
+        .filter_map(|e| e.image_file.clone())
+        .collect();
     parsed.entries.retain(|e| e.id != entry_id);
     parsed.updated_at = iso_now;
-    write_session_file(dir, &parsed)
+    write_session_file(dir, &parsed)?;
+
+    for img in removed_images {
+        let still_referenced = parsed
+            .entries
+            .iter()
+            .any(|e| e.image_file.as_deref() == Some(img.as_str()));
+        if !still_referenced {
+            let _ = fs::remove_file(dir.join(&img));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

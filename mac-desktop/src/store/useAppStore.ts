@@ -323,13 +323,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
     const now = new Date();
     const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-    await invoke('add_image_entry_desktop', {
+    const imagePath = await invoke<string>('add_image_entry_desktop', {
       sessionPath,
       imageBytes: Array.from(pngBytes),
       caption: caption.trim(),
       timestampHms: hms,
       isoNow: formatLocalIso(now),
     });
+    if (imagePath) {
+      set((state) => {
+        if (!(imagePath in state.imageCache)) return state;
+        const nextCache = { ...state.imageCache };
+        delete nextCache[imagePath];
+        return { imageCache: nextCache };
+      });
+    }
     await get().refreshSessions();
   },
 
@@ -352,11 +360,25 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   deleteEntry: async (sessionPath, entryId) => {
+    const targetEntry =
+      get().activeSession?.session_path === sessionPath
+        ? get().activeSession?.entries.find((e) => e.id === entryId)
+        : undefined;
+    const imagePath = targetEntry?.image_path;
+
     await invoke('delete_entry_desktop', {
       sessionPath,
       entryId,
       isoNow: formatLocalIso(new Date()),
     });
+    if (imagePath) {
+      set((state) => {
+        if (!(imagePath in state.imageCache)) return state;
+        const nextCache = { ...state.imageCache };
+        delete nextCache[imagePath];
+        return { imageCache: nextCache };
+      });
+    }
     await get().refreshSessions();
   },
 

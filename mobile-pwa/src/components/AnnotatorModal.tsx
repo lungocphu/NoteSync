@@ -74,8 +74,11 @@ const IMAGE_SIZES = [
 
 interface AnnotatorModalProps {
   imageFile: File;
+  currentIndex?: number;
+  totalCount?: number;
   onCancel: () => void;
   onSave: (annotatedBlob: Blob, caption: string) => Promise<void> | void;
+  onSaveAll?: (annotatedBlob: Blob, caption: string, maxWidth: number) => Promise<void> | void;
 }
 
 function drawShape(ctx: CanvasRenderingContext2D, shape: AnnotationShape, scaleFactor = 1): void {
@@ -158,9 +161,13 @@ function drawShape(ctx: CanvasRenderingContext2D, shape: AnnotationShape, scaleF
 
 export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
   imageFile,
+  currentIndex = 0,
+  totalCount = 1,
   onCancel,
   onSave,
+  onSaveAll,
 }) => {
+  const [drawingMode, setDrawingMode] = useState(false);
   const [tool, setTool] = useState<AnnotTool>('pen');
   const [color, setColor] = useState<string>(COLORS[0].value);
   const [strokeSize, setStrokeSize] = useState<number>(STROKE_SIZES[1].value);
@@ -206,8 +213,16 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     startPan: { x: number; y: number };
   } | null>(null);
 
-  // Load image from File
+  // Load image from File & reset per-image state when advancing in a multi-photo queue
   useEffect(() => {
+    setShapes([]);
+    setDraftShape(null);
+    setCaption('');
+    setDrawingMode(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setImgSize(null);
+
     const url = URL.createObjectURL(imageFile);
     const img = new Image();
     img.onload = () => {
@@ -287,8 +302,8 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
       return;
     }
 
-    // Palm rejection when Pen-Only mode is active
-    if (penOnlyMode && e.pointerType === 'touch') {
+    // Palm rejection when Pen-Only mode is active, or when drawing mode is off
+    if (!drawingMode || (penOnlyMode && e.pointerType === 'touch')) {
       return;
     }
 
@@ -406,44 +421,53 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     setTextInput('');
   };
 
-  const handleSave = async () => {
+  const exportAnnotatedBlob = async (): Promise<Blob> => {
     const img = imgRef.current;
-    if (!img || !imgSize || saving) return;
+    if (!img || !imgSize) throw new Error('Image not loaded');
+
+    const targetWidth =
+      maxWidth > 0 ? Math.min(maxWidth, imgSize.width) : imgSize.width;
+    const ratio = targetWidth / imgSize.width;
+    const targetHeight = Math.round(imgSize.height * ratio);
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = targetWidth;
+    offscreen.height = targetHeight;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) throw new Error('Could not initialize offscreen canvas');
+
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+    // Scale shapes from display canvas dimensions to export dimensions
+    const displayWidth = canvasRef.current?.width || imgSize.width;
+    const coordScale = targetWidth / displayWidth;
+    const strokeScale = targetWidth / 800;
+
+    ctx.save();
+    ctx.scale(coordScale, coordScale);
+    for (const s of shapes) {
+      drawShape(ctx, s, strokeScale / coordScale);
+    }
+    ctx.restore();
+
+    return new Promise<Blob>((resolve, reject) => {
+      offscreen.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Failed to export PNG blob'))),
+        'image/png'
+      );
+    });
+  };
+
+  const handleSave = async (saveAll = false) => {
+    if (!imgRef.current || !imgSize || saving) return;
     setSaving(true);
     try {
-      const targetWidth =
-        maxWidth > 0 ? Math.min(maxWidth, imgSize.width) : imgSize.width;
-      const ratio = targetWidth / imgSize.width;
-      const targetHeight = Math.round(imgSize.height * ratio);
-
-      const offscreen = document.createElement('canvas');
-      offscreen.width = targetWidth;
-      offscreen.height = targetHeight;
-      const ctx = offscreen.getContext('2d');
-      if (!ctx) throw new Error('Could not initialize offscreen canvas');
-
-      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-      // Scale shapes from display canvas dimensions to export dimensions
-      const displayWidth = canvasRef.current?.width || imgSize.width;
-      const coordScale = targetWidth / displayWidth;
-      const strokeScale = targetWidth / 800;
-
-      ctx.save();
-      ctx.scale(coordScale, coordScale);
-      for (const s of shapes) {
-        drawShape(ctx, s, strokeScale / coordScale);
+      const blob = await exportAnnotatedBlob();
+      if (saveAll && onSaveAll) {
+        await onSaveAll(blob, caption, maxWidth);
+      } else {
+        await onSave(blob, caption);
       }
-      ctx.restore();
-
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        offscreen.toBlob(
-          (b) => (b ? resolve(b) : reject(new Error('Failed to export PNG blob'))),
-          'image/png'
-        );
-      });
-
-      await onSave(blob, caption);
     } finally {
       setSaving(false);
     }
@@ -456,41 +480,67 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex h-full flex-col overflow-hidden bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-50">
-      {/* Top Compact Utility Bar (Undo, Clear, Pen Mode, Size) */}
+      {/* Top Compact Utility Bar (Draw Toggle, Undo, Clear, Pen Mode, Size) */}
       <div className="order-1 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
         <div className="flex items-center gap-1.5">
+          {totalCount > 1 && (
+            <span className="rounded-lg bg-amber-100 px-2 py-1 text-xs font-extrabold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+              {currentIndex + 1} / {totalCount}
+            </span>
+          )}
+
           <button
             type="button"
-            onClick={() => setPenOnlyMode((v) => !v)}
-            className={`rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
-              penOnlyMode
-                ? 'bg-amber-500 text-slate-950'
-                : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+            onClick={() => setDrawingMode((v) => !v)}
+            className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-bold transition ${
+              drawingMode
+                ? 'bg-amber-500 text-slate-950 shadow-2xs'
+                : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
             }`}
-            title="Palm rejection: ignore single-finger touch, draw with Apple Pencil / S Pen only"
+            title="Bật/tắt công cụ vẽ lên hình"
           >
-            {penOnlyMode ? 'Stylus Only' : 'Stylus + Touch'}
+            <Pen className="h-3.5 w-3.5" />
+            {drawingMode ? 'Drawing' : 'Draw'}
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShapes((prev) => prev.slice(0, -1))}
-            disabled={shapes.length === 0}
-            className="rounded-xl bg-slate-200 p-2 text-slate-700 disabled:opacity-40 active:scale-95 dark:bg-slate-800 dark:text-slate-200"
-            title="Undo"
-          >
-            <RotateCcw className="h-4 w-4" />
-          </button>
+          {(drawingMode || shapes.length > 0) && (
+            <>
+              {drawingMode && (
+                <button
+                  type="button"
+                  onClick={() => setPenOnlyMode((v) => !v)}
+                  className={`rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
+                    penOnlyMode
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                  title="Palm rejection: ignore single-finger touch, draw with Apple Pencil / S Pen only"
+                >
+                  {penOnlyMode ? 'Stylus Only' : 'Stylus + Touch'}
+                </button>
+              )}
 
-          <button
-            type="button"
-            onClick={() => setShapes([])}
-            disabled={shapes.length === 0}
-            className="rounded-xl bg-slate-200 p-2 text-slate-700 disabled:opacity-40 active:scale-95 dark:bg-slate-800 dark:text-slate-200"
-            title="Clear All"
-          >
-            <Eraser className="h-4 w-4" />
-          </button>
+              <button
+                type="button"
+                onClick={() => setShapes((prev) => prev.slice(0, -1))}
+                disabled={shapes.length === 0}
+                className="rounded-xl bg-slate-200 p-2 text-slate-700 disabled:opacity-40 active:scale-95 dark:bg-slate-800 dark:text-slate-200"
+                title="Undo"
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShapes([])}
+                disabled={shapes.length === 0}
+                className="rounded-xl bg-slate-200 p-2 text-slate-700 disabled:opacity-40 active:scale-95 dark:bg-slate-800 dark:text-slate-200"
+                title="Clear All"
+              >
+                <Eraser className="h-4 w-4" />
+              </button>
+            </>
+          )}
         </div>
 
         {/* Image Export Size Selector */}
@@ -572,8 +622,8 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
           </button>
         </div>
 
-        {/* Floating Compact Toolbar (hidden while typing caption so canvas stays clean) */}
-        {!captionFocused && (
+        {/* Floating Compact Toolbar (only shown when drawingMode is activated and not typing caption) */}
+        {drawingMode && !captionFocused && (
           <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white/95 px-3 py-2 shadow-xl backdrop-blur dark:border-slate-700/80 dark:bg-slate-900/90">
           {/* Tools */}
           <div className="flex items-center gap-1 border-r border-slate-200 pr-2 dark:border-slate-700">
@@ -672,24 +722,39 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
             }
           />
         </div>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onCancel}
-            className="flex items-center justify-center gap-1.5 rounded-xl bg-slate-200 py-2.5 text-sm font-semibold text-slate-700 active:scale-95 dark:bg-slate-800 dark:text-slate-200"
+            className="flex items-center justify-center gap-1.5 rounded-xl bg-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 active:scale-95 dark:bg-slate-800 dark:text-slate-200"
           >
             <X className="h-4 w-4" />
             Cancel
           </button>
           <button
             type="button"
-            onClick={handleSave}
+            onClick={() => void handleSave(false)}
             disabled={saving || !imgSize}
-            className="col-span-2 flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 py-2.5 text-sm font-extrabold text-slate-950 shadow-md shadow-amber-500/20 disabled:opacity-50 active:scale-95"
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-500 py-2.5 text-sm font-extrabold text-slate-950 shadow-md shadow-amber-500/20 disabled:opacity-50 active:scale-95"
           >
             <Check className="h-4 w-4" />
-            {saving ? 'Saving...' : `Save (${maxWidth > 0 ? `${maxWidth}px` : 'Orig'})`}
+            {saving
+              ? 'Saving...'
+              : totalCount > 1 && currentIndex + 1 < totalCount
+                ? `Save & Next (${currentIndex + 1}/${totalCount})`
+                : `Save (${maxWidth > 0 ? `${maxWidth}px` : 'Orig'})`}
           </button>
+          {totalCount > 1 && currentIndex + 1 < totalCount && onSaveAll && (
+            <button
+              type="button"
+              onClick={() => void handleSave(true)}
+              disabled={saving || !imgSize}
+              className="flex items-center justify-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2.5 text-xs font-extrabold text-amber-800 disabled:opacity-50 active:scale-95 dark:text-amber-300"
+              title="Lưu ảnh hiện tại và tự động thêm toàn bộ các ảnh còn lại"
+            >
+              Save All ({totalCount - currentIndex})
+            </button>
+          )}
         </div>
       </div>
 

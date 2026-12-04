@@ -85,8 +85,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [quickNote, setQuickNote] = useState('');
   const [customTag, setCustomTag] = useState('');
 
-  // Pending image note state (from file picker, paste Cmd+V, or drag-and-drop)
-  const [pendingImageBlob, setPendingImageBlob] = useState<Blob | null>(null);
+  // Pending image note state (from file picker, paste Cmd+V, or drag-and-drop; supports multiple images)
+  const [pendingImageBlobs, setPendingImageBlobs] = useState<Blob[]>([]);
+  const [pendingImageIndex, setPendingImageIndex] = useState(0);
   const [pendingImagePreview, setPendingImagePreview] = useState<string | null>(null);
   const [pendingCaption, setPendingCaption] = useState('');
   const [imageMaxWidth, setImageMaxWidth] = useState<number>(1600);
@@ -97,42 +98,50 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [translateError, setTranslateError] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
+  const currentPendingBlob = pendingImageBlobs[pendingImageIndex] ?? null;
+
   useEffect(() => {
     setTitleDraft(activeSession?.title || '');
   }, [activeSession]);
 
   useEffect(() => {
-    if (!pendingImageBlob) {
+    if (!currentPendingBlob) {
       setPendingImagePreview(null);
       return;
     }
-    const url = URL.createObjectURL(pendingImageBlob);
+    const url = URL.createObjectURL(currentPendingBlob);
     setPendingImagePreview(url);
     return () => URL.revokeObjectURL(url);
-  }, [pendingImageBlob]);
+  }, [currentPendingBlob]);
 
-  const queueImageForCaption = (blob: Blob) => {
-    if (!activeSession) return;
-    setPendingImageBlob(blob);
+  const queueImagesForCaption = (blobs: Blob[]) => {
+    if (!activeSession || blobs.length === 0) return;
+    setPendingImageBlobs(blobs);
+    setPendingImageIndex(0);
+    setPendingCaption('');
+  };
+
+  const clearPendingImages = () => {
+    setPendingImageBlobs([]);
+    setPendingImageIndex(0);
     setPendingCaption('');
   };
 
   const handleImageFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) queueImageForCaption(file);
+    const files = Array.from(e.target.files || []).filter((f) => f.type.startsWith('image/'));
+    if (files.length > 0) queueImagesForCaption(files);
     e.target.value = '';
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
     if (!activeSession) return;
-    const items = Array.from(e.clipboardData.items);
-    const imageItem = items.find((it) => it.type.startsWith('image/'));
-    if (imageItem) {
-      const file = imageItem.getAsFile();
-      if (file) {
-        e.preventDefault();
-        queueImageForCaption(file);
-      }
+    const files = Array.from(e.clipboardData.items)
+      .filter((it) => it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (files.length > 0) {
+      e.preventDefault();
+      queueImagesForCaption(files);
     }
   };
 
@@ -140,25 +149,48 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     e.preventDefault();
     setIsDraggingOver(false);
     if (!activeSession) return;
-    const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith('image/'));
-    if (file) {
-      queueImageForCaption(file);
+    const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
+    if (files.length > 0) {
+      queueImagesForCaption(files);
     }
   };
 
   const handleSaveImageNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeSession || !pendingImageBlob || savingImage) return;
+    if (!activeSession || !currentPendingBlob || savingImage) return;
     setSavingImage(true);
     try {
       await addImageNote(
         activeSession.session_path,
-        pendingImageBlob,
+        currentPendingBlob,
         pendingCaption,
         imageMaxWidth
       );
-      setPendingImageBlob(null);
-      setPendingCaption('');
+      if (pendingImageIndex + 1 < pendingImageBlobs.length) {
+        setPendingImageIndex((i) => i + 1);
+        setPendingCaption('');
+      } else {
+        clearPendingImages();
+      }
+    } finally {
+      setSavingImage(false);
+    }
+  };
+
+  const handleSaveAllImageNotes = async () => {
+    if (!activeSession || !currentPendingBlob || savingImage) return;
+    setSavingImage(true);
+    try {
+      await addImageNote(
+        activeSession.session_path,
+        currentPendingBlob,
+        pendingCaption,
+        imageMaxWidth
+      );
+      for (const blob of pendingImageBlobs.slice(pendingImageIndex + 1)) {
+        await addImageNote(activeSession.session_path, blob, '', imageMaxWidth);
+      }
+      clearPendingImages();
     } finally {
       setSavingImage(false);
     }
@@ -451,6 +483,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             ref={imageInputRef}
             type="file"
             accept="image/*"
+            multiple
             onChange={handleImageFilePicked}
             className="hidden"
           />
@@ -730,10 +763,17 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
-              <h3 className="text-sm font-bold text-slate-900">Add Image Note</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">Add Image Note</h3>
+                {pendingImageBlobs.length > 1 && (
+                  <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                    {pendingImageIndex + 1} / {pendingImageBlobs.length}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => setPendingImageBlob(null)}
+                onClick={clearPendingImages}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />
@@ -777,7 +817,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setPendingImageBlob(null)}
+                  onClick={clearPendingImages}
                   className="rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700"
                 >
                   Cancel
@@ -788,8 +828,22 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                   className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-1.5 text-xs font-bold text-white disabled:opacity-50"
                 >
                   <Check className="h-3.5 w-3.5" />
-                  {savingImage ? 'Saving...' : 'Save Image Note'}
+                  {savingImage
+                    ? 'Saving...'
+                    : pendingImageIndex + 1 < pendingImageBlobs.length
+                      ? `Save & Next (${pendingImageIndex + 1}/${pendingImageBlobs.length})`
+                      : 'Save Image Note'}
                 </button>
+                {pendingImageIndex + 1 < pendingImageBlobs.length && (
+                  <button
+                    type="button"
+                    disabled={savingImage}
+                    onClick={() => void handleSaveAllImageNotes()}
+                    className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    Save All ({pendingImageBlobs.length - pendingImageIndex})
+                  </button>
+                )}
               </div>
             </div>
           </form>
