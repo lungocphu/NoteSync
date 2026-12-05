@@ -195,11 +195,61 @@ export async function fetchSharedPayloadFromSource(opts: {
   throw new Error('Thiếu nguồn dữ liệu chia sẻ.');
 }
 
+function compressDataUrl(dataUrl: string, maxWidth: number, quality: number): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+async function fitPayloadForCloud(payload: SharedNotePayload): Promise<SharedNotePayload> {
+  const MAX_BYTES = 280_000;
+  let current = payload;
+  if (JSON.stringify(current).length <= MAX_BYTES) return current;
+
+  const passes: Array<[number, number]> = [
+    [420, 0.48],
+    [320, 0.38],
+    [240, 0.30],
+    [180, 0.25],
+  ];
+  for (const [maxW, q] of passes) {
+    const entries = await Promise.all(
+      current.entries.map(async (e) => {
+        if (e.type !== 'image_note' || !e.imageDataUrl) return e;
+        return { ...e, imageDataUrl: await compressDataUrl(e.imageDataUrl, maxW, q) };
+      })
+    );
+    current = { ...current, entries };
+    if (JSON.stringify(current).length <= MAX_BYTES) return current;
+  }
+  return current;
+}
+
 export async function uploadSharePayloadToCloud(payload: SharedNotePayload): Promise<string> {
+  const fitted = await fitPayloadForCloud(payload);
   const body = new URLSearchParams({
     syntax: 'json',
     expiry_days: '30',
-    content: JSON.stringify(payload),
+    content: JSON.stringify(fitted),
   }).toString();
 
   const res = await fetchWithTimeout(

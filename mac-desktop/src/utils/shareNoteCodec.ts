@@ -98,14 +98,42 @@ export async function compressAndEncodeSharePayload(
   return `r:${bytesToBase64Url(rawBytes)}`;
 }
 
+async function fitPayloadForCloud(payload: SharedNotePayload): Promise<SharedNotePayload> {
+  const MAX_BYTES = 280_000;
+  let current = payload;
+  if (JSON.stringify(current).length <= MAX_BYTES) return current;
+
+  const passes: Array<[number, number]> = [
+    [420, 0.48],
+    [320, 0.38],
+    [240, 0.30],
+    [180, 0.25],
+  ];
+  for (const [maxW, q] of passes) {
+    const entries = await Promise.all(
+      current.entries.map(async (e) => {
+        if (e.type !== 'image_note' || !e.imageDataUrl) return e;
+        return {
+          ...e,
+          imageDataUrl: await compressImageDataUrlForShare(e.imageDataUrl, maxW, q),
+        };
+      })
+    );
+    current = { ...current, entries };
+    if (JSON.stringify(current).length <= MAX_BYTES) return current;
+  }
+  return current;
+}
+
 export async function uploadSharePayloadToCloud(payload: SharedNotePayload): Promise<string> {
+  const fitted = await fitPayloadForCloud(payload);
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20_000);
   try {
     const body = new URLSearchParams({
       syntax: 'json',
       expiry_days: '30',
-      content: JSON.stringify(payload),
+      content: JSON.stringify(fitted),
     }).toString();
 
     const res = await fetch('https://dpaste.com/api/v2/', {
