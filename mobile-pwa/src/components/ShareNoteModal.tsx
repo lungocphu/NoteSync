@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
-import { Check, Copy, Download, ExternalLink, Link2, Scissors, Share2, X } from 'lucide-react';
+import { Check, Cloud, Copy, Download, ExternalLink, Link2, Scissors, Share2, X } from 'lucide-react';
 import type { LocalSession } from '../types';
 import { db } from '../db';
 import {
@@ -11,6 +11,7 @@ import {
   extractGistId,
   PUBLIC_WEB_SHARE_BASE,
   shortenShareUrl,
+  uploadSharePayloadToCloud,
   type SharedNoteEntry,
   type SharedNotePayload,
 } from '../utils/shareNoteCodec';
@@ -24,10 +25,13 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
   const [includeImages, setIncludeImages] = useState(true);
   const [shareUrl, setShareUrl] = useState('');
   const [building, setBuilding] = useState(true);
-  const [copied, setCopied] = useState<'url' | 'short' | 'gist' | null>(null);
+  const [copied, setCopied] = useState<'url' | 'short' | 'gist' | 'cloud' | null>(null);
   const [shortUrl, setShortUrl] = useState('');
   const [shortening, setShortening] = useState(false);
   const [shortenError, setShortenError] = useState<string | null>(null);
+  const [cloudUrl, setCloudUrl] = useState('');
+  const [cloudUploading, setCloudUploading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
   const [gistInput, setGistInput] = useState('');
 
   const buildPayload = async (withFullImages: boolean): Promise<SharedNotePayload> => {
@@ -103,7 +107,7 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, includeImages]);
 
-  const handleCopy = async (text: string, kind: 'url' | 'short' | 'gist') => {
+  const handleCopy = async (text: string, kind: 'url' | 'short' | 'gist' | 'cloud') => {
     try {
       await navigator.clipboard.writeText(text);
     } catch {
@@ -118,6 +122,23 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
     }
     setCopied(kind);
     setTimeout(() => setCopied(null), 2000);
+  };
+
+  const handlePublishCloudLink = async () => {
+    if (cloudUploading) return;
+    setCloudUploading(true);
+    setCloudError(null);
+    try {
+      const payload = await buildPayload(false);
+      const url = await uploadSharePayloadToCloud(payload);
+      setCloudUrl(url);
+    } catch (err) {
+      setCloudError(
+        err instanceof Error ? err.message : 'Không tải lên được cloud. Thử Export .html hoặc GitHub Gist.'
+      );
+    } finally {
+      setCloudUploading(false);
+    }
   };
 
   const handlePreviewInBrowser = async (url: string) => {
@@ -195,9 +216,62 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
         </div>
 
         <div className="space-y-4 overflow-y-auto p-4 text-xs">
+          {/* Cloud Short Link */}
+          <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-bold text-sky-900">
+                <Cloud className="h-3.5 w-3.5 text-sky-600" />
+                1. Short Cloud Link (Khuyên dùng khi có ảnh)
+              </span>
+              <button
+                type="button"
+                disabled={cloudUploading}
+                onClick={() => void handlePublishCloudLink()}
+                className="rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {cloudUploading ? 'Uploading...' : cloudUrl ? 'Regenerate' : 'Create Short Link'}
+              </button>
+            </div>
+            <p className="mb-2 text-[11px] text-sky-800/80">
+              Tạo link ngắn (~85 ký tự) giữ đầy đủ ảnh &amp; bảng, không bị cắt link khi gửi Zalo/Messenger.
+            </p>
+            {cloudUrl && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={cloudUrl}
+                  className="min-w-0 flex-1 rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 font-mono text-[11px] font-semibold text-sky-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(cloudUrl, 'cloud')}
+                  className="flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 font-bold text-white hover:bg-sky-700"
+                >
+                  {copied === 'cloud' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied === 'cloud' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            )}
+            {cloudError && <p className="mt-1.5 text-[11px] text-rose-700">{cloudError}</p>}
+          </div>
+
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-800">1. Direct Link (Instant View)</span>
+              <span className="font-bold text-slate-800">
+                2. Direct Link (Offline)
+                {shareUrl && (
+                  <span
+                    className={`ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      shareUrl.length > 3500
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    {(shareUrl.length / 1024).toFixed(1)} KB
+                  </span>
+                )}
+              </span>
               <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
                 <input
                   type="checkbox"

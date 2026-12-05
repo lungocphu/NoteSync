@@ -7,6 +7,8 @@ export interface ImageNoteEntry {
   image_file: string;
   caption: string;
   sync_status: SyncStatus;
+  author?: string;
+  updated_at?: string;
 }
 
 export interface TextNoteEntry {
@@ -15,6 +17,8 @@ export interface TextNoteEntry {
   type: 'text_note';
   content: string;
   sync_status: SyncStatus;
+  author?: string;
+  updated_at?: string;
 }
 
 export interface TableNoteEntry {
@@ -24,6 +28,8 @@ export interface TableNoteEntry {
   title: string;
   rows: string[][];
   sync_status: SyncStatus;
+  author?: string;
+  updated_at?: string;
 }
 
 export type SessionEntry = ImageNoteEntry | TextNoteEntry | TableNoteEntry;
@@ -36,6 +42,8 @@ export interface SessionJson {
   tags?: string[];
   topic?: string;
   pinned?: boolean;
+  shared_team?: string;
+  deleted_ids?: string[];
   entries: SessionEntry[];
 }
 

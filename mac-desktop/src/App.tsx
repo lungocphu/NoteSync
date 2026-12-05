@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from './store/useAppStore';
 import { SessionsSidebar } from './components/SessionsSidebar';
@@ -44,8 +45,15 @@ function loadSavedDeck(): SlideDeck {
 }
 
 export function App() {
-  const { activeSession, imageCache, initWatchFolder, refreshSessions, getImageBase64, error } =
-    useAppStore();
+  const {
+    watchFolder,
+    activeSession,
+    imageCache,
+    initWatchFolder,
+    refreshSessions,
+    getImageBase64,
+    error,
+  } = useAppStore();
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('notesync_sidebar_width'));
@@ -79,19 +87,66 @@ export function App() {
     localStorage.setItem(SHOW_REPORT_KEY, showReport ? '1' : '0');
   }, [showReport]);
 
+  const deckLoadedFromFileRef = useRef(false);
+
+  // Load SlideDeck from <watchFolder>/_reports/current.deck.json on startup/sync
+  useEffect(() => {
+    if (!watchFolder) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const raw = await invoke<number[]>('read_file_bytes', {
+          filePath: `${watchFolder}/_reports/current.deck.json`,
+        });
+        const text = new TextDecoder().decode(new Uint8Array(raw));
+        const parsed = JSON.parse(text) as SlideDeck;
+        if (
+          !cancelled &&
+          parsed &&
+          Array.isArray(parsed.slides) &&
+          parsed.slides.length > 0 &&
+          Array.isArray(parsed.slides[0]?.elements)
+        ) {
+          deckLoadedFromFileRef.current = true;
+          setDeck(parsed);
+          setActiveSlideId((prev) =>
+            parsed.slides.some((s) => s.id === prev) ? prev : parsed.slides[0].id
+          );
+          return;
+        }
+      } catch {
+        // File doesn't exist yet; migrate localStorage deck to file on next save
+      }
+      deckLoadedFromFileRef.current = true;
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [watchFolder]);
+
+  // Persist SlideDeck to <watchFolder>/_reports/current.deck.json (with localStorage fallback)
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(
-          SLIDE_DECK_KEY,
-          JSON.stringify({ ...deck, updatedAt: new Date().toISOString() })
-        );
-      } catch {
-        // Ignore storage quota errors
+      const payload = JSON.stringify({ ...deck, updatedAt: new Date().toISOString() }, null, 2);
+      if (watchFolder && deckLoadedFromFileRef.current) {
+        const bytes = Array.from(new TextEncoder().encode(payload));
+        void invoke('write_session_file_bytes', {
+          rootPath: watchFolder,
+          folderName: '_reports',
+          fileName: 'current.deck.json',
+          bytes,
+        }).catch(() => {
+          // Ignore file write errors
+        });
       }
-    }, 300);
+      try {
+        localStorage.setItem(SLIDE_DECK_KEY, payload);
+      } catch {
+        // Ignore storage quota errors (expected when deck contains large images)
+      }
+    }, 400);
     return () => window.clearTimeout(timer);
-  }, [deck]);
+  }, [deck, watchFolder]);
 
   useEffect(() => {
     void initWatchFolder();

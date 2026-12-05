@@ -39,6 +39,52 @@ function base64UrlToBytes(b64url: string): Uint8Array {
   return out;
 }
 
+async function runStreamTransform(
+  stream: TransformStream<Uint8Array, Uint8Array>,
+  input: Uint8Array,
+  timeoutMs = 4500
+): Promise<Uint8Array> {
+  const work = (async () => {
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const writePromise = (async () => {
+      await writer.write(input);
+      await writer.close();
+    })();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    await writePromise;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  })();
+
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error('Giải nén dữ liệu quá thời gian (link có thể bị cắt bớt).'));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
 export async function compressAndEncodeSharePayload(
   payload: SharedNotePayload
 ): Promise<string> {
@@ -47,9 +93,11 @@ export async function compressAndEncodeSharePayload(
 
   if (typeof CompressionStream !== 'undefined') {
     try {
-      const cs = new CompressionStream('deflate-raw');
-      const compressedStream = new Blob([rawBytes]).stream().pipeThrough(cs);
-      const compressed = new Uint8Array(await new Response(compressedStream).arrayBuffer());
+      const cs = new CompressionStream('deflate-raw') as unknown as TransformStream<
+        Uint8Array,
+        Uint8Array
+      >;
+      const compressed = await runStreamTransform(cs, rawBytes);
       return `z:${bytesToBase64Url(compressed)}`;
     } catch {
       // Fallback to raw base64url if deflate-raw is unsupported or fails
@@ -62,9 +110,12 @@ export async function compressAndEncodeSharePayload(
 export async function decodeAndDecompressSharePayload(
   encoded: string
 ): Promise<SharedNotePayload> {
-  const trimmed = encoded.trim();
+  const trimmed = decodeURIComponent(encoded.trim());
   const isCompressed = trimmed.startsWith('z:');
   const body = trimmed.startsWith('z:') || trimmed.startsWith('r:') ? trimmed.slice(2) : trimmed;
+  if (!body) {
+    throw new Error('Link chia sẻ trống hoặc không hợp lệ.');
+  }
   const bytes = base64UrlToBytes(body);
 
   let jsonText: string;
@@ -72,9 +123,11 @@ export async function decodeAndDecompressSharePayload(
     if (typeof DecompressionStream === 'undefined') {
       throw new Error('Trình duyệt hiện tại không hỗ trợ giải nén dữ liệu chia sẻ.');
     }
-    const ds = new DecompressionStream('deflate-raw');
-    const decompressedStream = new Blob([bytes as BlobPart]).stream().pipeThrough(ds);
-    const decompressed = new Uint8Array(await new Response(decompressedStream).arrayBuffer());
+    const ds = new DecompressionStream('deflate-raw') as unknown as TransformStream<
+      Uint8Array,
+      Uint8Array
+    >;
+    const decompressed = await runStreamTransform(ds, bytes);
     jsonText = new TextDecoder().decode(decompressed);
   } else {
     jsonText = new TextDecoder().decode(bytes);
@@ -95,12 +148,24 @@ export function extractGistId(input: string): string | null {
   return match ? match[1] : null;
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 10_000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function fetchSharedPayloadFromSource(opts: {
   gist?: string | null;
   src?: string | null;
 }): Promise<SharedNotePayload> {
   if (opts.gist) {
-    const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(opts.gist)}`);
+    const res = await fetchWithTimeout(
+      `https://api.github.com/gists/${encodeURIComponent(opts.gist)}`
+    );
     if (!res.ok) throw new Error(`Không tải được Gist (${res.status}).`);
     const data = (await res.json()) as {
       files?: Record<string, { content?: string; raw_url?: string }>;
@@ -108,7 +173,8 @@ export async function fetchSharedPayloadFromSource(opts: {
     const files = Object.values(data.files || {});
     const target = files.find((f) => f.content) || files[0];
     if (!target) throw new Error('Gist không có file dữ liệu.');
-    const rawText = target.content || (target.raw_url ? await (await fetch(target.raw_url)).text() : '');
+    const rawText =
+      target.content || (target.raw_url ? await (await fetchWithTimeout(target.raw_url)).text() : '');
     const parsed = JSON.parse(rawText) as SharedNotePayload;
     if (!parsed || !Array.isArray(parsed.entries)) {
       throw new Error('File JSON trong Gist không đúng định dạng NoteSync.');
@@ -117,7 +183,7 @@ export async function fetchSharedPayloadFromSource(opts: {
   }
 
   if (opts.src) {
-    const res = await fetch(opts.src);
+    const res = await fetchWithTimeout(opts.src);
     if (!res.ok) throw new Error(`Không tải được dữ liệu (${res.status}).`);
     const parsed = (await res.json()) as SharedNotePayload;
     if (!parsed || !Array.isArray(parsed.entries)) {
@@ -127,6 +193,37 @@ export async function fetchSharedPayloadFromSource(opts: {
   }
 
   throw new Error('Thiếu nguồn dữ liệu chia sẻ.');
+}
+
+export async function uploadSharePayloadToCloud(payload: SharedNotePayload): Promise<string> {
+  const res = await fetchWithTimeout(
+    'https://jsonblob.com/api/jsonBlob',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    },
+    15_000
+  );
+  if (!res.ok) {
+    throw new Error(`Không tải lên được cloud (${res.status}).`);
+  }
+  const location = res.headers.get('Location') || res.headers.get('location');
+  const blobId = res.headers.get('X-jsonblob') || res.headers.get('x-jsonblob');
+  const rawUrl = location
+    ? location.startsWith('http')
+      ? location
+      : `https://jsonblob.com${location}`
+    : blobId
+      ? `https://jsonblob.com/api/jsonBlob/${blobId}`
+      : '';
+  if (!rawUrl) {
+    throw new Error('Không lấy được URL dữ liệu từ cloud.');
+  }
+  return `${PUBLIC_WEB_SHARE_BASE}?src=${encodeURIComponent(rawUrl)}`;
 }
 
 export function blobToDataUrl(blob: Blob): Promise<string> {

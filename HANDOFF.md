@@ -1,37 +1,27 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-04 23:36
-- **Current Goal:** Nâng cấp UI/UX và phần cài đặt (`SettingsModal`, `App.tsx`, `main.tsx`) cho `mobile-pwa` (Light-first, dễ cài đặt OAuth/Drive, mượt mà) và đã cài đặt bản mới lên **Phu’s iPad mini (A17 Pro)**.
+- **Last Updated:** 2026-12-05 08:01
+- **Current Goal:** Sửa triệt để lỗi Share qua link (treo `Loading shared note...` trên Safari và lỗi đường link quá dài khi có ảnh).
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Tắt Service Worker trên Native (`main.tsx`):** Không đăng ký `sw.js` khi chạy trên iOS/Android Capacitor và tự xóa cache/SW cũ để tránh WebView giữ bản cũ sau khi cài đè.
-- **Nâng cấp `SettingsModal.tsx`:**
-  - Hiển thị phiên bản + nền tảng (`iPad / iOS`, `Android`, `Web PWA`).
-  - Thẻ trạng thái **Google Drive Sync** (Connected / Not Signed In) kèm nút **Sign In / Reconnect** và **Disconnect** ngay trong Settings.
-  - Tự động đổi nhãn OAuth Client ID theo nền tảng (iOS Client ID trên iPad/iPhone, Android Client ID trên APK), ẩn Web Client ID vào mục mở rộng.
-  - Thêm chọn **Default Image Size** (`800px`, `1200px`, `1600px`, `Orig`) ngay trong Settings.
-- **Nâng cấp `App.tsx`:**
-  - Thanh báo lỗi Sync có nút **Settings** và **Retry** thao tác nhanh.
-  - Màn hình **Empty Note** có sẵn 4 nút nhanh (`Camera`, `Add Images`, `Text Note`, `Sync Drive`).
-  - Lightbox xem ảnh toàn màn hình có nút đóng `X` rõ ràng.
-- **Tự động đồng bộ khi có internet & chỉ Pending khi mạng rất yếu (`App.tsx`, `driveSync.ts`):**
-  - Tự động sync ngầm (`triggerAutoSync`) khi mở app, quay lại app (`visibilitychange`), có mạng lại (`online`), và ngay sau khi thêm/sửa/xóa note, ảnh, bảng, tiêu đề, tag, pin.
-  - `probeNetworkConnectivity` kiểm tra `isVeryWeakConnection()` (`slow-2g`, `2g` < 0.25 Mbps, `rtt > 2500ms`) và probe Drive API trong `4s`: khi offline hoặc mạng rất yếu sẽ giữ trạng thái `Pending` và tự động thử lại ngầm (`scheduleRetry`), không báo lỗi đỏ gây phiền.
-- **Build & Cài đặt lên iPad mini (`00008130-000650890A90001C`):** Đã build, cài đặt và khởi động lại `com.notesync.mobile`.
+- **ID entry chống trùng, Merge/Tombstone, Team 5 người & chọn Share khi tạo Note:** Hoàn thiện trên cả Mobile và Desktop.
+- **Sửa lỗi treo `Loading shared note...` trên Safari (`shareNoteCodec.ts`):**
+  - Thay `Blob.stream().pipeThrough(DecompressionStream)` bằng `writer.write` + `reader.read()` kèm timeout `4.5s` (và timeout `10s` cho `fetch`) để không bao giờ bị treo vô hạn trên Safari/WebKit.
+- **Sửa lỗi đường link quá dài (`ShareNoteModal.tsx`, `shareNoteCodec.ts`):**
+  - Thêm mục **1. Short Cloud Link (Khuyên dùng khi có ảnh)** dùng `uploadSharePayloadToCloud` (`jsonblob.com` → link `?src=...` chỉ ~85 ký tự, giữ đủ ảnh & bảng, không bị cắt khi gửi Zalo/Messenger).
+  - Hiển thị dung lượng (KB) trên **Direct Link** (`#share=...`) để người dùng biết khi nào link vượt 3.5 KB.
+- **Build & cài đặt:** Đã build `mobile-pwa` và cài `NoteSync.app` mới vào `/Applications/NoteSync.app`.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mobile-pwa/src/services/driveSync.ts`: Thêm `isVeryWeakConnection()` và `strictWeakCheck` trong `probeNetworkConnectivity` (`PROBE_TIMEOUT_MS = 4000`).
-- `mobile-pwa/src/main.tsx`: Tắt PWA Service Worker trên Capacitor native và xóa cache/SW cũ.
-- `mobile-pwa/src/components/SettingsModal.tsx`: Giao diện Settings mới (Drive status, Sign In/Disconnect, Default Image Size, Platform-aware OAuth Client ID).
-- `mobile-pwa/src/App.tsx`: Thêm `triggerAutoSync()` sau mọi thao tác dữ liệu + startup/foreground, xử lý `OfflineError` nhẹ nhàng ở chế độ auto-sync, Empty Note quick actions, banner lỗi Sync (`Settings`/`Retry`).
+- `mobile-pwa/src/utils/shareNoteCodec.ts` & `mac-desktop/src/utils/shareNoteCodec.ts`: `runStreamTransform` an toàn cho Safari + timeout, `uploadSharePayloadToCloud`.
+- `mobile-pwa/src/components/ShareNoteModal.tsx` & `mac-desktop/src/components/ShareNoteModal.tsx`: UI **Short Cloud Link** + badge dung lượng KB cho Direct Link.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- Dùng `pptxgenjs` để xuất `.pptx` offline trên `mac-desktop`.
-- Khi build desktop app (`npm run build:install` trong `mac-desktop`), cài vào `/Applications/NoteSync.app` rồi xóa `mac-desktop/src-tauri/target/release/bundle`.
-- Khi build iOS (`mobile-pwa/ios/App/App.xcodeproj`), truyền `DEVELOPMENT_TEAM=F3Z48V4AGG` và `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+- Viewer công khai tại `https://lungocphu.github.io/NoteSync/` đọc dữ liệu từ `mobile-pwa` build; cần deploy lại `mobile-pwa/dist` lên GitHub Pages (`lungocphu.github.io/NoteSync/`) để trình duyệt Safari nhận bản sửa `DecompressionStream` mới.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [x] Build & cài đặt bản mới (Settings mới + Empty Note quick actions + auto-sync khi có internet / pending khi mạng yếu) lên **Phu’s iPad mini (A17 Pro)** (`00008130-000650890A90001C`) và **S26 Ultra (`R5GL11HJMYN`)**.
-- [ ] Build & cài lại `/Applications/NoteSync.app` (`npm run build:install`) nếu cần đồng bộ tính năng thêm nhiều hình lên Mac Desktop.
+- [x] Build & cài đặt `/Applications/NoteSync.app` bản mới.
+- [ ] Deploy bản `mobile-pwa` mới lên `lungocphu.github.io/NoteSync/` (GitHub Pages) để `SharedNoteViewer` hết treo trên Safari.
+- [ ] Build & cài lại iPad/Android (`mobile-pwa`) khi cắm cáp thiết bị.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- Không có.
+- `lungocphu.github.io/NoteSync/` vẫn đang chạy bản build cũ cho đến khi được deploy lại từ `mobile-pwa`.

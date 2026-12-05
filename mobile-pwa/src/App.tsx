@@ -24,6 +24,7 @@ import {
   Table2,
   Tag,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -35,8 +36,10 @@ import {
   db,
   deleteSession,
   deleteSessionEntry,
+  getActiveTeamLabel,
   getAllTags,
   removeCustomTag,
+  setSessionSharedTeam,
   togglePinSession,
   updateEntryContent,
   updateSessionTags,
@@ -390,8 +393,8 @@ export function App() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [sessions]);
 
-  const handleCreateSession = async (title: string, topic?: string) => {
-    const created = await createNewSession(title, [], topic);
+  const handleCreateSession = async (title: string, topic?: string, shareToTeam = true) => {
+    const created = await createNewSession(title, [], topic, shareToTeam);
     localStorage.setItem(ACTIVE_SESSION_KEY, created.session_id);
     setActiveSessionId(created.session_id);
     setTitleDraft(created.title);
@@ -1025,6 +1028,49 @@ export function App() {
                 )}
               </div>
 
+              {activeSession.shared_team ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-bold text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
+                  <Users className="h-3 w-3" />
+                  Team: {activeSession.shared_team}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const updated = await setSessionSharedTeam(activeSession.session_id, undefined);
+                      if (updated) {
+                        setSessions((prev) =>
+                          prev.map((s) => (s.session_id === updated.session_id ? updated : s))
+                        );
+                      }
+                    }}
+                    className="ml-0.5 rounded-full p-0.5 hover:bg-sky-200 dark:hover:bg-sky-500/30"
+                    title="Make Personal (stop sharing)"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </span>
+              ) : (
+                getActiveTeamLabel() && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const label = getActiveTeamLabel();
+                      if (!label) return;
+                      const updated = await setSessionSharedTeam(activeSession.session_id, label);
+                      if (updated) {
+                        setSessions((prev) =>
+                          prev.map((s) => (s.session_id === updated.session_id ? updated : s))
+                        );
+                        void triggerAutoSync(updated.session_id);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-300"
+                  >
+                    <Users className="h-3 w-3" />
+                    Share to {getActiveTeamLabel()}
+                  </button>
+                )
+              )}
+
               {(activeSession.tags || []).map((tag) => (
                 <button
                   key={tag}
@@ -1246,6 +1292,11 @@ export function App() {
                       <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                         {entry.id}
                       </span>
+                      {entry.author && (
+                        <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
+                          {entry.author}
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5">
                       <span
@@ -1630,6 +1681,7 @@ export function App() {
             ? selectedTopicFilter
             : ''
         }
+        activeTeamName={getActiveTeamLabel()}
         onClose={() => setShowNewSessionDialog(false)}
         onCreate={handleCreateSession}
       />

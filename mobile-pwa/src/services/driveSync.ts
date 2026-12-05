@@ -6,7 +6,9 @@ import type { LocalSession, SessionJson } from '../types';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
-const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
+const TEAM_FOLDER_STORAGE_KEY = 'notesync_team_folder';
+const TEAM_FOLDER_NAME_STORAGE_KEY = 'notesync_team_folder_name';
 const CLIENT_ID_STORAGE_KEY = 'linelog_google_client_id';
 const ANDROID_CLIENT_ID_STORAGE_KEY = 'linelog_google_android_client_id';
 const IOS_CLIENT_ID_STORAGE_KEY = 'linelog_google_ios_client_id';
@@ -580,6 +582,86 @@ async function uploadMultipartFile(
   return data.id;
 }
 
+function mergeSessionJson(
+  local: LocalSession,
+  remote: SessionJson
+): { merged: LocalSession; hasRemoteAdditions: boolean; deletedSet: Set<string> } {
+  const deletedIds = Array.from(
+    new Set([...(local.deleted_ids || []), ...(remote.deleted_ids || [])])
+  );
+  const deletedSet = new Set(deletedIds);
+
+  const remoteById = new Map(remote.entries.map((e) => [e.id, e]));
+  const localById = new Map(local.entries.map((e) => [e.id, e]));
+  const remoteIsNewer = (remote.updated_at || '') > (local.updated_at || '');
+
+  const mergedEntries: LocalSession['entries'] = [];
+  let hasRemoteAdditions = false;
+
+  for (const le of local.entries) {
+    if (deletedSet.has(le.id)) continue;
+    const re = remoteById.get(le.id);
+    if (re) {
+      let pickRemote = remoteIsNewer;
+      if (le.updated_at && re.updated_at) {
+        pickRemote = re.updated_at > le.updated_at;
+      } else if (le.sync_status === 'pending' && re.sync_status === 'synced') {
+        pickRemote = false;
+      }
+      if (pickRemote) {
+        mergedEntries.push({ ...re, sync_status: 'synced' as const });
+        hasRemoteAdditions = true;
+      } else {
+        mergedEntries.push(le);
+      }
+    } else {
+      mergedEntries.push(le);
+    }
+  }
+
+  for (const re of remote.entries) {
+    if (deletedSet.has(re.id) || localById.has(re.id)) continue;
+    mergedEntries.push({ ...re, sync_status: 'synced' as const });
+    hasRemoteAdditions = true;
+  }
+
+  const metaSource = remoteIsNewer ? remote : local;
+  const maxUpdatedAt = remoteIsNewer ? remote.updated_at : local.updated_at;
+
+  const merged: LocalSession = {
+    ...local,
+    title: metaSource.title,
+    tags: metaSource.tags,
+    topic: metaSource.topic,
+    pinned: metaSource.pinned,
+    updated_at: maxUpdatedAt,
+    ...(deletedIds.length > 0 ? { deleted_ids: deletedIds } : { deleted_ids: undefined }),
+    entries: mergedEntries,
+  };
+
+  return { merged, hasRemoteAdditions, deletedSet };
+}
+
+async function cleanupDeletedImages(
+  sessionId: string,
+  entries: LocalSession['entries'],
+  deletedSet: Set<string>
+): Promise<void> {
+  if (deletedSet.size === 0) return;
+  const localImgs = await db.images.where('session_id').equals(sessionId).toArray();
+  const activeImageFiles = new Set(
+    entries.filter((e) => e.type === 'image_note').map((e) => e.image_file)
+  );
+  for (const img of localImgs) {
+    if (!activeImageFiles.has(img.image_file)) {
+      const entryIdFromFile = img.image_file.replace(/_annot\.png$/i, '');
+      if (deletedSet.has(entryIdFromFile)) {
+        await db.images.delete(img.key);
+      }
+    }
+  }
+}
+
 async function uploadSessionPending(
   token: string,
   noteSyncRootId: string,
@@ -588,7 +670,9 @@ async function uploadSessionPending(
   signal?: AbortSignal
 ): Promise<LocalSession> {
   const hasPendingLocal =
-    !session.drive_json_file_id || session.entries.some((e) => e.sync_status !== 'synced');
+    !session.drive_json_file_id ||
+    session.entries.some((e) => e.sync_status !== 'synced') ||
+    (session.deleted_ids && session.deleted_ids.length > 0);
 
   if (!hasPendingLocal) return session;
 
@@ -631,8 +715,7 @@ async function uploadSessionPending(
     }
   }
 
-  // Build final session.json with all entries marked synced
-  const syncedSession: LocalSession = {
+  let syncedSession: LocalSession = {
     ...session,
     drive_folder_id: sessionFolderId,
     entries: updatedEntries,
@@ -642,6 +725,44 @@ async function uploadSessionPending(
   const existingJsonId =
     syncedSession.drive_json_file_id ||
     (await findFileInFolder(token, 'session.json', sessionFolderId, signal));
+
+  // Merge with remote session.json before overwriting so concurrent offline edits aren't lost
+  if (existingJsonId) {
+    try {
+      const remoteText = await (await downloadFileBlob(token, existingJsonId, signal)).text();
+      const remoteJson = JSON.parse(remoteText) as SessionJson;
+      const { merged, hasRemoteAdditions, deletedSet } = mergeSessionJson(syncedSession, remoteJson);
+      syncedSession = merged;
+      await cleanupDeletedImages(syncedSession.session_id, syncedSession.entries, deletedSet);
+
+      if (hasRemoteAdditions) {
+        const remoteFiles = await listFilesInFolder(token, sessionFolderId, signal);
+        for (const entry of syncedSession.entries) {
+          if (entry.type === 'image_note' && entry.image_file) {
+            const imgKey = `${syncedSession.session_id}::${entry.image_file}`;
+            const existingImg = await db.images.get(imgKey);
+            if (!existingImg) {
+              const remoteImg = remoteFiles.find((f) => f.name === entry.image_file);
+              if (remoteImg) {
+                const blob = await downloadFileBlob(token, remoteImg.id, signal);
+                await db.images.put({
+                  key: imgKey,
+                  session_id: syncedSession.session_id,
+                  image_file: entry.image_file,
+                  blob,
+                  sync_status: 'synced',
+                  drive_file_id: remoteImg.id,
+                });
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof SyncCancelledError) throw err;
+      // If remote parse fails, proceed with local upload
+    }
+  }
 
   const jsonBlob = new Blob([JSON.stringify(buildSessionJson(syncedSession), null, 2)], {
     type: 'application/json',
@@ -666,6 +787,7 @@ async function uploadSessionPending(
 async function pullUpdatesFromDrive(
   token: string,
   noteSyncRootId: string,
+  teamLabel?: string,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
 ): Promise<void> {
@@ -676,6 +798,7 @@ async function pullUpdatesFromDrive(
   const localById = new Map(localSessions.map((s) => [s.session_id, s]));
 
   for (const rf of remoteFolders) {
+    if (rf.name.startsWith('_')) continue;
     if (signal?.aborted) throw new SyncCancelledError();
     const files = await listFilesInFolder(token, rf.id, signal);
     const remoteJsonFile = files.find((f) => f.name === 'session.json');
@@ -685,41 +808,138 @@ async function pullUpdatesFromDrive(
     const remoteJson = JSON.parse(jsonText) as SessionJson;
     const localMatch = localById.get(remoteJson.session_id) || localByFolder.get(rf.name);
 
-    const shouldPull =
-      !localMatch || (remoteJson.updated_at || '') > (localMatch.updated_at || '');
-    if (!shouldPull) continue;
+    if (!localMatch) {
+      onProgress?.(`Downloading ${remoteJson.title}...`);
+      const deletedSet = new Set(remoteJson.deleted_ids || []);
+      const normalizedEntries = remoteJson.entries
+        .filter((e) => !deletedSet.has(e.id))
+        .map((e) => ({
+          ...e,
+          sync_status: 'synced' as const,
+        }));
 
-    onProgress?.(`Downloading ${remoteJson.title}...`);
-    const normalizedEntries = remoteJson.entries.map((e) => ({
-      ...e,
-      sync_status: 'synced' as const,
-    }));
+      for (const entry of normalizedEntries) {
+        if (entry.type === 'image_note' && entry.image_file) {
+          const remoteImg = files.find((f) => f.name === entry.image_file);
+          if (remoteImg) {
+            const blob = await downloadFileBlob(token, remoteImg.id, signal);
+            await db.images.put({
+              key: `${remoteJson.session_id}::${entry.image_file}`,
+              session_id: remoteJson.session_id,
+              image_file: entry.image_file,
+              blob,
+              sync_status: 'synced',
+              drive_file_id: remoteImg.id,
+            });
+          }
+        }
+      }
 
-    for (const entry of normalizedEntries) {
+      await db.sessions.put({
+        ...remoteJson,
+        ...(teamLabel ? { shared_team: remoteJson.shared_team || teamLabel } : {}),
+        entries: normalizedEntries,
+        folder_name: rf.name,
+        drive_folder_id: rf.id,
+        drive_json_file_id: remoteJsonFile.id,
+      });
+      continue;
+    }
+
+    const remoteDiffers =
+      (remoteJson.updated_at || '') !== (localMatch.updated_at || '') ||
+      remoteJson.entries.length !== localMatch.entries.length ||
+      (remoteJson.deleted_ids?.length || 0) !== (localMatch.deleted_ids?.length || 0);
+
+    if (!remoteDiffers) continue;
+
+    onProgress?.(`Merging ${remoteJson.title}...`);
+    const { merged, deletedSet } = mergeSessionJson(localMatch, remoteJson);
+    await cleanupDeletedImages(localMatch.session_id, merged.entries, deletedSet);
+
+    for (const entry of merged.entries) {
       if (entry.type === 'image_note' && entry.image_file) {
-        const remoteImg = files.find((f) => f.name === entry.image_file);
-        if (remoteImg) {
-          const blob = await downloadFileBlob(token, remoteImg.id, signal);
-          await db.images.put({
-            key: `${remoteJson.session_id}::${entry.image_file}`,
-            session_id: remoteJson.session_id,
-            image_file: entry.image_file,
-            blob,
-            sync_status: 'synced',
-            drive_file_id: remoteImg.id,
-          });
+        const imgKey = `${localMatch.session_id}::${entry.image_file}`;
+        const existingImg = await db.images.get(imgKey);
+        if (!existingImg) {
+          const remoteImg = files.find((f) => f.name === entry.image_file);
+          if (remoteImg) {
+            const blob = await downloadFileBlob(token, remoteImg.id, signal);
+            await db.images.put({
+              key: imgKey,
+              session_id: localMatch.session_id,
+              image_file: entry.image_file,
+              blob,
+              sync_status: 'synced',
+              drive_file_id: remoteImg.id,
+            });
+          }
         }
       }
     }
 
     await db.sessions.put({
-      ...remoteJson,
-      entries: normalizedEntries,
-      folder_name: localMatch?.folder_name || rf.name,
+      ...merged,
+      ...(teamLabel ? { shared_team: merged.shared_team || remoteJson.shared_team || teamLabel } : {}),
+      folder_name: localMatch.folder_name || rf.name,
       drive_folder_id: rf.id,
       drive_json_file_id: remoteJsonFile.id,
     });
   }
+}
+
+export function getTeamFolderSetting(): string {
+  return (localStorage.getItem(TEAM_FOLDER_STORAGE_KEY) || '').trim();
+}
+
+export function getTeamFolderDisplayName(): string {
+  const setting = getTeamFolderSetting();
+  if (!setting) return '';
+  const savedName = (localStorage.getItem(TEAM_FOLDER_NAME_STORAGE_KEY) || '').trim();
+  if (savedName) return savedName;
+  if (extractDriveFolderId(setting)) return 'Team';
+  return setting;
+}
+
+export function setTeamFolderSetting(value: string, displayName?: string): void {
+  const trimmed = value.trim();
+  if (trimmed) {
+    localStorage.setItem(TEAM_FOLDER_STORAGE_KEY, trimmed);
+    if (displayName?.trim()) {
+      localStorage.setItem(TEAM_FOLDER_NAME_STORAGE_KEY, displayName.trim());
+    } else if (!extractDriveFolderId(trimmed)) {
+      localStorage.setItem(TEAM_FOLDER_NAME_STORAGE_KEY, trimmed);
+    }
+  } else {
+    localStorage.removeItem(TEAM_FOLDER_STORAGE_KEY);
+    localStorage.removeItem(TEAM_FOLDER_NAME_STORAGE_KEY);
+  }
+}
+
+function extractDriveFolderId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const urlMatch = /\/folders\/([a-zA-Z0-9_-]{10,})/.exec(trimmed);
+  if (urlMatch) return urlMatch[1];
+  if (/^[a-zA-Z0-9_-]{18,}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+async function resolveSyncRootFolder(
+  token: string,
+  signal?: AbortSignal
+): Promise<{ id: string; label: string; teamLabel?: string }> {
+  const setting = getTeamFolderSetting();
+  if (!setting) {
+    const id = await ensureFolder(token, 'NoteSync', undefined, signal);
+    return { id, label: '/NoteSync' };
+  }
+  const directId = extractDriveFolderId(setting);
+  if (directId) {
+    return { id: directId, label: getTeamFolderDisplayName() || 'Team', teamLabel: getTeamFolderDisplayName() || 'Team' };
+  }
+  const id = await ensureFolder(token, setting, undefined, signal);
+  return { id, label: `/${setting}`, teamLabel: setting };
 }
 
 export async function syncSessionToDrive(
@@ -732,24 +952,24 @@ export async function syncSessionToDrive(
 
   const token = await requestGoogleAccessToken(options?.interactiveAuth ?? true, signal);
 
-  onProgress?.('Locating Google Drive /NoteSync...');
-  const noteSyncRootId = await ensureFolder(token, 'NoteSync', undefined, signal);
+  onProgress?.('Locating Google Drive sync folder...');
+  const { id: noteSyncRootId, teamLabel } = await resolveSyncRootFolder(token, signal);
 
-  // Step 1: Upload all pending entries for this session first
-  const syncedSession = await uploadSessionPending(
-    token,
-    noteSyncRootId,
-    session,
-    onProgress,
-    signal
-  );
+  // Step 1: Upload active session (in Team mode, only upload if note is marked shared_team)
+  const canUploadActive = !teamLabel || Boolean(session.shared_team);
+  const syncedSession = canUploadActive
+    ? await uploadSessionPending(token, noteSyncRootId, session, onProgress, signal)
+    : session;
 
-  // Step 2: Upload any other sessions that have pending entries
+  // Step 2: Upload any other sessions that have pending entries or deletions
   const allSessions = await db.sessions.toArray();
   for (const other of allSessions) {
     if (other.session_id === syncedSession.session_id) continue;
+    if (teamLabel && !other.shared_team) continue;
     const otherPending =
-      !other.drive_json_file_id || other.entries.some((e) => e.sync_status !== 'synced');
+      !other.drive_json_file_id ||
+      other.entries.some((e) => e.sync_status !== 'synced') ||
+      (other.deleted_ids && other.deleted_ids.length > 0);
     if (otherPending) {
       await uploadSessionPending(token, noteSyncRootId, other, onProgress, signal);
     }
@@ -758,7 +978,7 @@ export async function syncSessionToDrive(
   // Step 3: Pull updates from Drive after uploads finish so slow pulls never block uploads
   if (!options?.skipPull) {
     try {
-      await pullUpdatesFromDrive(token, noteSyncRootId, onProgress, signal);
+      await pullUpdatesFromDrive(token, noteSyncRootId, teamLabel, onProgress, signal);
     } catch (err) {
       if (err instanceof SyncCancelledError) throw err;
       // Non-fatal if uploads already succeeded; rethrow so caller can show warning
@@ -767,4 +987,141 @@ export async function syncSessionToDrive(
   }
 
   return (await db.sessions.get(syncedSession.session_id)) || syncedSession;
+}
+
+export interface DriveTeamMember {
+  id: string;
+  emailAddress?: string;
+  displayName?: string;
+  role: string;
+  type?: string;
+}
+
+export async function createTeamDriveFolder(
+  folderName: string
+): Promise<{ id: string; name: string; shareUrl: string }> {
+  const token = await requestGoogleAccessToken(true);
+  const cleanName = folderName.trim() || 'NoteSync-Team';
+  const id = await ensureFolder(token, cleanName);
+  const shareUrl = `https://drive.google.com/drive/folders/${id}`;
+  setTeamFolderSetting(shareUrl, cleanName);
+  return { id, name: cleanName, shareUrl };
+}
+
+export interface SharedTeamFolder {
+  id: string;
+  name: string;
+  ownerName?: string;
+  shareUrl: string;
+}
+
+export async function listSharedTeamFolders(): Promise<SharedTeamFolder[]> {
+  const token = await requestGoogleAccessToken(true);
+  const q = `sharedWithMe = true and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+  const res = await fetchWithTimeout(
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,owners(displayName,emailAddress))&pageSize=30&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    DRIVE_JSON_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Failed to list shared folders (${res.status}): ${errText || res.statusText}`);
+  }
+  const data = (await res.json()) as {
+    files?: Array<{
+      id: string;
+      name: string;
+      owners?: Array<{ displayName?: string; emailAddress?: string }>;
+    }>;
+  };
+  return (data.files || []).map((f) => ({
+    id: f.id,
+    name: f.name,
+    ownerName: f.owners?.[0]?.displayName || f.owners?.[0]?.emailAddress,
+    shareUrl: `https://drive.google.com/drive/folders/${f.id}`,
+  }));
+}
+
+async function resolveFolderIdForTeam(token: string, folderInput?: string): Promise<string> {
+  const raw = (folderInput ?? getTeamFolderSetting()).trim();
+  if (!raw) return ensureFolder(token, 'NoteSync');
+  const direct = extractDriveFolderId(raw);
+  if (direct) return direct;
+  return ensureFolder(token, raw);
+}
+
+export async function listTeamDriveMembers(
+  folderInput?: string
+): Promise<{ folderId: string; shareUrl: string; members: DriveTeamMember[] }> {
+  const token = await requestGoogleAccessToken(true);
+  const folderId = await resolveFolderIdForTeam(token, folderInput);
+  const res = await fetchWithTimeout(
+    `${DRIVE_API}/files/${encodeURIComponent(folderId)}/permissions?fields=permissions(id,emailAddress,displayName,role,type)&supportsAllDrives=true`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    DRIVE_JSON_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Failed to load members (${res.status}): ${errText || res.statusText}`);
+  }
+  const data = (await res.json()) as { permissions?: DriveTeamMember[] };
+  return {
+    folderId,
+    shareUrl: `https://drive.google.com/drive/folders/${folderId}`,
+    members: (data.permissions || []).filter((p) => p.type === 'user' || p.emailAddress),
+  };
+}
+
+export async function inviteTeamDriveMember(
+  email: string,
+  role: 'writer' | 'reader' = 'writer',
+  folderInput?: string
+): Promise<DriveTeamMember> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('Please enter a valid Gmail / Google account email');
+  }
+  const token = await requestGoogleAccessToken(true);
+  const folderId = await resolveFolderIdForTeam(token, folderInput);
+  const res = await fetchWithTimeout(
+    `${DRIVE_API}/files/${encodeURIComponent(folderId)}/permissions?sendNotificationEmail=true&supportsAllDrives=true&fields=id,emailAddress,displayName,role,type`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        type: 'user',
+        role,
+        emailAddress: cleanEmail,
+      }),
+    },
+    DRIVE_JSON_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Failed to add member (${res.status}): ${errText || res.statusText}`);
+  }
+  return (await res.json()) as DriveTeamMember;
+}
+
+export async function removeTeamDriveMember(
+  permissionId: string,
+  folderInput?: string
+): Promise<void> {
+  const token = await requestGoogleAccessToken(true);
+  const folderId = await resolveFolderIdForTeam(token, folderInput);
+  const res = await fetchWithTimeout(
+    `${DRIVE_API}/files/${encodeURIComponent(folderId)}/permissions/${encodeURIComponent(permissionId)}?supportsAllDrives=true`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    DRIVE_JSON_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Failed to remove member (${res.status}): ${errText || res.statusText}`);
+  }
 }

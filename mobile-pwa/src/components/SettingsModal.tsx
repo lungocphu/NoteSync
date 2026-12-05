@@ -5,21 +5,38 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
+  FolderGit2,
+  FolderPlus,
   KeyRound,
   LogOut,
   Moon,
   RefreshCw,
   Smartphone,
   Sun,
+  Trash2,
+  User,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
+import { getAuthorName, setAuthorName } from '../db';
 import {
+  createTeamDriveFolder,
+  type DriveTeamMember,
   getGoogleAndroidClientId,
   getGoogleClientId,
+  getTeamFolderSetting,
   hasStoredGoogleAuth,
+  inviteTeamDriveMember,
+  listSharedTeamFolders,
+  listTeamDriveMembers,
+  removeTeamDriveMember,
   requestGoogleAccessToken,
   setGoogleAndroidClientId,
   setGoogleClientId,
+  setTeamFolderSetting,
+  type SharedTeamFolder,
   signOutGoogle,
 } from '../services/driveSync';
 
@@ -57,6 +74,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [clientId, setClientId] = useState(getGoogleClientId());
   const [nativeClientId, setNativeClientId] = useState(getGoogleAndroidClientId());
+  const [authorName, setAuthorNameInput] = useState(getAuthorName());
+  const [teamFolder, setTeamFolderInput] = useState(getTeamFolderSetting());
+  const [teamSaved, setTeamSaved] = useState(false);
+  const [newTeamName, setNewTeamName] = useState('');
+  const [showCreateTeam, setShowCreateTeam] = useState(false);
+  const [teamBusy, setTeamBusy] = useState(false);
+  const [teamShareUrl, setTeamShareUrl] = useState<string | null>(null);
+  const [teamCopied, setTeamCopied] = useState(false);
+  const [teamMembers, setTeamMembers] = useState<DriveTeamMember[]>([]);
+  const [sharedTeams, setSharedTeams] = useState<SharedTeamFolder[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<'writer' | 'reader'>('writer');
+  const [teamMsg, setTeamMsg] = useState<string | null>(null);
   const [showAdvancedOAuth, setShowAdvancedOAuth] = useState(!isNative);
   const [saved, setSaved] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -71,6 +101,122 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSelectMaxWidth = (val: number) => {
     setDefaultMaxWidth(val);
     localStorage.setItem(IMAGE_SIZE_STORAGE_KEY, String(val));
+  };
+
+  const handleSaveTeamProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthorName(authorName);
+    setTeamFolderSetting(teamFolder);
+    setTeamSaved(true);
+    setTimeout(() => setTeamSaved(false), 2000);
+  };
+
+  const handleCreateTeamFolder = async () => {
+    setTeamMsg(null);
+    setTeamBusy(true);
+    try {
+      const res = await createTeamDriveFolder(newTeamName || 'NoteSync-Team');
+      setTeamFolderInput(res.shareUrl);
+      setTeamShareUrl(res.shareUrl);
+      setShowCreateTeam(false);
+      setNewTeamName('');
+      const loaded = await listTeamDriveMembers(res.shareUrl);
+      setTeamMembers(loaded.members);
+      setTeamMsg(`Created "${res.name}"`);
+    } catch (err) {
+      setTeamMsg(err instanceof Error ? err.message : 'Failed to create team folder');
+    } finally {
+      setTeamBusy(false);
+    }
+  };
+
+  const handleLoadMembers = async () => {
+    setTeamMsg(null);
+    setTeamBusy(true);
+    try {
+      setTeamFolderSetting(teamFolder);
+      const res = await listTeamDriveMembers(teamFolder);
+      setTeamMembers(res.members);
+      setTeamShareUrl(res.shareUrl);
+    } catch (err) {
+      setTeamMsg(err instanceof Error ? err.message : 'Failed to load members');
+    } finally {
+      setTeamBusy(false);
+    }
+  };
+
+  const handleInviteMember = async () => {
+    if (!inviteEmail.trim()) return;
+    setTeamMsg(null);
+    setTeamBusy(true);
+    try {
+      await inviteTeamDriveMember(inviteEmail, inviteRole, teamFolder);
+      setInviteEmail('');
+      const res = await listTeamDriveMembers(teamFolder);
+      setTeamMembers(res.members);
+      setTeamShareUrl(res.shareUrl);
+      setTeamMsg('Member added & notified via email');
+    } catch (err) {
+      setTeamMsg(err instanceof Error ? err.message : 'Failed to add member');
+    } finally {
+      setTeamBusy(false);
+    }
+  };
+
+  const handleRemoveMember = async (permId: string) => {
+    setTeamMsg(null);
+    setTeamBusy(true);
+    try {
+      await removeTeamDriveMember(permId, teamFolder);
+      setTeamMembers((prev) => prev.filter((m) => m.id !== permId));
+    } catch (err) {
+      setTeamMsg(err instanceof Error ? err.message : 'Failed to remove member');
+    } finally {
+      setTeamBusy(false);
+    }
+  };
+
+  const handleCopyShareLink = async () => {
+    const link = teamShareUrl || (teamFolder.includes('drive.google.com') ? teamFolder : '');
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      setTeamCopied(true);
+      setTimeout(() => setTeamCopied(false), 2000);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  const handleFindSharedTeams = async () => {
+    setTeamMsg(null);
+    setTeamBusy(true);
+    try {
+      const list = await listSharedTeamFolders();
+      setSharedTeams(list);
+      if (list.length === 0) {
+        setTeamMsg('No shared folders found in "Shared with me"');
+      }
+    } catch (err) {
+      setTeamMsg(err instanceof Error ? err.message : 'Failed to list shared folders');
+    } finally {
+      setTeamBusy(false);
+    }
+  };
+
+  const handleUseSharedTeam = (folder: SharedTeamFolder) => {
+    setTeamFolderInput(folder.shareUrl);
+    setTeamFolderSetting(folder.shareUrl, folder.name);
+    setTeamShareUrl(folder.shareUrl);
+    setTeamMsg(`Switched to Team "${folder.name}" — tap Sync to load notes`);
+  };
+
+  const handleBackToPersonal = () => {
+    setTeamFolderInput('');
+    setTeamFolderSetting('');
+    setTeamShareUrl(null);
+    setTeamMembers([]);
+    setTeamMsg('Switched back to Personal (/NoteSync/)');
   };
 
   const handleSave = (e: React.FormEvent) => {
@@ -143,7 +289,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="text-sm font-semibold">Google Drive Sync</div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     {authReady
-                      ? 'Connected to /NoteSync/'
+                      ? `Connected (${teamFolder ? 'Custom / Team Folder' : '/NoteSync/'})`
                       : 'Sign in to sync notes across devices'}
                   </div>
                 </div>
@@ -178,6 +324,228 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Team & Profile */}
+          <form onSubmit={handleSaveTeamProfile} className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950">
+            <label className="block">
+              <span className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
+                <User className="h-3.5 w-3.5 text-amber-500" />
+                Author / Lab Member Name
+              </span>
+              <input
+                type="text"
+                value={authorName}
+                onChange={(e) => setAuthorNameInput(e.target.value)}
+                placeholder="e.g. Phu, Lan, Minh..."
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </label>
+
+            <label className="block">
+              <span className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
+                <FolderGit2 className="h-3.5 w-3.5 text-amber-500" />
+                Team / Sync Folder (Drive Name, ID, or URL)
+              </span>
+              <input
+                type="text"
+                value={teamFolder}
+                onChange={(e) => setTeamFolderInput(e.target.value)}
+                placeholder="NoteSync (default) or paste shared Drive folder URL"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1.5">
+                {authReady && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateTeam((v) => !v)}
+                    disabled={teamBusy}
+                    className="flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5 text-amber-500" />
+                    Create Team
+                  </button>
+                )}
+                {authReady && (
+                  <button
+                    type="button"
+                    onClick={() => void handleFindSharedTeams()}
+                    disabled={teamBusy}
+                    className="flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    <Users className="h-3.5 w-3.5 text-sky-600" />
+                    Shared with me
+                  </button>
+                )}
+                {teamFolder && (
+                  <button
+                    type="button"
+                    onClick={handleBackToPersonal}
+                    className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                  >
+                    Personal
+                  </button>
+                )}
+                {(teamShareUrl || teamFolder.includes('drive.google.com')) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyShareLink()}
+                    className="flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-sky-500" />
+                    {teamCopied ? 'Copied!' : 'Copy Link'}
+                  </button>
+                )}
+              </div>
+              <button
+                type="submit"
+                className="rounded-xl bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 shadow-2xs transition active:scale-95"
+              >
+                {teamSaved ? 'Saved!' : 'Save'}
+              </button>
+            </div>
+
+            {sharedTeams.length > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 dark:border-sky-500/30 dark:bg-sky-500/10">
+                <div className="text-[11px] font-bold text-sky-800 dark:text-sky-300">
+                  Shared with me (tap to join):
+                </div>
+                {sharedTeams.map((sf) => (
+                  <div
+                    key={sf.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900"
+                  >
+                    <div className="min-w-0 flex-1 truncate">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        {sf.name}
+                      </span>
+                      {sf.ownerName && (
+                        <span className="ml-1 text-slate-400">by {sf.ownerName}</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleUseSharedTeam(sf)}
+                      className="rounded-lg bg-sky-600 px-2.5 py-1 text-[10px] font-bold text-white"
+                    >
+                      Use Team
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {showCreateTeam && (
+              <div className="flex items-center gap-1.5 pt-1">
+                <input
+                  type="text"
+                  value={newTeamName}
+                  onChange={(e) => setNewTeamName(e.target.value)}
+                  placeholder="New team folder name (e.g. Lab-R&D)"
+                  className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCreateTeamFolder()}
+                  disabled={teamBusy}
+                  className="rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-50"
+                >
+                  Create
+                </button>
+              </div>
+            )}
+
+            {authReady && (
+              <div className="space-y-2 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-xs font-semibold">
+                    <Users className="h-3.5 w-3.5 text-sky-600" />
+                    Team Members
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadMembers()}
+                    disabled={teamBusy}
+                    className="flex items-center gap-1 text-[11px] font-semibold text-sky-600 hover:underline disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${teamBusy ? 'animate-spin' : ''}`} />
+                    {teamMembers.length > 0 ? 'Refresh' : 'Load Members'}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="email"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="teammate@gmail.com"
+                    className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as 'writer' | 'reader')}
+                    className="rounded-xl border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    <option value="writer">Editor</option>
+                    <option value="reader">Viewer</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleInviteMember()}
+                    disabled={teamBusy || !inviteEmail.trim()}
+                    className="flex items-center gap-1 rounded-xl bg-sky-600 px-2.5 py-1.5 text-xs font-bold text-white disabled:opacity-50"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Add
+                  </button>
+                </div>
+
+                {teamMsg && (
+                  <div className="rounded-lg bg-sky-50 px-2.5 py-1.5 text-[11px] text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
+                    {teamMsg}
+                  </div>
+                )}
+
+                {teamMembers.length > 0 && (
+                  <div className="max-h-36 space-y-1 overflow-y-auto">
+                    {teamMembers.map((m) => (
+                      <div
+                        key={m.id}
+                        className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900"
+                      >
+                        <div className="min-w-0 flex-1 truncate">
+                          <span className="font-semibold text-slate-800 dark:text-slate-100">
+                            {m.displayName || m.emailAddress}
+                          </span>
+                          {m.displayName && m.emailAddress && (
+                            <span className="ml-1 text-slate-400">({m.emailAddress})</span>
+                          )}
+                        </div>
+                        <div className="ml-2 flex items-center gap-1.5">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold capitalize text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                            {m.role === 'writer' ? 'Editor' : m.role === 'reader' ? 'Viewer' : m.role}
+                          </span>
+                          {m.role !== 'owner' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveMember(m.id)}
+                              disabled={teamBusy}
+                              className="text-rose-500 hover:text-rose-700 disabled:opacity-40"
+                              title="Remove member"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </form>
 
           {/* Default Image Quality */}
           <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950">

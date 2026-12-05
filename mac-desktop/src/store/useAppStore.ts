@@ -1,6 +1,10 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import type { SessionDetail, SessionSummary } from '../types';
+import {
+  getDesktopAuthorName,
+  getDesktopTeamDisplayName,
+} from '../services/driveSyncDesktop';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -106,7 +110,12 @@ interface AppState {
   pickWatchFolder: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   selectSession: (sessionPath: string) => Promise<void>;
-  createNoteSession: (title: string, tags?: string[], topic?: string | null) => Promise<void>;
+  createNoteSession: (
+    title: string,
+    tags?: string[],
+    topic?: string | null,
+    shareToTeam?: boolean
+  ) => Promise<void>;
   updateNoteMeta: (
     sessionPath: string,
     title: string,
@@ -114,6 +123,7 @@ interface AppState {
     pinned: boolean,
     topic?: string | null
   ) => Promise<void>;
+  setSessionSharedTeam: (sessionPath: string, sharedTeam: string | null) => Promise<void>;
   addTextNote: (sessionPath: string, content: string) => Promise<void>;
   addTableNote: (sessionPath: string, title: string, rows: string[][]) => Promise<void>;
   updateTableNote: (
@@ -247,7 +257,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  createNoteSession: async (title, tags = [], topic = null) => {
+  createNoteSession: async (title, tags = [], topic = null, shareToTeam = true) => {
     const { watchFolder } = get();
     if (!watchFolder) return;
     const now = new Date();
@@ -258,6 +268,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       now.getDate()
     )}_${pad2(now.getHours())}${pad2(now.getMinutes())}_${slugify(title)}`;
 
+    const activeTeam = shareToTeam ? getDesktopTeamDisplayName() || null : null;
     const createdPath = await invoke<string>('create_note_session', {
       rootPath: watchFolder,
       sessionId,
@@ -266,8 +277,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       isoNow: formatLocalIso(now),
       tags,
       topic: topic?.trim() || null,
+      sharedTeam: activeTeam,
     });
     set({ selectedSessionPath: createdPath });
+    await get().refreshSessions();
+  },
+
+  setSessionSharedTeam: async (sessionPath, sharedTeam) => {
+    await invoke('set_session_shared_team', {
+      sessionPath,
+      sharedTeam: sharedTeam?.trim() || null,
+      isoNow: formatLocalIso(new Date()),
+    });
     await get().refreshSessions();
   },
 
@@ -291,6 +312,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       content: content.trim(),
       timestampHms: hms,
       isoNow: formatLocalIso(now),
+      author: getDesktopAuthorName() || null,
     });
     await get().refreshSessions();
   },
@@ -304,6 +326,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       rows,
       timestampHms: hms,
       isoNow: formatLocalIso(now),
+      author: getDesktopAuthorName() || null,
     });
     await get().refreshSessions();
   },
@@ -315,6 +338,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: title.trim() || 'Standard Table',
       rows,
       isoNow: formatLocalIso(new Date()),
+      author: getDesktopAuthorName() || null,
     });
     await get().refreshSessions();
   },
@@ -329,6 +353,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       caption: caption.trim(),
       timestampHms: hms,
       isoNow: formatLocalIso(now),
+      author: getDesktopAuthorName() || null,
     });
     if (imagePath) {
       set((state) => {
@@ -348,6 +373,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       imageBytes: Array.from(pngBytes),
       caption: caption.trim(),
       isoNow: formatLocalIso(new Date()),
+      author: getDesktopAuthorName() || null,
     });
     if (imagePath) {
       set((state) => {

@@ -30,6 +30,52 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+async function runStreamTransform(
+  stream: TransformStream<Uint8Array, Uint8Array>,
+  input: Uint8Array,
+  timeoutMs = 4500
+): Promise<Uint8Array> {
+  const work = (async () => {
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const writePromise = (async () => {
+      await writer.write(input);
+      await writer.close();
+    })();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    await writePromise;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  })();
+
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error('Compression timed out'));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
 export async function compressAndEncodeSharePayload(
   payload: SharedNotePayload
 ): Promise<string> {
@@ -38,9 +84,11 @@ export async function compressAndEncodeSharePayload(
 
   if (typeof CompressionStream !== 'undefined') {
     try {
-      const cs = new CompressionStream('deflate-raw');
-      const compressedStream = new Blob([rawBytes]).stream().pipeThrough(cs);
-      const compressed = new Uint8Array(await new Response(compressedStream).arrayBuffer());
+      const cs = new CompressionStream('deflate-raw') as unknown as TransformStream<
+        Uint8Array,
+        Uint8Array
+      >;
+      const compressed = await runStreamTransform(cs, rawBytes);
       return `z:${bytesToBase64Url(compressed)}`;
     } catch {
       // Fallback to raw base64url if deflate-raw is unsupported or fails
@@ -48,6 +96,40 @@ export async function compressAndEncodeSharePayload(
   }
 
   return `r:${bytesToBase64Url(rawBytes)}`;
+}
+
+export async function uploadSharePayloadToCloud(payload: SharedNotePayload): Promise<string> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch('https://jsonblob.com/api/jsonBlob', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Không tải lên được cloud (${res.status}).`);
+    }
+    const location = res.headers.get('Location') || res.headers.get('location');
+    const blobId = res.headers.get('X-jsonblob') || res.headers.get('x-jsonblob');
+    const rawUrl = location
+      ? location.startsWith('http')
+        ? location
+        : `https://jsonblob.com${location}`
+      : blobId
+        ? `https://jsonblob.com/api/jsonBlob/${blobId}`
+        : '';
+    if (!rawUrl) {
+      throw new Error('Không lấy được URL dữ liệu từ cloud.');
+    }
+    return `${PUBLIC_WEB_SHARE_BASE}?src=${encodeURIComponent(rawUrl)}`;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export function extractGistId(input: string): string | null {

@@ -28,6 +28,10 @@ pub struct SessionEntry {
     pub rows: Option<Vec<Vec<String>>>,
     #[serde(default)]
     pub sync_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +46,10 @@ pub struct SessionJson {
     pub topic: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_team: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_ids: Vec<String>,
     pub entries: Vec<SessionEntry>,
 }
 
@@ -54,6 +62,7 @@ pub struct SessionSummary {
     pub tags: Vec<String>,
     pub topic: Option<String>,
     pub pinned: bool,
+    pub shared_team: Option<String>,
     pub entry_count: usize,
     pub folder_name: String,
     pub session_path: String,
@@ -72,6 +81,8 @@ pub struct ResolvedEntry {
     pub title: Option<String>,
     pub rows: Option<Vec<Vec<String>>>,
     pub sync_status: Option<String>,
+    pub author: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,7 +94,9 @@ pub struct SessionDetail {
     pub tags: Vec<String>,
     pub topic: Option<String>,
     pub pinned: bool,
+    pub shared_team: Option<String>,
     pub session_path: String,
+    pub deleted_ids: Vec<String>,
     pub entries: Vec<ResolvedEntry>,
 }
 
@@ -181,9 +194,32 @@ fn read_session_file(session_dir: &Path) -> Result<SessionJson, String> {
 
 fn write_session_file(session_dir: &Path, data: &SessionJson) -> Result<(), String> {
     let session_file = session_dir.join("session.json");
+    let tmp_file = session_dir.join("session.json.tmp");
     let json = serde_json::to_string_pretty(data)
         .map_err(|e| format!("Failed to serialize session.json: {e}"))?;
-    fs::write(session_file, json).map_err(|e| format!("Failed to write session.json: {e}"))
+    fs::write(&tmp_file, json).map_err(|e| format!("Failed to write temp session.json: {e}"))?;
+    fs::rename(&tmp_file, &session_file)
+        .map_err(|e| format!("Failed to rename temp session.json: {e}"))
+}
+
+fn generate_entry_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let ms = dur.as_millis();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mix = (dur.subsec_nanos() as u64) ^ seq.wrapping_mul(2654435761);
+    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut suffix = String::with_capacity(4);
+    let mut v = mix;
+    for _ in 0..4 {
+        suffix.push(CHARS[(v % 36) as usize] as char);
+        v /= 36;
+    }
+    format!("entry_{ms}_{suffix}")
 }
 
 fn detect_default_linelogs_folder() -> Option<String> {
@@ -327,6 +363,7 @@ fn list_sessions(root_path: String) -> Result<Vec<SessionSummary>, String> {
             tags: parsed.tags,
             topic: parsed.topic,
             pinned: parsed.pinned,
+            shared_team: parsed.shared_team,
             entry_count: parsed.entries.len(),
             folder_name,
             session_path: path.to_string_lossy().to_string(),
@@ -379,6 +416,8 @@ fn load_session_detail(session_path: String) -> Result<SessionDetail, String> {
                 title: entry.title,
                 rows: entry.rows,
                 sync_status: entry.sync_status,
+                author: entry.author,
+                updated_at: entry.updated_at,
             }
         })
         .collect();
@@ -391,7 +430,9 @@ fn load_session_detail(session_path: String) -> Result<SessionDetail, String> {
         tags: parsed.tags,
         topic: parsed.topic,
         pinned: parsed.pinned,
+        shared_team: parsed.shared_team,
         session_path,
+        deleted_ids: parsed.deleted_ids,
         entries: resolved_entries,
     })
 }
@@ -416,6 +457,7 @@ fn create_note_session(
     iso_now: String,
     tags: Vec<String>,
     topic: Option<String>,
+    shared_team: Option<String>,
 ) -> Result<String, String> {
     let dir = Path::new(&root_path).join(&folder_name);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create note folder: {e}"))?;
@@ -428,10 +470,25 @@ fn create_note_session(
         tags,
         topic: normalize_topic(topic),
         pinned: false,
+        shared_team: normalize_topic(shared_team),
+        deleted_ids: vec![],
         entries: vec![],
     };
     write_session_file(&dir, &session)?;
     Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn set_session_shared_team(
+    session_path: String,
+    shared_team: Option<String>,
+    iso_now: String,
+) -> Result<(), String> {
+    let dir = Path::new(&session_path);
+    let mut parsed = read_session_file(dir)?;
+    parsed.shared_team = normalize_topic(shared_team);
+    parsed.updated_at = iso_now;
+    write_session_file(dir, &parsed)
 }
 
 #[tauri::command]
@@ -459,17 +516,15 @@ fn add_text_entry_desktop(
     content: String,
     timestamp_hms: String,
     iso_now: String,
+    author: Option<String>,
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
-
-    let max_idx = parsed
-        .entries
-        .iter()
-        .filter_map(|e| e.id.strip_prefix("entry_")?.parse::<usize>().ok())
-        .max()
-        .unwrap_or(0);
-    let next_id = format!("entry_{:02}", max_idx + 1);
+    let next_id = generate_entry_id();
+    let clean_author = author.and_then(|a| {
+        let t = a.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
 
     parsed.entries.push(SessionEntry {
         id: next_id,
@@ -481,6 +536,8 @@ fn add_text_entry_desktop(
         title: None,
         rows: None,
         sync_status: Some("synced".to_string()),
+        author: clean_author,
+        updated_at: Some(iso_now.clone()),
     });
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)
@@ -493,17 +550,15 @@ fn add_table_entry_desktop(
     rows: Vec<Vec<String>>,
     timestamp_hms: String,
     iso_now: String,
+    author: Option<String>,
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
-
-    let max_idx = parsed
-        .entries
-        .iter()
-        .filter_map(|e| e.id.strip_prefix("entry_")?.parse::<usize>().ok())
-        .max()
-        .unwrap_or(0);
-    let next_id = format!("entry_{:02}", max_idx + 1);
+    let next_id = generate_entry_id();
+    let clean_author = author.and_then(|a| {
+        let t = a.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
 
     parsed.entries.push(SessionEntry {
         id: next_id,
@@ -515,6 +570,8 @@ fn add_table_entry_desktop(
         title: Some(title),
         rows: Some(rows),
         sync_status: Some("synced".to_string()),
+        author: clean_author,
+        updated_at: Some(iso_now.clone()),
     });
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)
@@ -527,6 +584,7 @@ fn update_table_entry_desktop(
     title: String,
     rows: Vec<Vec<String>>,
     iso_now: String,
+    author: Option<String>,
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
@@ -540,6 +598,13 @@ fn update_table_entry_desktop(
     target.title = Some(title);
     target.rows = Some(rows);
     target.sync_status = Some("synced".to_string());
+    if let Some(a) = author.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    }) {
+        target.author = Some(a);
+    }
+    target.updated_at = Some(iso_now.clone());
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)
 }
@@ -551,19 +616,17 @@ fn add_image_entry_desktop(
     caption: String,
     timestamp_hms: String,
     iso_now: String,
+    author: Option<String>,
 ) -> Result<String, String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
-
-    let max_idx = parsed
-        .entries
-        .iter()
-        .filter_map(|e| e.id.strip_prefix("entry_")?.parse::<usize>().ok())
-        .max()
-        .unwrap_or(0);
-    let next_id = format!("entry_{:02}", max_idx + 1);
+    let next_id = generate_entry_id();
     let image_file = format!("{next_id}_annot.png");
     let dest_path = dir.join(&image_file);
+    let clean_author = author.and_then(|a| {
+        let t = a.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
 
     fs::write(&dest_path, &image_bytes)
         .map_err(|e| format!("Failed to save image {image_file}: {e}"))?;
@@ -578,6 +641,8 @@ fn add_image_entry_desktop(
         title: None,
         rows: None,
         sync_status: Some("synced".to_string()),
+        author: clean_author,
+        updated_at: Some(iso_now.clone()),
     });
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)?;
@@ -591,6 +656,7 @@ fn overwrite_image_entry_desktop(
     image_bytes: Vec<u8>,
     caption: String,
     iso_now: String,
+    author: Option<String>,
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
@@ -612,6 +678,13 @@ fn overwrite_image_entry_desktop(
     target.image_file = Some(image_file);
     target.caption = Some(caption);
     target.sync_status = Some("synced".to_string());
+    if let Some(a) = author.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    }) {
+        target.author = Some(a);
+    }
+    target.updated_at = Some(iso_now.clone());
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)
 }
@@ -631,6 +704,9 @@ fn delete_entry_desktop(
         .filter_map(|e| e.image_file.clone())
         .collect();
     parsed.entries.retain(|e| e.id != entry_id);
+    if !parsed.deleted_ids.contains(&entry_id) {
+        parsed.deleted_ids.push(entry_id.clone());
+    }
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)?;
 
@@ -705,7 +781,7 @@ async fn start_google_oauth_desktop(app: AppHandle, client_id: String) -> Result
       }}
       const client = google.accounts.oauth2.initTokenClient({{
         client_id: {client_id:?},
-        scope: 'https://www.googleapis.com/auth/drive.file',
+        scope: 'https://www.googleapis.com/auth/drive',
         callback: async (resp) => {{
           if (resp.access_token) {{
             await fetch('/token?access_token=' + encodeURIComponent(resp.access_token) + '&expires_in=' + (resp.expires_in || 3600));
@@ -928,6 +1004,7 @@ pub fn run() {
             list_sessions,
             load_session_detail,
             create_note_session,
+            set_session_shared_team,
             update_note_meta,
             add_text_entry_desktop,
             add_table_entry_desktop,

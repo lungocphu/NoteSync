@@ -18,9 +18,11 @@ import {
   Send,
   Share2,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { getDesktopTeamDisplayName } from '../services/driveSyncDesktop';
 import type { ResolvedEntry } from '../types';
 import { ImageCropEditModal } from './ImageCropEditModal';
 import { TableImportModal } from './TableImportModal';
@@ -71,7 +73,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     addImageNote,
     overwriteImageNote,
     deleteEntry,
+    setSessionSharedTeam,
   } = useAppStore();
+  const activeTeamName = getDesktopTeamDisplayName();
   const [showTableModal, setShowTableModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -432,6 +436,38 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
               </select>
             </div>
 
+            {activeSession.shared_team ? (
+              <span
+                className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700"
+                title={`Shared with team: ${activeSession.shared_team}`}
+              >
+                <Users className="h-3 w-3" />
+                Team: {activeSession.shared_team}
+                <button
+                  type="button"
+                  onClick={() => void setSessionSharedTeam(activeSession.session_path, null)}
+                  className="ml-0.5 rounded-full p-0.5 hover:bg-sky-200"
+                  title="Make Personal (stop sharing to Team)"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ) : (
+              activeTeamName && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void setSessionSharedTeam(activeSession.session_path, activeTeamName)
+                  }
+                  className="inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100"
+                  title={`Mark this note to sync with Team "${activeTeamName}"`}
+                >
+                  <Users className="h-3 w-3" />
+                  Share to {activeTeamName}
+                </button>
+              )
+            )}
+
             {(activeSession.tags || []).map((tag) => (
               <button
                 key={tag}
@@ -564,6 +600,11 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                       {entry.timestamp}
                     </span>
                     <span className="font-mono text-[10px] text-slate-400">{entry.id}</span>
+                    {entry.author && (
+                      <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                        {entry.author}
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1">

@@ -6,6 +6,7 @@ export interface SessionSummary {
   tags: string[];
   topic?: string | null;
   pinned: boolean;
+  shared_team?: string | null;
   entry_count: number;
   folder_name: string;
   session_path: string;
@@ -22,6 +23,8 @@ export interface ResolvedEntry {
   title?: string | null;
   rows?: string[][] | null;
   sync_status?: string | null;
+  author?: string | null;
+  updated_at?: string | null;
 }
 
 export interface SessionDetail {
@@ -32,7 +35,9 @@ export interface SessionDetail {
   tags: string[];
   topic?: string | null;
   pinned: boolean;
+  shared_team?: string | null;
   session_path: string;
+  deleted_ids?: string[];
   entries: ResolvedEntry[];
 }
 

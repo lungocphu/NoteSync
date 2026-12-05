@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FolderPlus, X } from 'lucide-react';
+import { FolderPlus, Lock, Users, X } from 'lucide-react';
 
 interface NewSessionDialogProps {
   isOpen: boolean;
   defaultTitle: string;
   existingTopics: string[];
   defaultTopic?: string;
+  activeTeamName?: string;
   onClose: () => void;
-  onCreate: (title: string, topic?: string) => void;
+  onCreate: (title: string, topic?: string, shareToTeam?: boolean) => void;
 }
 
 const NEW_TOPIC_OPTION = '__new_topic__';
@@ -17,12 +18,14 @@ export function NewSessionDialog({
   defaultTitle,
   existingTopics,
   defaultTopic = '',
+  activeTeamName,
   onClose,
   onCreate,
 }: NewSessionDialogProps) {
   const [title, setTitle] = useState(defaultTitle);
   const [selectedTopic, setSelectedTopic] = useState(defaultTopic);
   const [customTopic, setCustomTopic] = useState('');
+  const [shareToTeam, setShareToTeam] = useState(Boolean(activeTeamName));
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -30,12 +33,13 @@ export function NewSessionDialog({
     setTitle(defaultTitle);
     setSelectedTopic(defaultTopic);
     setCustomTopic('');
+    setShareToTeam(Boolean(activeTeamName));
     const timer = window.setTimeout(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
     }, 30);
     return () => window.clearTimeout(timer);
-  }, [isOpen, defaultTitle, defaultTopic]);
+  }, [isOpen, defaultTitle, defaultTopic, activeTeamName]);
 
   if (!isOpen) return null;
 
@@ -44,7 +48,7 @@ export function NewSessionDialog({
     const finalTitle = title.trim() || defaultTitle;
     const rawTopic =
       selectedTopic === NEW_TOPIC_OPTION ? customTopic.trim() : selectedTopic.trim();
-    onCreate(finalTitle, rawTopic || undefined);
+    onCreate(finalTitle, rawTopic || undefined, shareToTeam);
   };
 
   return (
@@ -117,6 +121,40 @@ export function NewSessionDialog({
               />
             )}
           </div>
+
+          {activeTeamName && (
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Sharing
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShareToTeam(false)}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    !shareToTeam
+                      ? 'border-amber-500 bg-amber-50 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  Personal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShareToTeam(true)}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    shareToTeam
+                      ? 'border-sky-500 bg-sky-50 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  <span className="truncate">Team: {activeTeamName}</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-1">
             <button
