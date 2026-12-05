@@ -40,12 +40,16 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [gistInput, setGistInput] = useState('');
 
-  const buildPayload = async (withFullImages: boolean): Promise<SharedNotePayload> => {
+  const buildPayload = async (
+    withFullImages: boolean,
+    forceImages = false
+  ): Promise<SharedNotePayload> => {
+    const shouldIncludeImages = withFullImages || forceImages || includeImages;
     const entries: SharedNoteEntry[] = [];
     for (const e of session.entries) {
       if (e.type === 'image_note') {
         let imageDataUrl: string | undefined;
-        if ((includeImages || withFullImages) && e.image_path) {
+        if (shouldIncludeImages && e.image_path) {
           try {
             const rawDataUrl = imageCache[e.image_path] || (await getImageBase64(e.image_path));
             if (rawDataUrl) {
@@ -56,6 +60,9 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
           } catch {
             // Skip unreadable image rather than failing the whole share link
           }
+        }
+        if (!shouldIncludeImages && !(e.caption || '').trim()) {
+          continue; // Omit empty photo-only cards when sharing text-only link
         }
         entries.push({
           id: e.id,
@@ -138,7 +145,7 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({
     setCloudUploading(true);
     setCloudError(null);
     try {
-      const payload = await buildPayload(false);
+      const payload = await buildPayload(false, true);
       const url = await uploadSharePayloadToCloud(payload);
       setCloudUrl(url);
     } catch (err) {

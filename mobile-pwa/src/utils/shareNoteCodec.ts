@@ -196,33 +196,31 @@ export async function fetchSharedPayloadFromSource(opts: {
 }
 
 export async function uploadSharePayloadToCloud(payload: SharedNotePayload): Promise<string> {
+  const body = new URLSearchParams({
+    syntax: 'json',
+    expiry_days: '30',
+    content: JSON.stringify(payload),
+  }).toString();
+
   const res = await fetchWithTimeout(
-    'https://jsonblob.com/api/jsonBlob',
+    'https://dpaste.com/api/v2/',
     {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body: JSON.stringify(payload),
+      body,
     },
-    15_000
+    20_000
   );
   if (!res.ok) {
     throw new Error(`Không tải lên được cloud (${res.status}).`);
   }
-  const location = res.headers.get('Location') || res.headers.get('location');
-  const blobId = res.headers.get('X-jsonblob') || res.headers.get('x-jsonblob');
-  const rawUrl = location
-    ? location.startsWith('http')
-      ? location
-      : `https://jsonblob.com${location}`
-    : blobId
-      ? `https://jsonblob.com/api/jsonBlob/${blobId}`
-      : '';
-  if (!rawUrl) {
+  const pasteUrl = (await res.text()).trim();
+  if (!pasteUrl.startsWith('https://dpaste.com/')) {
     throw new Error('Không lấy được URL dữ liệu từ cloud.');
   }
+  const rawUrl = pasteUrl.endsWith('.txt') ? pasteUrl : `${pasteUrl}.txt`;
   return `${PUBLIC_WEB_SHARE_BASE}?src=${encodeURIComponent(rawUrl)}`;
 }
 
