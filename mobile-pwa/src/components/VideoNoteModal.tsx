@@ -21,6 +21,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState('');
   const [caption, setCaption] = useState('');
+  const [captionFocused, setCaptionFocused] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -83,13 +84,13 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-900/40 p-3 pt-[max(1rem,env(safe-area-inset-top))] backdrop-blur-xs sm:items-center sm:p-4"
       onClick={onClose}
     >
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md space-y-3 rounded-t-3xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:rounded-3xl"
+        className="w-full max-w-md space-y-3 rounded-3xl border border-slate-200 bg-white p-4 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 sm:p-5"
       >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -143,9 +144,9 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
 
         {mode === 'file' ? (
           <div className="space-y-2">
-            <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 p-4 text-center transition hover:border-purple-400 dark:border-slate-700 dark:bg-slate-950">
-              <Film className="h-6 w-6 text-purple-600" />
-              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+            <label className="flex cursor-pointer items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 px-3 py-2.5 text-center transition hover:border-purple-400 dark:border-slate-700 dark:bg-slate-950">
+              <Film className="h-5 w-5 shrink-0 text-purple-600" />
+              <span className="truncate text-xs font-semibold text-slate-700 dark:text-slate-200">
                 {selectedFile
                   ? `${selectedFile.name} (${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB)`
                   : `Tap to choose short video (≤ ${MAX_VIDEO_MB} MB)`}
@@ -157,14 +158,6 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
                 className="hidden"
               />
             </label>
-            {previewUrl && (
-              <video
-                src={previewUrl}
-                controls
-                playsInline
-                className="max-h-44 w-full rounded-xl bg-slate-100 object-contain"
-              />
-            )}
           </div>
         ) : (
           <label className="block">
@@ -188,6 +181,13 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
           <textarea
             rows={2}
             value={caption}
+            onFocus={(e) => {
+              setCaptionFocused(true);
+              window.setTimeout(() => {
+                e.currentTarget.scrollIntoView({ block: 'center', behavior: 'smooth' });
+              }, 120);
+            }}
+            onBlur={() => setCaptionFocused(false)}
             onChange={(e) => setCaption(e.target.value)}
             placeholder="Mô tả ngắn cho video..."
             className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -200,7 +200,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-2 pt-1">
+        <div className="flex items-center justify-between gap-2 pt-0.5">
           <VoiceInputButton
             showLangToggle
             label="Nói"
@@ -225,6 +225,15 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
             </button>
           </div>
         </div>
+
+        {mode === 'file' && previewUrl && !captionFocused && (
+          <video
+            src={previewUrl}
+            controls
+            playsInline
+            className="max-h-36 w-full rounded-xl bg-slate-100 object-contain"
+          />
+        )}
       </form>
     </div>
   );
