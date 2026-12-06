@@ -153,10 +153,16 @@ declare global {
 let cachedAccessToken: string | null = null;
 let tokenExpiresAt = 0;
 
+const DEFAULT_WEB_CLIENT_ID =
+  '681528401198-9cg693hs9ojgn8m1i0daj54j5pgmu0bu.apps.googleusercontent.com';
+
 export function getGoogleClientId(): string {
   const stored = localStorage.getItem(CLIENT_ID_STORAGE_KEY)?.trim();
   if (stored) return stored;
-  return (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim() || '';
+  return (
+    (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim() ||
+    DEFAULT_WEB_CLIENT_ID
+  );
 }
 
 export function setGoogleClientId(clientId: string): void {
