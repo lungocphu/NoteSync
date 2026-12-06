@@ -228,6 +228,9 @@ export function App() {
   }, [clearRetryTimer, triggerAutoSync]);
 
   const loadSessions = useCallback(async () => {
+    if (!hasStoredGoogleAuth() && !isSignedIn) {
+      return;
+    }
     const [all, tags] = await Promise.all([
       db.sessions.orderBy('updated_at').reverse().toArray(),
       getAllTags(),
@@ -255,7 +258,18 @@ export function App() {
     setActiveSessionId(chosen.session_id);
     setTitleDraft(chosen.title);
     localStorage.setItem(ACTIVE_SESSION_KEY, chosen.session_id);
-  }, [activeSessionId]);
+  }, [activeSessionId, isSignedIn]);
+
+  // Clear local cached notes whenever user is not authenticated
+  useEffect(() => {
+    if (isSignedIn || hasStoredGoogleAuth()) return;
+    setSessions([]);
+    setActiveSessionId('');
+    setTitleDraft('');
+    localStorage.removeItem(ACTIVE_SESSION_KEY);
+    void db.sessions.clear();
+    void db.images.clear();
+  }, [isSignedIn]);
 
   useEffect(() => {
     void loadSessions().then(() => {
@@ -875,6 +889,72 @@ export function App() {
           setShareRoute({ shareHash: null, gistId: null, srcUrl: null });
         }}
       />
+    );
+  }
+
+  if (!isSignedIn && !hasStoredGoogleAuth()) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 p-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-xl dark:border-slate-800 dark:bg-slate-900">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-600 dark:bg-amber-500/20 dark:text-amber-400">
+            <BookOpen className="h-7 w-7" />
+          </div>
+          <h1 className="text-xl font-bold">NoteSync</h1>
+          <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Sign in with your Google Account to access and sync your notes across devices.
+          </p>
+
+          {syncError && (
+            <div className="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
+              {syncError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={async () => {
+              setSyncError(null);
+              try {
+                await requestGoogleAccessToken(true);
+                setIsSignedIn(true);
+                await loadSessions();
+                void triggerAutoSync();
+              } catch (err) {
+                setSyncError(err instanceof Error ? err.message : 'Google Sign-In failed');
+              }
+            }}
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl bg-amber-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-sm transition hover:bg-amber-400 active:scale-95"
+          >
+            <Cloud className="h-4 w-4" />
+            Sign In with Google
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+          >
+            <Settings className="h-3.5 w-3.5" />
+            OAuth &amp; App Settings
+          </button>
+        </div>
+
+        {showSettings && (
+          <SettingsModal
+            darkMode={darkMode}
+            isSignedIn={isSignedIn}
+            onToggleDarkMode={() => setDarkMode((d) => !d)}
+            onAuthChanged={(signedIn) => {
+              setIsSignedIn(signedIn);
+              if (signedIn) {
+                setSyncError(null);
+                void loadSessions().then(() => triggerAutoSync());
+              }
+            }}
+            onClose={() => setShowSettings(false)}
+          />
+        )}
+      </div>
     );
   }
 
@@ -1694,7 +1774,16 @@ export function App() {
           onToggleDarkMode={() => setDarkMode((d) => !d)}
           onAuthChanged={(signedIn) => {
             setIsSignedIn(signedIn);
-            if (signedIn) setSyncError(null);
+            if (signedIn) {
+              setSyncError(null);
+              void loadSessions().then(() => triggerAutoSync());
+            } else {
+              setSessions([]);
+              setActiveSessionId('');
+              localStorage.removeItem(ACTIVE_SESSION_KEY);
+              void db.sessions.clear();
+              void db.images.clear();
+            }
           }}
           onClose={() => setShowSettings(false)}
         />
