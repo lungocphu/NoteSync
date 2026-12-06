@@ -7,6 +7,7 @@ import type {
   SessionJson,
   TableNoteEntry,
   TextNoteEntry,
+  VideoNoteEntry,
 } from './types';
 
 export const DEFAULT_PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
@@ -431,6 +432,134 @@ export async function updateTableNoteEntry(
   });
 }
 
+export async function replaceImageNote(
+  sessionId: string,
+  entryId: string,
+  blob: Blob,
+  caption?: string
+): Promise<void> {
+  const session = await db.sessions.get(sessionId);
+  if (!session) throw new Error('Session not found');
+  const target = session.entries.find((e) => e.id === entryId && e.type === 'image_note');
+  if (!target || target.type !== 'image_note') throw new Error('Image entry not found');
+
+  const isoNow = formatLocalIsoWithOffset(new Date());
+  const author = getAuthorName();
+  const imgKey = `${sessionId}::${target.image_file}`;
+  const existingImg = await db.images.get(imgKey);
+
+  const imageRecord: LocalImageBlob = {
+    key: imgKey,
+    session_id: sessionId,
+    image_file: target.image_file,
+    blob,
+    sync_status: 'pending',
+    drive_file_id: existingImg?.drive_file_id,
+  };
+
+  const updatedEntries = session.entries.map((e) => {
+    if (e.id !== entryId || e.type !== 'image_note') return e;
+    return {
+      ...e,
+      caption: caption !== undefined ? caption.trim() : e.caption,
+      sync_status: 'pending' as const,
+      ...(author ? { author } : {}),
+      updated_at: isoNow,
+    };
+  });
+
+  await db.transaction('rw', db.sessions, db.images, async () => {
+    await db.images.put(imageRecord);
+    await db.sessions.update(sessionId, {
+      entries: updatedEntries,
+      updated_at: isoNow,
+    });
+  });
+}
+
+export async function addVideoNote(
+  sessionId: string,
+  opts: {
+    blob?: Blob;
+    fileExt?: string;
+    mimeType?: string;
+    videoUrl?: string;
+    caption: string;
+  }
+): Promise<VideoNoteEntry> {
+  const session = await db.sessions.get(sessionId);
+  if (!session) throw new Error('Session not found');
+
+  const id = generateEntryId();
+  const now = new Date();
+  const isoNow = formatLocalIsoWithOffset(now);
+  const author = getAuthorName();
+
+  let video_file: string | undefined;
+  let mime_type = opts.mimeType;
+  if (opts.blob) {
+    const ext = (opts.fileExt || 'mp4').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+    video_file = `${id}_video.${ext}`;
+    if (!mime_type) {
+      mime_type = opts.blob.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4');
+    }
+  }
+  const cleanUrl = opts.videoUrl?.trim() || undefined;
+  if (!video_file && !cleanUrl) {
+    throw new Error('Please choose a video file or enter a video/Photos link');
+  }
+
+  const entry: VideoNoteEntry = {
+    id,
+    timestamp: formatTimeHMS(now),
+    type: 'video_note',
+    ...(video_file ? { video_file } : {}),
+    ...(cleanUrl ? { video_url: cleanUrl } : {}),
+    ...(mime_type ? { mime_type } : {}),
+    caption: opts.caption.trim(),
+    sync_status: 'pending',
+    ...(author ? { author } : {}),
+    updated_at: isoNow,
+  };
+
+  await db.transaction('rw', db.sessions, db.images, async () => {
+    if (opts.blob && video_file) {
+      await db.images.put({
+        key: `${sessionId}::${video_file}`,
+        session_id: sessionId,
+        image_file: video_file,
+        blob: opts.blob,
+        sync_status: 'pending',
+      });
+    }
+    await db.sessions.update(sessionId, {
+      entries: [...session.entries, entry],
+      updated_at: isoNow,
+    });
+  });
+
+  return entry;
+}
+
+export async function reorderSessionEntries(
+  sessionId: string,
+  orderedIds: string[]
+): Promise<void> {
+  const session = await db.sessions.get(sessionId);
+  if (!session) return;
+  const byId = new Map(session.entries.map((e) => [e.id, e]));
+  const reordered = orderedIds
+    .map((id) => byId.get(id))
+    .filter((e): e is NonNullable<typeof e> => Boolean(e));
+  for (const e of session.entries) {
+    if (!orderedIds.includes(e.id)) reordered.push(e);
+  }
+  await db.sessions.update(sessionId, {
+    entries: reordered,
+    updated_at: formatLocalIsoWithOffset(new Date()),
+  });
+}
+
 export async function deleteSessionEntry(sessionId: string, entryId: string): Promise<void> {
   const session = await db.sessions.get(sessionId);
   if (!session) return;
@@ -441,6 +570,8 @@ export async function deleteSessionEntry(sessionId: string, entryId: string): Pr
   await db.transaction('rw', db.sessions, db.images, async () => {
     if (target?.type === 'image_note') {
       await db.images.delete(`${sessionId}::${target.image_file}`);
+    } else if (target?.type === 'video_note' && target.video_file) {
+      await db.images.delete(`${sessionId}::${target.video_file}`);
     }
     await db.sessions.update(sessionId, {
       entries: remaining,

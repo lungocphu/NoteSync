@@ -252,6 +252,9 @@ interface RawSessionEntry {
   timestamp: string;
   type: string;
   image_file?: string | null;
+  video_file?: string | null;
+  video_url?: string | null;
+  mime_type?: string | null;
   caption?: string | null;
   content?: string | null;
   title?: string | null;
@@ -386,7 +389,15 @@ export async function syncDesktopWithGoogleDrive(
       pulled++;
 
       for (const f of remoteFiles) {
-        if (f.name.endsWith('.png') || f.name.endsWith('.jpg') || f.name.endsWith('.jpeg')) {
+        if (
+          f.name.endsWith('.png') ||
+          f.name.endsWith('.jpg') ||
+          f.name.endsWith('.jpeg') ||
+          f.name.endsWith('.mp4') ||
+          f.name.endsWith('.mov') ||
+          f.name.endsWith('.webm') ||
+          f.name.endsWith('.m4v')
+        ) {
           const imgBytes = await downloadFileBytes(token, f.id);
           await invoke('write_session_file_bytes', {
             rootPath: watchFolder,
@@ -411,13 +422,13 @@ export async function syncDesktopWithGoogleDrive(
       });
       pulled++;
 
-      const neededImages = new Set(
-        merged.entries
-          .filter((e) => e.type === 'image_note' && e.image_file)
-          .map((e) => e.image_file as string)
-      );
+      const neededMedia = new Set<string>();
+      for (const e of merged.entries) {
+        if (e.type === 'image_note' && e.image_file) neededMedia.add(e.image_file);
+        if (e.type === 'video_note' && e.video_file) neededMedia.add(e.video_file);
+      }
       for (const f of remoteFiles) {
-        if (neededImages.has(f.name)) {
+        if (neededMedia.has(f.name)) {
           const imgBytes = await downloadFileBytes(token, f.id);
           await invoke('write_session_file_bytes', {
             rootPath: watchFolder,
@@ -464,6 +475,17 @@ export async function syncDesktopWithGoogleDrive(
           bytes: new Uint8Array(bytes),
           folderId: remoteFolderId,
           existingFileId: remoteFileMap.get(entry.image_file),
+        });
+      } else if (entry.type === 'video_note' && entry.video_file && entry.video_path) {
+        const bytes = await invoke<number[]>('read_file_bytes', {
+          filePath: entry.video_path,
+        });
+        await uploadMultipart(token, {
+          name: entry.video_file,
+          mimeType: entry.mime_type || 'video/mp4',
+          bytes: new Uint8Array(bytes),
+          folderId: remoteFolderId,
+          existingFileId: remoteFileMap.get(entry.video_file),
         });
       }
     }

@@ -1,14 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Check,
   Crop,
+  ExternalLink,
   FilePlus2,
   FileSpreadsheet,
+  Film,
   Folder,
+  GripVertical,
   Image as ImageIcon,
   ImagePlus,
   Languages,
+  Link2,
   MessageSquareText,
   PanelLeftOpen,
   PanelRightOpen,
@@ -18,7 +25,9 @@ import {
   Send,
   Share2,
   Trash2,
+  Upload,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
@@ -72,6 +81,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     updateTableNote,
     addImageNote,
     overwriteImageNote,
+    replaceImageNote,
+    addVideoNote,
+    reorderEntries,
     deleteEntry,
     setSessionSharedTeam,
   } = useAppStore();
@@ -101,11 +113,62 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [translatingId, setTranslatingId] = useState<string | null>(null);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceImageInputRef = useRef<HTMLInputElement | null>(null);
+  const [replacingEntry, setReplacingEntry] = useState<{
+    entryId: string;
+    imagePath?: string | null;
+    caption: string;
+  } | null>(null);
+  const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
+  const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
+  const [showVideoModal, setShowVideoModal] = useState(false);
+  const [videoMode, setVideoMode] = useState<'file' | 'link'>('file');
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoLinkInput, setVideoLinkInput] = useState('');
+  const [videoCaption, setVideoCaption] = useState('');
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [savingVideo, setSavingVideo] = useState(false);
+  const [videoUrls, setVideoUrls] = useState<Record<string, string>>({});
 
   const currentPendingBlob = pendingImageBlobs[pendingImageIndex] ?? null;
 
   useEffect(() => {
     setTitleDraft(activeSession?.title || '');
+  }, [activeSession]);
+
+  // Load local video files as object URLs for playback
+  useEffect(() => {
+    if (!activeSession) {
+      setVideoUrls({});
+      return;
+    }
+    let cancelled = false;
+    const created: string[] = [];
+    (async () => {
+      const next: Record<string, string> = {};
+      for (const e of activeSession.entries) {
+        if (e.type === 'video_note' && e.video_path) {
+          try {
+            const bytes = await invoke<number[]>('read_file_bytes', { filePath: e.video_path });
+            const blob = new Blob([new Uint8Array(bytes)], { type: e.mime_type || 'video/mp4' });
+            const url = URL.createObjectURL(blob);
+            created.push(url);
+            next[e.video_path] = url;
+          } catch {
+            // Skip unreadable video
+          }
+        }
+      }
+      if (!cancelled) {
+        setVideoUrls(next);
+      } else {
+        created.forEach((u) => URL.revokeObjectURL(u));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      created.forEach((u) => URL.revokeObjectURL(u));
+    };
   }, [activeSession]);
 
   useEffect(() => {
@@ -523,6 +586,30 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             onChange={handleImageFilePicked}
             className="hidden"
           />
+          <input
+            ref={replaceImageInputRef}
+            type="file"
+            accept="image/*"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file || !activeSession || !replacingEntry) {
+                setReplacingEntry(null);
+                return;
+              }
+              const target = replacingEntry;
+              setReplacingEntry(null);
+              await replaceImageNote(
+                activeSession.session_path,
+                target.entryId,
+                target.imagePath,
+                file,
+                target.caption,
+                imageMaxWidth
+              );
+            }}
+            className="hidden"
+          />
           <button
             type="button"
             onClick={() => imageInputRef.current?.click()}
@@ -531,6 +618,22 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           >
             <ImagePlus className="h-3.5 w-3.5" />
             Image
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setVideoFile(null);
+              setVideoLinkInput('');
+              setVideoCaption('');
+              setVideoError(null);
+              setShowVideoModal(true);
+            }}
+            className="flex shrink-0 items-center gap-1 rounded-lg border border-purple-300 bg-purple-50 px-2 py-1.5 text-[11px] font-semibold text-purple-800 hover:bg-purple-100"
+            title="Add short video from file or Google Photos link"
+          >
+            <Video className="h-3.5 w-3.5" />
+            Video
           </button>
 
           <button
@@ -580,26 +683,79 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             No items yet. Type a quick note, click <strong>Image</strong>, or paste/drop an image.
           </div>
         ) : (
-          activeSession.entries.map((entry) => {
+          activeSession.entries.map((entry, entryIdx) => {
             const imgDataUrl = entry.image_path ? imageCache[entry.image_path] : undefined;
+            const localVideoUrl = entry.video_path ? videoUrls[entry.video_path] : undefined;
+            const handleMoveDesktopEntry = async (delta: -1 | 1) => {
+              const ids = activeSession.entries.map((x) => x.id);
+              const idx = ids.indexOf(entry.id);
+              const nextIdx = idx + delta;
+              if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+              const next = [...ids];
+              const [moved] = next.splice(idx, 1);
+              next.splice(nextIdx, 0, moved);
+              await reorderEntries(activeSession.session_path, next);
+            };
+            const handleDropDesktopEntry = async () => {
+              if (!draggedEntryId || draggedEntryId === entry.id) {
+                setDraggedEntryId(null);
+                setDragOverEntryId(null);
+                return;
+              }
+              const ids = activeSession.entries.map((x) => x.id);
+              const fromIdx = ids.indexOf(draggedEntryId);
+              const toIdx = ids.indexOf(entry.id);
+              setDraggedEntryId(null);
+              setDragOverEntryId(null);
+              if (fromIdx < 0 || toIdx < 0) return;
+              const next = [...ids];
+              const [moved] = next.splice(fromIdx, 1);
+              next.splice(toIdx, 0, moved);
+              await reorderEntries(activeSession.session_path, next);
+            };
+
             return (
               <div
                 key={entry.id}
-                className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs"
+                draggable
+                onDragStart={() => setDraggedEntryId(entry.id)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverEntryId(entry.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverEntryId === entry.id) setDragOverEntryId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleDropDesktopEntry();
+                }}
+                onDragEnd={() => {
+                  setDraggedEntryId(null);
+                  setDragOverEntryId(null);
+                }}
+                className={`overflow-hidden rounded-xl border bg-white shadow-2xs transition ${
+                  dragOverEntryId === entry.id
+                    ? 'border-amber-500 ring-2 ring-amber-400/40'
+                    : 'border-slate-200'
+                }`}
               >
                 <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-3 py-1.5">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-300" />
                     {entry.type === 'image_note' ? (
-                      <ImageIcon className="h-3.5 w-3.5 text-amber-500" />
+                      <ImageIcon className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                    ) : entry.type === 'video_note' ? (
+                      <Video className="h-3.5 w-3.5 shrink-0 text-purple-600" />
                     ) : entry.type === 'table_note' ? (
-                      <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+                      <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
                     ) : (
-                      <MessageSquareText className="h-3.5 w-3.5 text-sky-600" />
+                      <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-sky-600" />
                     )}
                     <span className="font-mono text-xs font-bold text-slate-700">
                       {entry.timestamp}
                     </span>
-                    <span className="font-mono text-[10px] text-slate-400">{entry.id}</span>
+                    <span className="truncate font-mono text-[10px] text-slate-400">{entry.id}</span>
                     {entry.author && (
                       <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
                         {entry.author}
@@ -607,7 +763,47 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-1">
+                    {activeSession.entries.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={entryIdx === 0}
+                          onClick={() => void handleMoveDesktopEntry(-1)}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700 disabled:opacity-25"
+                          title="Move up"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={entryIdx === activeSession.entries.length - 1}
+                          onClick={() => void handleMoveDesktopEntry(1)}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700 disabled:opacity-25"
+                          title="Move down"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </button>
+                      </>
+                    )}
+                    {entry.type === 'image_note' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplacingEntry({
+                            entryId: entry.id,
+                            imagePath: entry.image_path,
+                            caption: entry.caption || '',
+                          });
+                          replaceImageInputRef.current?.click();
+                        }}
+                        className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                        title="Replace with another image (keep position)"
+                      >
+                        <ImagePlus className="h-3 w-3" />
+                        Replace
+                      </button>
+                    )}
                     {entry.type === 'image_note' && imgDataUrl && (
                       <button
                         type="button"
@@ -657,7 +853,57 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                   </div>
                 </div>
 
-                {entry.type === 'image_note' ? (
+                {entry.type === 'video_note' ? (
+                  <div>
+                    {localVideoUrl ? (
+                      <video
+                        src={localVideoUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="max-h-64 w-full bg-slate-100 object-contain"
+                      />
+                    ) : entry.video_url ? (
+                      /\.(mp4|mov|webm|m4v)(\?|$)/i.test(entry.video_url) ? (
+                        <video
+                          src={entry.video_url}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="max-h-64 w-full bg-slate-100 object-contain"
+                        />
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 bg-purple-50/70 px-3 py-2.5">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Video className="h-4 w-4 shrink-0 text-purple-600" />
+                            <span className="truncate text-xs font-medium text-purple-900">
+                              {entry.video_url}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void invoke('open_external_url', { url: entry.video_url })
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-purple-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-purple-700"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open Video
+                          </button>
+                        </div>
+                      )
+                    ) : (
+                      <div className="flex h-24 items-center justify-center bg-slate-100 text-xs text-slate-400">
+                        Loading {entry.video_file || 'video'}...
+                      </div>
+                    )}
+                    {entry.caption && (
+                      <p className="px-3 py-2 text-xs leading-relaxed text-slate-700">
+                        {entry.caption}
+                      </p>
+                    )}
+                  </div>
+                ) : entry.type === 'image_note' ? (
                   <div>
                     {imgDataUrl ? (
                       <button
@@ -938,6 +1184,156 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           getImageBase64={getImageBase64}
           onClose={() => setShowShareModal(false)}
         />
+      )}
+
+      {/* Add Video Note Modal */}
+      {showVideoModal && activeSession && (
+        <div
+          onClick={() => setShowVideoModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setVideoError(null);
+              if (videoMode === 'file' && !videoFile) {
+                setVideoError('Please select a short video file.');
+                return;
+              }
+              if (videoMode === 'link' && !videoLinkInput.trim()) {
+                setVideoError('Please paste a Google Photos or video link.');
+                return;
+              }
+              setSavingVideo(true);
+              try {
+                await addVideoNote(activeSession.session_path, {
+                  videoFile: videoMode === 'file' ? videoFile || undefined : undefined,
+                  videoUrl: videoMode === 'link' ? videoLinkInput.trim() : undefined,
+                  caption: videoCaption,
+                });
+                setShowVideoModal(false);
+              } catch (err) {
+                setVideoError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setSavingVideo(false);
+              }
+            }}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-900 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Video className="h-4 w-4 text-purple-600" />
+                <h3 className="text-sm font-bold">Add Short Video</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVideoModal(false)}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setVideoMode('file');
+                  setVideoError(null);
+                }}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-bold ${
+                  videoMode === 'file'
+                    ? 'border-purple-500 bg-purple-50 text-purple-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                }`}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                From Computer
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setVideoMode('link');
+                  setVideoError(null);
+                }}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-bold ${
+                  videoMode === 'link'
+                    ? 'border-blue-500 bg-blue-50 text-blue-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                }`}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Photos / Link
+              </button>
+            </div>
+
+            {videoMode === 'file' ? (
+              <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-4 text-center hover:border-purple-400">
+                <Film className="h-5 w-5 text-purple-600" />
+                <span className="font-semibold text-slate-700">
+                  {videoFile
+                    ? `${videoFile.name} (${(videoFile.size / (1024 * 1024)).toFixed(1)} MB)`
+                    : 'Choose short video (≤ 50 MB)'}
+                </span>
+                <input
+                  type="file"
+                  accept="video/*"
+                  onChange={(e) => {
+                    setVideoError(null);
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    if (f.size > 50 * 1024 * 1024) {
+                      setVideoError('Video quá lớn (> 50 MB). Hãy chọn video ngắn hơn hoặc dán link Google Photos.');
+                      return;
+                    }
+                    setVideoFile(f);
+                  }}
+                  className="hidden"
+                />
+              </label>
+            ) : (
+              <input
+                type="url"
+                value={videoLinkInput}
+                onChange={(e) => setVideoLinkInput(e.target.value)}
+                placeholder="https://photos.app.goo.gl/... or https://.../video.mp4"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+              />
+            )}
+
+            <textarea
+              rows={2}
+              value={videoCaption}
+              onChange={(e) => setVideoCaption(e.target.value)}
+              placeholder="Caption / ghi chú cho video..."
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
+            />
+
+            {videoError && (
+              <div className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                {videoError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowVideoModal(false)}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingVideo || (videoMode === 'file' ? !videoFile : !videoLinkInput.trim())}
+                className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-bold text-slate-950 disabled:opacity-40"
+              >
+                {savingVideo ? 'Saving...' : 'Add Video'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {/* Lightbox Zoom Modal */}

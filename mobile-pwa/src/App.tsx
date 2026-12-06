@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   Camera,
   Check,
@@ -8,8 +10,10 @@ import {
   ChevronRight,
   Cloud,
   CloudOff,
+  ExternalLink,
   Folder,
   FolderPlus,
+  GripVertical,
   ImagePlus,
   MessageSquarePlus,
   Mic,
@@ -25,6 +29,7 @@ import {
   Tag,
   Trash2,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import {
@@ -32,6 +37,7 @@ import {
   addImageNote,
   addTableNote,
   addTextNote,
+  addVideoNote,
   createNewSession,
   db,
   deleteSession,
@@ -39,6 +45,8 @@ import {
   getActiveTeamLabel,
   getAllTags,
   removeCustomTag,
+  reorderSessionEntries,
+  replaceImageNote,
   setSessionSharedTeam,
   togglePinSession,
   updateEntryContent,
@@ -54,6 +62,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { SharedNoteViewer } from './components/SharedNoteViewer';
 import { ShareNoteModal } from './components/ShareNoteModal';
 import { TableNoteModal } from './components/TableNoteModal';
+import { VideoNoteModal } from './components/VideoNoteModal';
 import { VoiceInputButton } from './components/VoiceInputButton';
 import { AutoGrowCell } from './components/AutoGrowCell';
 import { dictateSpeech, getSavedVoiceLang } from './services/voiceInput';
@@ -106,6 +115,10 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showNewSessionDialog, setShowNewSessionDialog] = useState(false);
+  const [showVideoModal, setShowVideoModal] = useState(false);
+  const [replacingEntryId, setReplacingEntryId] = useState<string | null>(null);
+  const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
+  const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
   const [shareRoute, setShareRoute] = useState<{
     shareHash: string | null;
     gistId: string | null;
@@ -145,6 +158,7 @@ export function App() {
 
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceImageInputRef = useRef<HTMLInputElement | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef<number>(0);
@@ -692,6 +706,102 @@ export function App() {
 
   const handleCancelSync = () => {
     syncAbortRef.current?.abort();
+  };
+
+  const handleReplaceImageFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeSession || !replacingEntryId) {
+      setReplacingEntryId(null);
+      return;
+    }
+    const targetId = replacingEntryId;
+    setReplacingEntryId(null);
+    try {
+      const savedMax = Number(localStorage.getItem('linelog_annotator_max_width') || '1600');
+      const maxWidth = Number.isFinite(savedMax) && savedMax >= 0 ? savedMax : 1600;
+      const resizedBlob = await new Promise<Blob>((resolve) => {
+        if (maxWidth === 0) {
+          resolve(file);
+          return;
+        }
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(file);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          canvas.toBlob((b) => resolve(b || file), 'image/png');
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve(file);
+        };
+        img.src = url;
+      });
+      await replaceImageNote(activeSession.session_id, targetId, resizedBlob);
+      await loadSessions();
+      void triggerAutoSync(activeSession.session_id);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Failed to replace image');
+    }
+  };
+
+  const handleMoveEntry = async (entryId: string, delta: -1 | 1) => {
+    if (!activeSession) return;
+    const ids = activeSession.entries.map((e) => e.id);
+    const idx = ids.indexOf(entryId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+    const next = [...ids];
+    const [moved] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, moved);
+    await reorderSessionEntries(activeSession.session_id, next);
+    await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
+  };
+
+  const handleDropEntry = async (targetEntryId: string) => {
+    if (!activeSession || !draggedEntryId || draggedEntryId === targetEntryId) {
+      setDraggedEntryId(null);
+      setDragOverEntryId(null);
+      return;
+    }
+    const ids = activeSession.entries.map((e) => e.id);
+    const fromIdx = ids.indexOf(draggedEntryId);
+    const toIdx = ids.indexOf(targetEntryId);
+    setDraggedEntryId(null);
+    setDragOverEntryId(null);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const next = [...ids];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    await reorderSessionEntries(activeSession.session_id, next);
+    await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
+  };
+
+  const handleSaveVideoNote = async (opts: {
+    blob?: Blob;
+    fileExt?: string;
+    mimeType?: string;
+    videoUrl?: string;
+    caption: string;
+  }) => {
+    if (!activeSession) return;
+    await addVideoNote(activeSession.session_id, opts);
+    await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const renderNotesSidebarBody = (showCloseButton: boolean) => (
@@ -1358,18 +1468,40 @@ export function App() {
           </div>
         ) : (
           <div className="space-y-3">
-            {activeSession.entries.map((entry) => {
+            {activeSession.entries.map((entry, entryIdx) => {
               return (
                 <article
                   key={entry.id}
-                  className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900"
+                  draggable
+                  onDragStart={() => setDraggedEntryId(entry.id)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverEntryId(entry.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverEntryId === entry.id) setDragOverEntryId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    void handleDropEntry(entry.id);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedEntryId(null);
+                    setDragOverEntryId(null);
+                  }}
+                  className={`overflow-hidden rounded-2xl border bg-white shadow-sm transition dark:bg-slate-900 ${
+                    dragOverEntryId === entry.id
+                      ? 'border-amber-500 ring-2 ring-amber-400/40'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
                 >
-                  <div className="flex items-center justify-between border-b border-slate-100 px-3.5 py-2 dark:border-slate-800/80">
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 dark:border-slate-800/80">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-300 dark:text-slate-600" />
                       <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
                         {entry.timestamp}
                       </span>
-                      <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                      <span className="truncate rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                         {entry.id}
                       </span>
                       {entry.author && (
@@ -1378,7 +1510,7 @@ export function App() {
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-0.5">
                       <span
                         className={`mr-1 text-[11px] font-semibold ${
                           entry.sync_status === 'synced'
@@ -1388,7 +1520,42 @@ export function App() {
                       >
                         {entry.sync_status === 'synced' ? 'Synced' : 'Pending'}
                       </span>
-                      {entry.type !== 'table_note' && (
+                      {activeSession.entries.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={entryIdx === 0}
+                            onClick={() => void handleMoveEntry(entry.id, -1)}
+                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-slate-800"
+                            title="Move up"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={entryIdx === activeSession.entries.length - 1}
+                            onClick={() => void handleMoveEntry(entry.id, 1)}
+                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-slate-800"
+                            title="Move down"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                      {entry.type === 'image_note' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReplacingEntryId(entry.id);
+                            replaceImageInputRef.current?.click();
+                          }}
+                          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800"
+                          title="Replace image (keep position)"
+                        >
+                          <ImagePlus className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {entry.type !== 'table_note' && entry.type !== 'video_note' && (
                         <button
                           type="button"
                           onClick={() => startEditEntry(entry)}
@@ -1409,7 +1576,56 @@ export function App() {
                     </div>
                   </div>
 
-                  {entry.type === 'image_note' ? (
+                  {entry.type === 'video_note' ? (
+                    <div>
+                      {entry.video_file && imageUrls[entry.video_file] ? (
+                        <video
+                          src={imageUrls[entry.video_file]}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="max-h-80 w-full bg-slate-100 object-contain dark:bg-slate-950"
+                        />
+                      ) : entry.video_url ? (
+                        /\.(mp4|mov|webm|m4v)(\?|$)/i.test(entry.video_url) ? (
+                          <video
+                            src={entry.video_url}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="max-h-80 w-full bg-slate-100 object-contain dark:bg-slate-950"
+                          />
+                        ) : (
+                          <div className="flex items-center justify-between gap-2 bg-purple-50/70 px-3.5 py-3 dark:bg-purple-500/10">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Video className="h-4 w-4 shrink-0 text-purple-600 dark:text-purple-400" />
+                              <span className="truncate text-xs font-medium text-purple-900 dark:text-purple-200">
+                                {entry.video_url}
+                              </span>
+                            </div>
+                            <a
+                              href={entry.video_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-purple-600 px-2.5 py-1.5 text-[11px] font-bold text-white"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Open
+                            </a>
+                          </div>
+                        )
+                      ) : (
+                        <div className="flex h-28 items-center justify-center bg-slate-100 text-xs text-slate-500 dark:bg-slate-950">
+                          Loading {entry.video_file || 'video'}...
+                        </div>
+                      )}
+                      {entry.caption && (
+                        <p className="whitespace-pre-wrap px-3.5 py-2.5 text-sm leading-relaxed text-slate-700 dark:text-slate-200">
+                          {entry.caption}
+                        </p>
+                      )}
+                    </div>
+                  ) : entry.type === 'image_note' ? (
                     <div>
                       {imageUrls[entry.image_file] ? (
                         <button
@@ -1530,7 +1746,7 @@ export function App() {
       {/* Bottom Thumb-Friendly Action Bar */}
       <footer className="shrink-0 border-t border-slate-200 bg-white px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] dark:border-slate-800 dark:bg-slate-900 sm:py-1.5">
         <div className="mx-auto max-w-2xl">
-          <div className="grid grid-cols-5 gap-1.5">
+          <div className="grid grid-cols-6 gap-1">
             <input
               ref={cameraInputRef}
               type="file"
@@ -1547,10 +1763,17 @@ export function App() {
               onChange={handlePhotoSelected}
               className="hidden"
             />
+            <input
+              ref={replaceImageInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleReplaceImageFileSelected}
+              className="hidden"
+            />
             <button
               type="button"
               onClick={() => cameraInputRef.current?.click()}
-              className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-amber-500 py-2.5 text-[11px] font-extrabold text-slate-950 shadow-md shadow-amber-500/20 active:scale-[0.98]"
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-amber-500 py-2.5 text-[10px] font-extrabold text-slate-950 shadow-md shadow-amber-500/20 active:scale-[0.98]"
             >
               <Camera className="h-4 w-4" />
               Camera
@@ -1559,7 +1782,7 @@ export function App() {
             <button
               type="button"
               onClick={() => galleryInputRef.current?.click()}
-              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-amber-500/40 bg-amber-500/15 py-2.5 text-[11px] font-bold text-amber-700 active:scale-[0.98] dark:text-amber-400"
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-amber-500/40 bg-amber-500/15 py-2.5 text-[10px] font-bold text-amber-700 active:scale-[0.98] dark:text-amber-400"
             >
               <ImagePlus className="h-4 w-4" />
               Image
@@ -1567,8 +1790,17 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => setShowVideoModal(true)}
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-purple-500/40 bg-purple-500/15 py-2.5 text-[10px] font-bold text-purple-700 active:scale-[0.98] dark:text-purple-300"
+            >
+              <Video className="h-4 w-4" />
+              Video
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowTableModal(true)}
-              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-emerald-500/40 bg-emerald-500/15 py-2.5 text-[11px] font-bold text-emerald-700 active:scale-[0.98] dark:text-emerald-400"
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-emerald-500/40 bg-emerald-500/15 py-2.5 text-[10px] font-bold text-emerald-700 active:scale-[0.98] dark:text-emerald-400"
             >
               <Table2 className="h-4 w-4" />
               Table
@@ -1578,7 +1810,7 @@ export function App() {
               type="button"
               onClick={handleStartVoiceNote}
               disabled={voiceListening}
-              className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-blue-600 py-2.5 text-[11px] font-extrabold text-white shadow-md shadow-blue-600/20 active:scale-[0.98] disabled:opacity-60"
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl bg-blue-600 py-2.5 text-[10px] font-extrabold text-white shadow-md shadow-blue-600/20 active:scale-[0.98] disabled:opacity-60"
             >
               <Mic className={`h-4 w-4 ${voiceListening ? 'animate-pulse' : ''}`} />
               {voiceListening ? 'Listening' : 'Voice'}
@@ -1587,7 +1819,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowTextComposer(true)}
-              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-slate-300 bg-slate-100 py-2.5 text-[11px] font-bold text-slate-800 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-slate-300 bg-slate-100 py-2.5 text-[10px] font-bold text-slate-800 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
             >
               <MessageSquarePlus className="h-4 w-4" />
               Text
@@ -1765,6 +1997,14 @@ export function App() {
         onClose={() => setShowNewSessionDialog(false)}
         onCreate={handleCreateSession}
       />
+
+      {/* Video Note Modal */}
+      {showVideoModal && (
+        <VideoNoteModal
+          onClose={() => setShowVideoModal(false)}
+          onSave={handleSaveVideoNote}
+        />
+      )}
 
       {/* Settings Modal */}
       {showSettings && (

@@ -145,6 +145,23 @@ interface AppState {
     pngBytes: Uint8Array,
     caption: string
   ) => Promise<void>;
+  replaceImageNote: (
+    sessionPath: string,
+    entryId: string,
+    imagePath: string | null | undefined,
+    imageBlob: Blob,
+    caption: string,
+    maxWidth?: number
+  ) => Promise<void>;
+  addVideoNote: (
+    sessionPath: string,
+    opts: {
+      videoFile?: File;
+      videoUrl?: string;
+      caption: string;
+    }
+  ) => Promise<void>;
+  reorderEntries: (sessionPath: string, orderedIds: string[]) => Promise<void>;
   deleteEntry: (sessionPath: string, entryId: string) => Promise<void>;
   deleteNoteSession: (sessionPath: string) => Promise<void>;
   getImageBase64: (imagePath: string) => Promise<string | null>;
@@ -382,6 +399,54 @@ export const useAppStore = create<AppState>((set, get) => ({
         return { imageCache: nextCache };
       });
     }
+    await get().refreshSessions();
+  },
+
+  replaceImageNote: async (
+    sessionPath,
+    entryId,
+    imagePath,
+    imageBlob,
+    caption,
+    maxWidth = 1600
+  ) => {
+    const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
+    await get().overwriteImageNote(sessionPath, entryId, imagePath, pngBytes, caption);
+  },
+
+  addVideoNote: async (sessionPath, opts) => {
+    const now = new Date();
+    const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+    let videoBytes: number[] | null = null;
+    let fileExt: string | null = null;
+    let mimeType: string | null = null;
+    if (opts.videoFile) {
+      const buf = await opts.videoFile.arrayBuffer();
+      videoBytes = Array.from(new Uint8Array(buf));
+      const dotIdx = opts.videoFile.name.lastIndexOf('.');
+      fileExt = dotIdx >= 0 ? opts.videoFile.name.slice(dotIdx + 1) : 'mp4';
+      mimeType = opts.videoFile.type || 'video/mp4';
+    }
+    await invoke('add_video_entry_desktop', {
+      sessionPath,
+      videoBytes,
+      fileExt,
+      videoUrl: opts.videoUrl?.trim() || null,
+      mimeType,
+      caption: opts.caption.trim(),
+      timestampHms: hms,
+      isoNow: formatLocalIso(now),
+      author: getDesktopAuthorName() || null,
+    });
+    await get().refreshSessions();
+  },
+
+  reorderEntries: async (sessionPath, orderedIds) => {
+    await invoke('reorder_entries_desktop', {
+      sessionPath,
+      entryIds: orderedIds,
+      isoNow: formatLocalIso(new Date()),
+    });
     await get().refreshSessions();
   },
 

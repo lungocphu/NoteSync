@@ -15,9 +15,13 @@ export interface SessionSummary {
 export interface ResolvedEntry {
   id: string;
   timestamp: string;
-  type: 'image_note' | 'text_note' | 'table_note' | string;
+  type: 'image_note' | 'text_note' | 'table_note' | 'video_note' | string;
   image_file?: string | null;
   image_path?: string | null;
+  video_file?: string | null;
+  video_path?: string | null;
+  video_url?: string | null;
+  mime_type?: string | null;
   caption?: string | null;
   content?: string | null;
   title?: string | null;

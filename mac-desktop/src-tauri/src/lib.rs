@@ -18,6 +18,12 @@ pub struct SessionEntry {
     pub entry_type: String,
     #[serde(default)]
     pub image_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
     #[serde(default)]
@@ -76,6 +82,10 @@ pub struct ResolvedEntry {
     pub entry_type: String,
     pub image_file: Option<String>,
     pub image_path: Option<String>,
+    pub video_file: Option<String>,
+    pub video_path: Option<String>,
+    pub video_url: Option<String>,
+    pub mime_type: Option<String>,
     pub caption: Option<String>,
     pub content: Option<String>,
     pub title: Option<String>,
@@ -405,12 +415,20 @@ fn load_session_detail(session_path: String) -> Result<SessionDetail, String> {
                 .image_file
                 .as_ref()
                 .map(|file_name| dir.join(file_name).to_string_lossy().to_string());
+            let video_path = entry
+                .video_file
+                .as_ref()
+                .map(|file_name| dir.join(file_name).to_string_lossy().to_string());
             ResolvedEntry {
                 id: entry.id,
                 timestamp: entry.timestamp,
                 entry_type: entry.entry_type,
                 image_file: entry.image_file,
                 image_path,
+                video_file: entry.video_file,
+                video_path,
+                video_url: entry.video_url,
+                mime_type: entry.mime_type,
                 caption: entry.caption,
                 content: entry.content,
                 title: entry.title,
@@ -531,6 +549,9 @@ fn add_text_entry_desktop(
         timestamp: timestamp_hms,
         entry_type: "text_note".to_string(),
         image_file: None,
+        video_file: None,
+        video_url: None,
+        mime_type: None,
         caption: None,
         content: Some(content),
         title: None,
@@ -565,6 +586,9 @@ fn add_table_entry_desktop(
         timestamp: timestamp_hms,
         entry_type: "table_note".to_string(),
         image_file: None,
+        video_file: None,
+        video_url: None,
+        mime_type: None,
         caption: None,
         content: None,
         title: Some(title),
@@ -636,6 +660,9 @@ fn add_image_entry_desktop(
         timestamp: timestamp_hms,
         entry_type: "image_note".to_string(),
         image_file: Some(image_file),
+        video_file: None,
+        video_url: None,
+        mime_type: None,
         caption: Some(caption),
         content: None,
         title: None,
@@ -690,6 +717,99 @@ fn overwrite_image_entry_desktop(
 }
 
 #[tauri::command]
+fn add_video_entry_desktop(
+    session_path: String,
+    video_bytes: Option<Vec<u8>>,
+    file_ext: Option<String>,
+    video_url: Option<String>,
+    mime_type: Option<String>,
+    caption: String,
+    timestamp_hms: String,
+    iso_now: String,
+    author: Option<String>,
+) -> Result<Option<String>, String> {
+    let dir = Path::new(&session_path);
+    let mut parsed = read_session_file(dir)?;
+    let next_id = generate_entry_id();
+    let clean_author = author.and_then(|a| {
+        let t = a.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    let clean_url = video_url.and_then(|u| {
+        let t = u.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+
+    let mut saved_video_file: Option<String> = None;
+    let mut saved_path: Option<String> = None;
+    if let Some(bytes) = video_bytes {
+        let ext: String = file_ext
+            .unwrap_or_else(|| "mp4".to_string())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        let final_ext = if ext.is_empty() { "mp4".to_string() } else { ext };
+        let vf = format!("{next_id}_video.{final_ext}");
+        let dest = dir.join(&vf);
+        fs::write(&dest, &bytes).map_err(|e| format!("Failed to save video {vf}: {e}"))?;
+        saved_path = Some(dest.to_string_lossy().to_string());
+        saved_video_file = Some(vf);
+    }
+
+    if saved_video_file.is_none() && clean_url.is_none() {
+        return Err("Video file or video URL is required".to_string());
+    }
+
+    parsed.entries.push(SessionEntry {
+        id: next_id,
+        timestamp: timestamp_hms,
+        entry_type: "video_note".to_string(),
+        image_file: None,
+        video_file: saved_video_file,
+        video_url: clean_url,
+        mime_type,
+        caption: Some(caption),
+        content: None,
+        title: None,
+        rows: None,
+        sync_status: Some("synced".to_string()),
+        author: clean_author,
+        updated_at: Some(iso_now.clone()),
+    });
+    parsed.updated_at = iso_now;
+    write_session_file(dir, &parsed)?;
+    Ok(saved_path)
+}
+
+#[tauri::command]
+fn reorder_entries_desktop(
+    session_path: String,
+    entry_ids: Vec<String>,
+    iso_now: String,
+) -> Result<(), String> {
+    let dir = Path::new(&session_path);
+    let mut parsed = read_session_file(dir)?;
+    let mut by_id: std::collections::HashMap<String, SessionEntry> = parsed
+        .entries
+        .drain(..)
+        .map(|e| (e.id.clone(), e))
+        .collect();
+    let mut reordered = Vec::with_capacity(by_id.len());
+    for id in entry_ids {
+        if let Some(entry) = by_id.remove(&id) {
+            reordered.push(entry);
+        }
+    }
+    for (_, remaining) in by_id {
+        reordered.push(remaining);
+    }
+    parsed.entries = reordered;
+    parsed.updated_at = iso_now;
+    write_session_file(dir, &parsed)
+}
+
+#[tauri::command]
 fn delete_entry_desktop(
     session_path: String,
     entry_id: String,
@@ -697,11 +817,16 @@ fn delete_entry_desktop(
 ) -> Result<(), String> {
     let dir = Path::new(&session_path);
     let mut parsed = read_session_file(dir)?;
-    let removed_images: Vec<String> = parsed
+    let removed_files: Vec<String> = parsed
         .entries
         .iter()
         .filter(|e| e.id == entry_id)
-        .filter_map(|e| e.image_file.clone())
+        .flat_map(|e| {
+            e.image_file
+                .clone()
+                .into_iter()
+                .chain(e.video_file.clone().into_iter())
+        })
         .collect();
     parsed.entries.retain(|e| e.id != entry_id);
     if !parsed.deleted_ids.contains(&entry_id) {
@@ -710,13 +835,13 @@ fn delete_entry_desktop(
     parsed.updated_at = iso_now;
     write_session_file(dir, &parsed)?;
 
-    for img in removed_images {
-        let still_referenced = parsed
-            .entries
-            .iter()
-            .any(|e| e.image_file.as_deref() == Some(img.as_str()));
+    for f in removed_files {
+        let still_referenced = parsed.entries.iter().any(|e| {
+            e.image_file.as_deref() == Some(f.as_str())
+                || e.video_file.as_deref() == Some(f.as_str())
+        });
         if !still_referenced {
-            let _ = fs::remove_file(dir.join(&img));
+            let _ = fs::remove_file(dir.join(&f));
         }
     }
     Ok(())
@@ -1011,6 +1136,8 @@ pub fn run() {
             update_table_entry_desktop,
             add_image_entry_desktop,
             overwrite_image_entry_desktop,
+            add_video_entry_desktop,
+            reorder_entries_desktop,
             delete_entry_desktop,
             delete_note_session,
             read_image_base64,

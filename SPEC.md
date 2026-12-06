@@ -1,21 +1,22 @@
 # NoteSync — Đặc tả Kỹ thuật & Kiến trúc Hệ thống (SPEC.md)
 
-> **Phiên bản tài liệu:** Cập nhật theo trạng thái hiện tại (2026-12-05)  
-> **Mục tiêu:** Mô tả đầy đủ kiến trúc, mô hình dữ liệu, tính năng, và lộ trình từng giai đoạn để có thể xây dựng lại toàn bộ hệ thống **NoteSync** từ đầu hoặc mở rộng tiếp.
+> **Phiên bản tài liệu:** Cập nhật theo trạng thái hiện tại (2026-12-06)  
+> **Mục tiêu:** Mô tả đầy đủ kiến trúc, mô hình dữ liệu, tính năng, và quy trình đóng gói hệ thống **NoteSync** (cá nhân đa thiết bị & nhóm 5 người dùng chung Google Drive).
 
 ---
 
 ## 1. Tổng quan Hệ thống (System Overview)
 
-**NoteSync** là hệ thống ghi chú đa thiết bị theo mô hình **Offline-First**, tối ưu cho ghi chú hiện trường (ảnh chụp, chú thích bút cảm ứng Apple Pencil / S Pen, giọng nói, bảng biểu) trên **iPad / Android / Web PWA** và biên tập báo cáo trình chiếu trên **macOS / Windows Desktop**, đồng bộ 2 chiều qua thư mục `/NoteSync/` trên **Google Drive**.
+**NoteSync** là hệ thống ghi chú đa thiết bị theo mô hình **Offline-First**, hỗ trợ cả **cá nhân đa thiết bị** (trên 1 Gmail) và **nhóm 5 người** (nhật ký lab / test mẫu R&D qua thư mục chia sẻ Google Drive), đồng bộ 2 chiều qua thư mục `/NoteSync/` (Personal) hoặc thư mục Team dùng chung trên **Google Drive**.
 
-### Kiến trúc 2 ứng dụng chính
-1. **`mobile-pwa/`** — Ứng dụng di động & tablet (React 19 + Vite + Tailwind CSS v4 + Dexie/IndexedDB + Capacitor 8):
-   - Chạy dưới dạng **iOS App** (`com.notesync.mobile` trên iPad mini), **Android APK** (`com.notesync.mobile` trên Samsung S26 Ultra), và **Web PWA**.
-   - Lưu trữ cục bộ hoàn toàn bằng **IndexedDB** (`Dexie`), tự động đồng bộ nền lên Google Drive khi có internet và chỉ giữ trạng thái `Pending` khi mất mạng hoặc mạng rất yếu.
+### Kiến trúc 2 ứng dụng chính & Web Public
+1. **`mobile-pwa/`** — Ứng dụng di động, tablet & Web PWA (React 19 + Vite + Tailwind CSS v4 + Dexie/IndexedDB + Capacitor 8):
+   - Chạy dưới dạng **iOS App** (`com.notesync.mobile` trên iPad mini), **Android APK** (`com.notesync.mobile` trên Samsung S26 Ultra), và **Web PWA** tại `https://lungocphu.github.io/NoteSync/` (auto-deploy qua `.github/workflows/deploy-pages.yml`).
+   - Lưu trữ cục bộ bằng **IndexedDB** (`Dexie`), tự động đồng bộ nền lên Google Drive khi có internet và giữ trạng thái `Pending` khi mất mạng hoặc mạng rất yếu.
+   - Trên Web/khi chưa đăng nhập: khóa dữ liệu workspace sau cổng **Sign In with Google** và tự xóa cache IndexedDB khi chưa đăng nhập/đăng xuất; vẫn cho phép mở link **Share Read-only** công khai.
 2. **`mac-desktop/`** — Ứng dụng Desktop (Tauri v2 Rust + React 19 + Zustand + TipTap + `pptxgenjs` + `docx` + `xlsx`):
-   - Đóng gói thành `/Applications/NoteSync.app` trên macOS (bundle id: `com.linelog.desktop`).
-   - Quản lý thư mục ghi chú cục bộ (tự theo dõi thay đổi bằng Rust `notify` watcher), đồng bộ 2 chiều với Google Drive, dịch nhanh `VI → EN`, cắt/sửa ảnh, và tích hợp trình soạn thảo **Free-Canvas Slide Report** xuất trực tiếp sang `.pptx`, PDF, hoặc Google Slides.
+   - Đóng gói cho **macOS** (`/Applications/NoteSync.app`, bundle id: `com.linelog.desktop`) và **Windows** (`NoteSync-Windows-Setup.exe`, NSIS x64 qua `cargo-xwin` + `makensis`).
+   - Quản lý thư mục ghi chú cục bộ (tự theo dõi thay đổi bằng Rust `notify` watcher), đồng bộ 2 chiều với Google Drive, dịch nhanh `VI → EN`, cắt/sửa ảnh, và tích hợp trình soạn thảo **Free-Canvas Slide Report** xuất trực tiếp sang `.pptx`, PDF, `.docx`, hoặc Google Slides/Docs.
 
 ---
 
@@ -29,36 +30,35 @@
 
 ## 3. Mô hình Dữ liệu & Cấu trúc Lưu trữ (Data Model & Storage)
 
-Mỗi **Note Session** là một thư mục theo định dạng `YYYY-MM-DD_HHMM_<slug>/` chứa file `session.json` và các ảnh đính kèm `entry_XX_annot.png`.
+Mỗi **Note Session** là một thư mục theo định dạng `YYYY-MM-DD_HHMM_<slug>/` chứa file `session.json` (ghi atomic qua `session.json.tmp` → `rename` phía Rust) và các ảnh đính kèm `<entry_id>_annot.png`.
 
-### 3.1. `SessionJson` & `SessionEntry`
+### 3.1. `SessionJson` & `SessionEntry` (tương thích ngược `entry_NN` cũ)
 ```ts
 type SyncStatus = 'pending' | 'synced';
 
-interface ImageNoteEntry {
-  id: string;           // vd: "entry_01"
+interface EntryBase {
+  id: string;           // "entry_<timestamp_ms>_<4_ký_tự>" (vẫn đọc được "entry_01" cũ)
   timestamp: string;    // "HH:mm:ss"
-  type: 'image_note';
-  image_file: string;   // vd: "entry_01_annot.png"
-  caption: string;
   sync_status: SyncStatus;
+  author?: string;      // Tên thành viên ghi chú
+  updated_at?: string;  // ISO 8601 kèm offset (+07:00) để merge xung đột
 }
 
-interface TextNoteEntry {
-  id: string;
-  timestamp: string;
+interface ImageNoteEntry extends EntryBase {
+  type: 'image_note';
+  image_file: string;   // vd: "entry_1733380000000_a1b2_annot.png"
+  caption: string;
+}
+
+interface TextNoteEntry extends EntryBase {
   type: 'text_note';
   content: string;
-  sync_status: SyncStatus;
 }
 
-interface TableNoteEntry {
-  id: string;
-  timestamp: string;
+interface TableNoteEntry extends EntryBase {
   type: 'table_note';
   title: string;
   rows: string[][];
-  sync_status: SyncStatus;
 }
 
 interface SessionJson {
@@ -69,12 +69,19 @@ interface SessionJson {
   tags?: string[];
   topic?: string;       // Category
   pinned?: boolean;
+  shared_team?: string; // Tên Team nếu note được chia sẻ lên Team Folder
+  deleted_ids?: string[]; // Tombstone: danh sách entry ID đã xóa để không bị sống lại khi pull
   entries: (ImageNoteEntry | TextNoteEntry | TableNoteEntry)[];
 }
 ```
 
-### 3.2. `SlideDeck` (trình soạn thảo báo cáo trên Desktop)
-Lưu tự động vào `localStorage` (`notesync_slide_deck_v1`):
+### 3.2. Cơ chế Sync & Merge 2 chiều (Personal & Team)
+- **OAuth Scope:** Dùng `https://www.googleapis.com/auth/drive` (Google Cloud Console đặt **In production** cho nhóm nội bộ 5 người `@gmail.com`).
+- **Gộp entry theo `id`:** Cả bước Push (trước khi PATCH `session.json`) và Pull đều tải `session.json` remote và chạy `mergeSessionJson` / `mergeDesktopSessionJson`: hợp nhất `deleted_ids`, gộp entry theo `id` (ưu tiên `entry.updated_at` hoặc `pending` cục bộ), không ghi đè mất entry khi 2 thiết bị sửa offline.
+- **Tách biệt Personal & Team:** Khi ở chế độ Team, chỉ những note có `shared_team` mới được đẩy lên Team Folder; note cá nhân cũ không bị đẩy nhầm lên thư mục nhóm trừ khi người dùng chủ động bật **Share to `<Team>`**.
+
+### 3.3. `SlideDeck` (trình soạn thảo báo cáo trên Desktop)
+Lưu tự động vào `<watchFolder>/_reports/current.deck.json` (có `localStorage` `notesync_slide_deck_v2` làm fallback) và đồng bộ 2 chiều lên thư mục `_reports/current.deck.json` trên Google Drive:
 ```ts
 type SlideLayout = 'title' | 'content' | 'two_column' | 'media_caption' | 'table' | 'blank';
 type SlideAspect = '16:9' | '4:3';
@@ -97,58 +104,49 @@ interface SlideElement {
 ### 4.1. Phân hệ `mobile-pwa/`
 | Thành phần / File | Chức năng chính |
 |---|---|
-| `src/main.tsx` | Chỉ đăng ký PWA Service Worker (`registerSW`) trên trình duyệt Web; **tắt Service Worker và xóa cache/SW cũ** khi chạy trên Capacitor native (`Capacitor.isNativePlatform()`) để tránh giữ bản cũ sau khi cài đè. |
-| `src/db.ts` | Database IndexedDB (`Dexie`): bảng `sessions`, `images` (`LocalImageBlob`), `tags`. Quản lý tạo/sửa/xóa note, sinh ID `entry_XX`, đánh dấu `sync_status: 'pending'`. |
-| `src/services/driveSync.ts` | OAuth2 PKCE cho Native (`@capacitor/browser` + deep link `appUrlOpen`) và Google Identity Services cho Web. Tự động phân biệt `VITE_GOOGLE_IOS_CLIENT_ID` (iOS), `VITE_GOOGLE_ANDROID_CLIENT_ID` (Android), `VITE_GOOGLE_CLIENT_ID` (Web). Kiểm tra mạng qua `isVeryWeakConnection()` + `probeNetworkConnectivity()` (timeout `4000ms`), upload các entry pending rồi pull cập nhật từ `/NoteSync/`. |
-| `src/services/voiceInput.ts` | Chuyển giọng nói thành văn bản (Web Speech API) hỗ trợ chuyển ngôn ngữ nhanh. |
-| `src/components/AnnotatorModal.tsx` | Modal thêm ảnh với hàng đợi nhiều ảnh (`1 / N`), nút **Save & Next** và **Save All (N)**, chọn kích thước xuất (`800px`, `1200px`, `1600px`, `Orig`). **Mặc định `drawingMode = false`** (không bật công cụ vẽ, chỉ ưu tiên nhập chữ/giọng nói và pinch-to-zoom); chỉ kích hoạt thanh công cụ vẽ (`Pen`, `Arrow`, `Rect`, `Text`, màu, nét bút, `Stylus Only`, `Undo`, `Clear`) khi bấm nút **Draw**. |
-| `src/components/TableNoteModal.tsx` | Tạo bảng mới, nhập dữ liệu từ Excel/CSV (`.xlsx`), hoặc dán ô từ Google Sheets / Excel. |
-| `src/components/SettingsModal.tsx` | Hiển thị nền tảng & phiên bản, thẻ trạng thái Google Drive (`Sign In` / `Reconnect` / `Disconnect`), chọn **Default Image Size**, chuyển Light/Dark mode, và cấu hình OAuth Client ID theo đúng nền tảng (ẩn Web Client ID vào mục mở rộng khi chạy native). |
-| `src/components/ShareNoteModal.tsx` & `SharedNoteViewer.tsx` | Mã hóa/chia sẻ nhanh nội dung note và xem note được chia sẻ. |
-| `src/App.tsx` | Timeline ghi chú, lọc theo Category/Tag/Pin/Search, ngăn kéo danh sách Note, Empty Note với 4 nút nhanh (`Camera`, `Add Images` hỗ trợ `multiple`, `Text Note`, `Sync Drive`), Lightbox xem ảnh toàn màn hình, và **cơ chế Auto-Sync (`triggerAutoSync`)** tự chạy khi mở app, quay lại foreground, có mạng lại, và ngay sau mọi thao tác dữ liệu (hàng đợi `pendingAutoSyncRef` khi đang sync; giữ `Pending` êm ái & tự retry `scheduleRetry` khi mạng yếu). |
+| `src/main.tsx` | Chỉ đăng ký PWA Service Worker trên Web; **tắt Service Worker và xóa cache/SW cũ** khi chạy trên Capacitor native. |
+| `src/db.ts` | Database IndexedDB (`Dexie`): bảng `sessions`, `images`, `tags`. Sinh ID `entry_<ms>_<4_ký_tự>`, ghi `deleted_ids` khi xóa, lưu `author` (`notesync_author_name`) và `shared_team` khi tạo/chia sẻ note. |
+| `src/services/driveSync.ts` | OAuth2 PKCE (Native) và GIS (Web, có `DEFAULT_WEB_CLIENT_ID` fallback). Scope `drive`, kiểm tra mạng (`4s` probe), `mergeSessionJson`, `cleanupDeletedImages`, `resolveSyncRootFolder`, và API quản lý Team (`createTeamDriveFolder`, `listSharedTeamFolders`, `listTeamDriveMembers`, `inviteTeamDriveMember`, `removeTeamDriveMember`). |
+| `src/components/NewSessionDialog.tsx` | Tạo Note mới, chọn Topic/Folder và **tùy chọn chia sẻ (`Personal` vs `Team: <tên>`)** khi đang kết nối Team. |
+| `src/components/SettingsModal.tsx` | Trạng thái Drive, chọn **Default Image Size**, Light/Dark mode, OAuth Client ID theo nền tảng, và mục **Team & Profile** (Author, Team Folder, **Create Team**, **Copy Link**, **Shared with me**, **Personal**, mời/xóa Gmail **Editor/Viewer**). |
+| `src/components/ShareNoteModal.tsx`, `SharedNoteViewer.tsx`, `utils/shareNoteCodec.ts` | **1. Short Cloud Link** upload qua `dpaste.com/api/v2/` (hạn 30 ngày) kèm tự động nén ảnh nhiều nấc (`<= 280 KB`) để tránh lỗi `413`; **2. Direct Link** (`#share=`) dùng `runStreamTransform` có timeout `4.5s` (fix treo Safari) và bỏ thẻ ảnh trống khi share text-only; hỗ trợ GitHub Gist & Export `.html`/`.json`. |
+| `src/App.tsx` | Cổng **Sign In with Google** khi chưa đăng nhập (tự xóa IndexedDB khi chưa đăng nhập/đăng xuất), Timeline ghi chú, badge `author` & `Team`, nút `Share to Team` / `×`, Empty Note quick actions, Auto-Sync (`triggerAutoSync`). |
+| `public/privacy.html` & `public/terms.html` | Trang Privacy Policy & Terms of Service phục vụ Google Auth Platform Branding. |
 
 ### 4.2. Phân hệ `mac-desktop/`
 | Thành phần / File | Chức năng chính |
 |---|---|
-| `src-tauri/src/lib.rs` | Backend Rust cung cấp 20 Tauri commands: `get_watch_folder`, `select_watch_folder`, `list_sessions`, `load_session_detail`, `create_note_session`, `update_note_meta`, `add_text_entry_desktop`, `add_table_entry_desktop`, `update_table_entry_desktop`, `add_image_entry_desktop` (trả về đường dẫn ảnh vừa ghi), `overwrite_image_entry_desktop`, `delete_entry_desktop` (xóa cả file ảnh mồ côi trên đĩa), `delete_note_session`, `read_file_bytes`, `write_session_file_bytes`, `start_google_oauth_desktop` (loopback server), `open_external_url`, `shorten_url`, `translate_text` (`VI→EN`), `read_image_base64`. Kèm file watcher (`notify`) phát sự kiện cập nhật realtime. |
-| `src/store/useAppStore.ts` | Store `Zustand` quản lý danh sách session, `activeSession`, danh sách `categories` (`notesync_categories_v1`), bộ lọc, và `imageCache`. Tự động xóa `imageCache[imagePath]` trong `addImageNote`, `overwriteImageNote`, và `deleteEntry` để tránh hiển thị ảnh cũ khi ID `entry_XX_annot.png` bị tái sử dụng. |
-| `src/components/SessionsSidebar.tsx` | Quản lý Note & Categories (thêm/xóa category, lọc, ghim, tìm kiếm, gập/mở nhóm). |
-| `src/components/FieldLogViewer.tsx` | Hiển thị chi tiết Note: thêm text nhanh, thêm **nhiều ảnh cùng lúc** (`multiple` file picker, multi-drop, `Cmd+V` multi-paste vào hàng đợi `Save & Next` / `Save All`), `ImageCropEditModal` (cắt/chỉnh ảnh), dịch `VI→EN`, bảng `ResizableTable`, `TableImportModal`, `ShareNoteModal`, và nút `Insert →` / `Insert All` đẩy thẳng sang Slide. |
-| `src/components/SlideReportEditor.tsx` | Trình soạn thảo Slide chuẩn Retina Free-Canvas (tọa độ `%`): hỗ trợ layout (`Title`, `Content`, `2 Columns`, `Photo + Text`, `Table`, `Blank`), tỉ lệ `16:9` / `4:3`, kéo-thả/resize/xếp lớp/nhân bản phần tử, định dạng chữ, `Cmd+V` dán ảnh/chữ, chèn sơ đồ (`DiagramEditorModal`), dịch slide `VI→EN`, Speaker Notes, tự lưu `localStorage`. |
-| `src/utils/exportPptx.ts`, `exportDocx.ts` | Xuất báo cáo sang `.pptx` (`pptxgenjs`), `.docx`, PDF (print), và đẩy `.pptx` lên Drive mở bằng Google Slides (`driveSyncDesktop.ts`). |
+| `src-tauri/src/lib.rs` | Backend Rust cung cấp 21 Tauri commands (bao gồm `set_session_shared_team`), sinh ID `entry_<ms>_<4_ký_tự>`, ghi `session.json` atomic (`.tmp` → `rename`), lưu `deleted_ids`, `author`, `shared_team`, OAuth loopback (`scope: drive`), `notify` file watcher. |
+| `src/services/driveSyncDesktop.ts` | Đồng bộ 2 chiều `session.json` (có `mergeDesktopSessionJson`), đồng bộ `_reports/current.deck.json`, không đẩy note cá nhân khi ở Team mode, cùng API Team (`createDesktopTeamFolder`, `listDesktopSharedTeamFolders`, `listDesktopTeamMembers`, `inviteDesktopTeamMember`, `removeDesktopTeamMember`). |
+| `src/store/useAppStore.ts` | Store `Zustand` quản lý sessions, `categories`, `imageCache`, truyền `author` và `sharedTeam` khi tạo/sửa entry. |
+| `src/components/SessionsSidebar.tsx` | Quản lý Note & Categories, badge trạng thái `Team: <tên>` / `Personal`, badge `Team` trên từng note, modal **Author & Team Sync** (tạo team, mời/xóa Gmail, **Find Shared Teams**, **Back to Personal**), modal **New Note** chọn `Personal` / `Team` khi ở chế độ Team. |
+| `src/components/FieldLogViewer.tsx` | Chi tiết Note: badge `author`, badge `Team` (có nút `×` tắt share) hoặc nút `Share to Team`, multi-image paste/drop/pick, `ImageCropEditModal`, dịch `VI→EN`, `ResizableTable`, `TableImportModal`, `ShareNoteModal`, `Insert →` / `Insert All` sang Slide. |
+| `src/components/SlideReportEditor.tsx` & `App.tsx` | Trình soạn thảo Slide Free-Canvas, lưu/đọc tự động từ `<watchFolder>/_reports/current.deck.json` (fallback `localStorage`), xuất `.pptx`, `.docx`, PDF, Google Slides/Docs. |
 
 ---
 
-## 5. Các Giai đoạn Xây dựng Lại Ứng dụng (Phased Build Plan)
+## 5. Quy trình Build, Đóng gói & Deploy
 
-### Giai đoạn 1 — Khởi tạo Cấu trúc & Quy ước Dữ liệu
-1. Tạo 2 workspace độc lập: `mobile-pwa/` (Vite + React + TypeScript + Tailwind v4) và `mac-desktop/` (Tauri v2 + React + TypeScript + Tailwind v4).
-2. Thống nhất cấu trúc `SessionJson` (`session.json` + `entry_XX_annot.png`) và quy tắc giao diện **Light-first**.
-3. Tạo file `.env` trong `mobile-pwa/` chứa `VITE_GOOGLE_CLIENT_ID`, `VITE_GOOGLE_ANDROID_CLIENT_ID`, `VITE_GOOGLE_IOS_CLIENT_ID`.
-
-### Giai đoạn 2 — Xây dựng `mobile-pwa` Core (Offline-First)
-1. Thiết lập IndexedDB (`src/db.ts`) với Dexie cho `sessions`, `images`, `tags`.
-2. Xây dựng giao diện Timeline chính (`src/App.tsx`), thanh thao tác đáy 5 nút (`Camera`, `Image`, `Table`, `Voice`, `Text`), màn hình `Empty Note` với nút thao tác nhanh, Lightbox xem ảnh, và `NewSessionDialog`.
-3. Xây dựng `AnnotatorModal.tsx`:
-   - Hàng đợi đa ảnh (`multiple` + `Save & Next` / `Save All`).
-   - Mặc định tắt chế độ vẽ (`drawingMode = false`), ưu tiên nhập ghi chú/giọng nói; nút **Draw** bật thanh công cụ vẽ & hỗ trợ S Pen / Apple Pencil.
-4. Tích hợp `TableNoteModal.tsx`, `voiceInput.ts`, `ShareNoteModal.tsx`.
-
-### Giai đoạn 3 — Đồng bộ Google Drive 2 chiều & Auto-Sync Thông minh
-1. Xây dựng `src/services/driveSync.ts`: OAuth2 PKCE (deep link cho iOS/Android, GIS cho Web), upload ảnh + `session.json`, và `pullUpdatesFromDrive`.
-2. Xây dựng `SettingsModal.tsx`: hiển thị trạng thái Drive, nút `Sign In / Reconnect / Disconnect`, cấu hình `Default Image Size`, và OAuth Client ID theo nền tảng.
-3. Gắn `triggerAutoSync` vào `App.tsx` (startup, `online`, `visibilitychange`, và sau mọi thao tác ghi/sửa/xóa) kết hợp `isVeryWeakConnection()` + probe `4s` để giữ `Pending` và retry ngầm khi mạng quá yếu.
-4. Cấu hình Capacitor (`capacitor.config.ts`, `Info.plist` URL schemes cho iOS, `AndroidManifest.xml` deep link cho Android) và **tắt Service Worker trên native** trong `src/main.tsx`.
-
-### Giai đoạn 4 — Xây dựng `mac-desktop` (Tauri v2)
-1. Viết `src-tauri/src/lib.rs`: toàn bộ Tauri commands đọc/ghi `session.json`, xử lý ảnh PNG, xóa ảnh mồ côi khi xóa entry, File Watcher `notify`, OAuth loopback, dịch thuật `translate_text`.
-2. Viết `src/store/useAppStore.ts` với cơ chế quản lý `imageCache` và dọn cache khi thêm/ghi đè/xóa ảnh.
-3. Xây dựng `SessionsSidebar.tsx` (Categories, Search/Filters, Pin) và `FieldLogViewer.tsx` (multi-image paste/drop/pick, `ImageCropEditModal`, `ResizableTable`, `TableImportModal`, dịch `VI→EN`).
-
-### Giai đoạn 5 — Trình soạn thảo Slide Report, Xuất file & Đóng gói
-1. Xây dựng `SlideReportEditor.tsx`, `slideTemplates.ts`, `DiagramEditorModal.tsx`, `exportPptx.ts`, `exportDocx.ts`, `driveSyncDesktop.ts`.
-2. Kết nối `Insert →` / `Insert All` từ `FieldLogViewer` sang `SlideReportEditor` trong `mac-desktop/src/App.tsx`.
-3. Kiểm thử & Đóng gói thiết bị:
-   - **macOS Desktop:** `cd mac-desktop && npm run build:install` (build `.app`, cài vào `/Applications/NoteSync.app`, và tự xóa `src-tauri/target/release/bundle` để tránh trùng icon trong Finder/Spotlight).
-   - **Android (S26 Ultra):** `cd mobile-pwa && npm run build && npx cap sync android`, sau đó build bằng JDK 21 (`JAVA_HOME=... ./gradlew assembleDebug`) và cài qua `adb install -r`.
-   - **iOS (iPad mini):** `cd mobile-pwa && npm run build && npx cap sync ios`, sau đó build bằng `xcodebuild` (`DEVELOPMENT_TEAM=F3Z48V4AGG`, `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`), cài và chạy qua `xcrun devicectl device install app` + `process launch --terminate-existing`.
+- **macOS Desktop:**
+  ```bash
+  cd mac-desktop && npm run build:install
+  ```
+  *(Build `.app`, cài vào `/Applications/NoteSync.app`, và tự xóa `src-tauri/target/release/bundle`.)*
+- **Windows Installer (`.exe` NSIS x64 cross-compile từ macOS):**
+  ```bash
+  cd mac-desktop && npm run tauri -- build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+  ```
+  Xuất ra `NoteSync-Windows-Setup.exe` ở thư mục gốc dự án.
+- **Android (S26 Ultra `R5GL11HJMYN`):**
+  ```bash
+  cd mobile-pwa && npm run build && npx cap sync android
+  cd android && JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home ./gradlew assembleDebug
+  adb -s R5GL11HJMYN install -r app/build/outputs/apk/debug/app-debug.apk
+  ```
+- **iOS (iPad mini `00008130-000650890A90001C`):**
+  ```bash
+  cd mobile-pwa && npm run build && npx cap sync ios
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug -destination "id=00008130-000650890A90001C" -derivedDataPath /tmp/NoteSync-iOS-DerivedData DEVELOPMENT_TEAM=F3Z48V4AGG -allowProvisioningUpdates build
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device install app --device 00008130-000650890A90001C /tmp/NoteSync-iOS-DerivedData/Build/Products/Debug-iphoneos/App.app
+  ```
+- **Web PWA (GitHub Pages):** Tự động build & deploy từ nhánh `main` qua `.github/workflows/deploy-pages.yml` (`VITE_BASE_PATH=/NoteSync/`) lên `https://lungocphu.github.io/NoteSync/`.

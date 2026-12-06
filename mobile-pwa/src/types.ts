@@ -32,7 +32,20 @@ export interface TableNoteEntry {
   updated_at?: string;
 }
 
-export type SessionEntry = ImageNoteEntry | TextNoteEntry | TableNoteEntry;
+export interface VideoNoteEntry {
+  id: string;
+  timestamp: string;
+  type: 'video_note';
+  video_file?: string;
+  video_url?: string;
+  mime_type?: string;
+  caption: string;
+  sync_status: SyncStatus;
+  author?: string;
+  updated_at?: string;
+}
+
+export type SessionEntry = ImageNoteEntry | TextNoteEntry | TableNoteEntry | VideoNoteEntry;
 
 export interface SessionJson {
   session_id: string;

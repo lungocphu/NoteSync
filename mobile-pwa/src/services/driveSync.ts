@@ -716,6 +716,31 @@ async function uploadSessionPending(
         });
       }
       updatedEntries[i] = { ...entry, sync_status: 'synced' };
+    } else if (entry.type === 'video_note' && entry.video_file && entry.sync_status !== 'synced') {
+      const vidKey = `${session.session_id}::${entry.video_file}`;
+      const vidRecord = await db.images.get(vidKey);
+      if (vidRecord) {
+        onProgress?.(`Uploading ${entry.video_file}...`);
+        const existingId =
+          vidRecord.drive_file_id ||
+          (await findFileInFolder(token, entry.video_file, sessionFolderId, signal));
+        const fileId = await uploadMultipartFile(
+          token,
+          {
+            name: entry.video_file,
+            mimeType: entry.mime_type || vidRecord.blob.type || 'video/mp4',
+            blob: vidRecord.blob,
+            folderId: sessionFolderId,
+            existingFileId: existingId,
+          },
+          signal
+        );
+        await db.images.update(vidKey, {
+          sync_status: 'synced',
+          drive_file_id: fileId,
+        });
+      }
+      updatedEntries[i] = { ...entry, sync_status: 'synced' };
     } else if (entry.sync_status !== 'synced') {
       updatedEntries[i] = { ...entry, sync_status: 'synced' };
     }
@@ -744,17 +769,23 @@ async function uploadSessionPending(
       if (hasRemoteAdditions) {
         const remoteFiles = await listFilesInFolder(token, sessionFolderId, signal);
         for (const entry of syncedSession.entries) {
-          if (entry.type === 'image_note' && entry.image_file) {
-            const imgKey = `${syncedSession.session_id}::${entry.image_file}`;
+          const mediaFile =
+            entry.type === 'image_note'
+              ? entry.image_file
+              : entry.type === 'video_note'
+                ? entry.video_file
+                : undefined;
+          if (mediaFile) {
+            const imgKey = `${syncedSession.session_id}::${mediaFile}`;
             const existingImg = await db.images.get(imgKey);
             if (!existingImg) {
-              const remoteImg = remoteFiles.find((f) => f.name === entry.image_file);
+              const remoteImg = remoteFiles.find((f) => f.name === mediaFile);
               if (remoteImg) {
                 const blob = await downloadFileBlob(token, remoteImg.id, signal);
                 await db.images.put({
                   key: imgKey,
                   session_id: syncedSession.session_id,
-                  image_file: entry.image_file,
+                  image_file: mediaFile,
                   blob,
                   sync_status: 'synced',
                   drive_file_id: remoteImg.id,
@@ -825,14 +856,20 @@ async function pullUpdatesFromDrive(
         }));
 
       for (const entry of normalizedEntries) {
-        if (entry.type === 'image_note' && entry.image_file) {
-          const remoteImg = files.find((f) => f.name === entry.image_file);
+        const mediaFile =
+          entry.type === 'image_note'
+            ? entry.image_file
+            : entry.type === 'video_note'
+              ? entry.video_file
+              : undefined;
+        if (mediaFile) {
+          const remoteImg = files.find((f) => f.name === mediaFile);
           if (remoteImg) {
             const blob = await downloadFileBlob(token, remoteImg.id, signal);
             await db.images.put({
-              key: `${remoteJson.session_id}::${entry.image_file}`,
+              key: `${remoteJson.session_id}::${mediaFile}`,
               session_id: remoteJson.session_id,
-              image_file: entry.image_file,
+              image_file: mediaFile,
               blob,
               sync_status: 'synced',
               drive_file_id: remoteImg.id,
@@ -864,17 +901,23 @@ async function pullUpdatesFromDrive(
     await cleanupDeletedImages(localMatch.session_id, merged.entries, deletedSet);
 
     for (const entry of merged.entries) {
-      if (entry.type === 'image_note' && entry.image_file) {
-        const imgKey = `${localMatch.session_id}::${entry.image_file}`;
+      const mediaFile =
+        entry.type === 'image_note'
+          ? entry.image_file
+          : entry.type === 'video_note'
+            ? entry.video_file
+            : undefined;
+      if (mediaFile) {
+        const imgKey = `${localMatch.session_id}::${mediaFile}`;
         const existingImg = await db.images.get(imgKey);
         if (!existingImg) {
-          const remoteImg = files.find((f) => f.name === entry.image_file);
+          const remoteImg = files.find((f) => f.name === mediaFile);
           if (remoteImg) {
             const blob = await downloadFileBlob(token, remoteImg.id, signal);
             await db.images.put({
               key: imgKey,
               session_id: localMatch.session_id,
-              image_file: entry.image_file,
+              image_file: mediaFile,
               blob,
               sync_status: 'synced',
               drive_file_id: remoteImg.id,

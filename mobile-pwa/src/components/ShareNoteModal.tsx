@@ -73,6 +73,14 @@ export const ShareNoteModal: React.FC<ShareNoteModalProps> = ({ session, onClose
           title: e.title,
           rows: e.rows,
         });
+      } else if (e.type === 'video_note') {
+        const parts = [e.caption, e.video_url ? `Video: ${e.video_url}` : e.video_file ? `[Video: ${e.video_file}]` : ''].filter(Boolean);
+        entries.push({
+          id: e.id,
+          timestamp: e.timestamp,
+          type: 'text_note',
+          content: parts.join('\n') || '[Video]',
+        });
       } else {
         entries.push({
           id: e.id,
