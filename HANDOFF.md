@@ -1,34 +1,31 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-13 14:48
-- **Current Goal:** Sửa triệt để phát video trực tiếp Google Photos, nâng cấp kéo-thả sắp xếp các entry bên trong note và mặc định sắp xếp danh sách note chính theo ngày (mới trên, cũ dưới) + tùy chỉnh thứ tự trên cả `mac-desktop` và `mobile-pwa`.
+- **Last Updated:** 2026-12-13 15:49
+- **Current Goal:** Hoàn tất nâng cấp Replace hình ảnh đa nguồn (kéo thả từ app khác, Google Photos, Clipboard, file máy) trên cả macOS, Windows, Android và iPadOS.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Phát trực tiếp Video chia sẻ từ Google Photos (`photos.app.goo.gl` / `photos.google.com`):**
-  - Đổi User-Agent sang `Mozilla/5.0 (compatible; WhatsApp/2.0)` khi resolve link Google Photos trong `mac-desktop/src-tauri/src/lib.rs` (`resolve_video_link`, kèm fallback UA mặc định) và `VideoResolverPlugin.java` trên Android để nhận redirect `302` tới trang share thật chứa `og:image`, `og:video` và `lh3.googleusercontent.com/pw/...` thay vì stub JS của Google.
-  - Lọc bỏ URL avatar (`/ogw/`, `/a/`), ưu tiên đúng thứ tự luồng MP4 (`video-downloads`, `=m22`, `=m37`, `=m18`, `og:video`, `=dv`), không cache kết quả rỗng và sửa lỗi `EmbeddedVideoPlayer.tsx` vẫn giữ khung `<video>` khi báo lỗi (nút **Thử lại** ép `forceRefresh = true`).
-- **Kéo-thả sắp xếp lại các takenote/entry tự do (Desktop + Mobile):**
-  - `FieldLogViewer.tsx` (Desktop): gắn `draggable={armedEntryId === entry.id}` khi kéo từ thanh tiêu đề / grip handle, gọi `e.dataTransfer.setData('application/x-notesync-entry', ...)` cho WKWebView macOS, chặn drop lồng lên khung nhận ảnh, tính vị trí `before` / `after` kèm thanh chỉ thị màu vàng cam.
-  - `mobile-pwa/src/App.tsx`: hỗ trợ cả HTML5 DnD lẫn **kéo-thả cảm ứng (Touch DnD)** trên icon kéo (`touch-none` + `document.elementFromPoint` + vạch chỉ thị `before`/`after`).
-- **Sắp xếp danh sách Note chính theo ngày (Mới → Cũ) & Tùy chỉnh (Desktop + Mobile):**
-  - Đổi mặc định sắp xếp trong Rust `list_sessions`, `SessionsSidebar.tsx` và `mobile-pwa/src/App.tsx` sang `created_at` giảm dần (ghim luôn lên đầu).
-  - Thêm bộ chọn **Sắp xếp:** (`Ngày: Mới → Cũ`, `Ngày: Cũ → Mới`, `Vừa chỉnh sửa`, `Tùy chỉnh`) lưu trong `localStorage` (`notesync_note_sort_mode`, `notesync_custom_note_order`), cho phép kéo thả sắp xếp tự do hoặc bấm `↑` / `↓`.
-- **Build & Cài đặt:**
-  - `mac-desktop`: `npm run build` + `cargo check` + `npx tauri build --bundles app` (`14.10 MiB`), đã cài vào `/Applications/NoteSync.app` và khởi chạy.
-  - `mobile-pwa`: `npm run build` + `npx cap sync android` + `./gradlew assembleDebug` (OpenJDK 21, `BUILD SUCCESSFUL`), đã xuất `/Users/luphu/Developer/NoteSync/NoteSync-S26Ultra.apk` và cài + khởi chạy thành công trên **Samsung S26 Ultra** (`SM-S948B`, serial `R5GL11HJMYN`).
-  - **iPad mini (iPadOS):** `npx cap sync ios` + `xcodebuild` (`** BUILD SUCCEEDED **`, Team `F3Z48V4AGG`, bundle `com.notesync.mobile`) và đã cài + khởi chạy thành công trên `Phu’s iPad` (`iPad mini A17 Pro`, UDID `00008130-000650890A90001C`).
+- **macOS & Cross-platform Desktop (`mac-desktop`):**
+  - `lib.rs`: Thêm `read_local_image_data_url`, `read_clipboard_image`, `fetch_remote_image`, `parse_clipboard_script_output`, và `no_window_command` (`CREATE_NO_WINDOW` `0x08000000` trên Windows).
+  - **Windows Native Support:** Đọc Clipboard Windows qua PowerShell `-STA` (`System.Windows.Forms.Clipboard` — FileDropList cho Explorer `Ctrl+C`, Bitmap từ Snipping Tool `Win+Shift+S`/Copy Image, HTML `<img>`, URL/đường dẫn file), chuyển đổi ảnh qua `System.Drawing.Image` -> PNG, chuẩn hóa đường dẫn `file:///C:/...`, và hiển thị nhãn phím tắt `Ctrl+V` / `Ctrl+C` theo hệ điều hành trong `ReplaceImageModal.tsx` & `FieldLogViewer.tsx`.
+  - **macOS Native Support:** JXA `NSPasteboard` ưu tiên `public.file-url` + `NSURL.filePathURL` trước `public.tiff`, chuyển đổi `sips` sang PNG.
+- **Mobile & iPad (`mobile-pwa`):**
+  - `VideoResolverPlugin.java` (`fetchImage`), `imageImportMobile.ts`, `ReplaceImageModal.tsx`, `App.tsx` (hỗ trợ Clipboard, kéo thả iPad Split View, Google Photos / Drive / URL, Thư viện và Camera).
+- **Build & Đóng gói / Cài đặt toàn bộ nền tảng:**
+  - **Windows:** `cargo xwin check --target x86_64-pc-windows-msvc` + `npx tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis` thành công, xuất [NoteSync-Windows-Setup.exe](NoteSync-Windows-Setup.exe) (`3.0M`).
+  - **macOS:** `/Applications/NoteSync.app` (`14.25 MiB`) đã cài đặt & khởi chạy.
+  - **Android (Samsung S26 Ultra `R5GL11HJMYN`):** `NoteSync-S26Ultra.apk` (`7.3M`) đã cài đặt & khởi chạy.
+  - **iPadOS (iPad mini A17 Pro `00008130-000650890A90001C`):** `App.app` đã build, cài đặt & khởi chạy.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mac-desktop/src-tauri/src/lib.rs`: `resolve_video_link` (crawler UA + lọc `/pw/`) và `list_sessions` (mặc định `created_at` desc).
-- `mobile-pwa/android/.../VideoResolverPlugin.java`: `CRAWLER_USER_AGENT` cho Google Photos + lọc `/pw/`.
-- `mac-desktop/src/services/videoLinkService.ts`, `EmbeddedVideoPlayer.tsx`, `mobile-pwa/src/services/videoLinkService.ts`, `EmbeddedVideoPlayer.tsx`: `forceRefresh`, không cache kết quả rỗng, hiển thị nút Thử lại đúng khi lỗi.
-- `mac-desktop/src/components/FieldLogViewer.tsx`: Sửa kéo-thả entry cho WKWebView (armed handle + `setData` + `before/after`).
-- `mac-desktop/src/components/SessionsSidebar.tsx`, `mobile-pwa/src/App.tsx`: Bộ sắp xếp ngày mới → cũ, chế độ `Tùy chỉnh`, kéo-thả note + touch DnD entry trên mobile.
+- `mac-desktop/src-tauri/src/lib.rs`: Hỗ trợ đầy đủ cả macOS (`osascript`/`sips`) và Windows (`powershell.exe` `-STA` + `CREATE_NO_WINDOW` + `System.Drawing`) cho Clipboard, local file URL và remote image/Google Photos.
+- `mac-desktop/src/services/imageImportDesktop.ts`, `ReplaceImageModal.tsx`, `FieldLogViewer.tsx`: Replace ảnh đa nguồn, drag-drop trực tiếp lên thẻ ảnh, nhãn phím tắt theo OS (`⌘V`/`Ctrl+V`).
+- `mobile-pwa/android/.../VideoResolverPlugin.java`, `src/services/imageImportMobile.ts`, `src/components/ReplaceImageModal.tsx`, `src/App.tsx`: Replace ảnh đa nguồn cho Android/iPad/Web.
+- `NoteSync-Windows-Setup.exe`: Bộ cài NSIS Windows 64-bit mới nhất (`3.00 MiB`).
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- Thứ tự sắp xếp danh sách note và thứ tự `Tùy chỉnh` lưu ở client (`localStorage`) theo `session_id` để không làm phình hay xung đột schema `session.json` khi sync đa thiết bị.
+- Windows `powershell.exe` và `curl` chạy qua `no_window_command` (`CREATE_NO_WINDOW`) để tránh chớp cửa sổ cmd đen; đường dẫn file tạm truyền qua biến môi trường (`NOTESYNC_CLIP_OUT`, `NOTESYNC_IMG_IN`, `NOTESYNC_IMG_OUT`) để an toàn với ký tự đặc biệt/khoảng trắng.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] Thử phát lại link video Google Photos `https://photos.app.goo.gl/1fKXbvtqEJ4omZM76` trong NoteSync trên Mac, iPad mini và S26 Ultra để xác nhận phát MP4 trực tiếp mượt.
+- [ ] Cài đặt [NoteSync-Windows-Setup.exe](NoteSync-Windows-Setup.exe) trên máy Windows và kiểm tra nhanh Replace ảnh bằng `Ctrl+V` (Snipping Tool / Explorer), kéo thả từ Chrome/Google Photos và dán link Google Photos.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- Không có blocker; toàn bộ bản build Desktop (Mac), iPadOS (iPad mini) và Android (S26 Ultra) đã được cài đặt.
+- Không có blocker; toàn bộ build Windows, macOS, Android và iPadOS đều đã hoàn thành sạch sẽ.

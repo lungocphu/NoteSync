@@ -9,8 +9,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -1103,8 +1104,6 @@ async fn write_session_file_base64(
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 static OAUTH_SERVER_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn bind_oauth_listener_42813() -> Result<(TcpListener, u64), String> {
@@ -1867,7 +1866,7 @@ async fn resolve_video_link(url: String) -> Result<ResolvedVideoLink, String> {
             args.push("\n__FINAL_URL__:%{url_effective}".to_string());
             args.push(trimmed.clone());
 
-            let output = Command::new("curl")
+            let output = no_window_command("curl")
                 .args(&args)
                 .output()
                 .map_err(|e| format!("Không kiểm tra được link video: {e}"))?;
@@ -1966,6 +1965,779 @@ async fn resolve_video_link(url: String) -> Result<ResolvedVideoLink, String> {
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn no_window_command(program: &str) -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let suffix = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", ext.trim_start_matches('.'))
+    };
+    std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}{suffix}"))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn looks_like_convertible_image(bytes: &[u8], hint_ext: Option<&str>) -> bool {
+    let first_non_ws = bytes.iter().find(|b| !b.is_ascii_whitespace()).copied();
+    if matches!(first_non_ws, Some(b'<') | Some(b'{')) {
+        return false;
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") || bytes.starts_with(b"BM") {
+        return true;
+    }
+    if let Some(ext) = hint_ext {
+        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "heic" | "heif" | "tif" | "tiff" | "bmp" | "avif" | "icns" | "jp2"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_image_bytes_to_data_url(
+    bytes: Vec<u8>,
+    hint_ext: Option<&str>,
+) -> Result<String, String> {
+    const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
+    if bytes.is_empty() {
+        return Err("Dữ liệu ảnh rỗng.".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("Ảnh quá lớn (> 40 MB).".to_string());
+    }
+
+    if let Some(mime) = detect_image_mime(&bytes) {
+        let encoded = STANDARD.encode(bytes);
+        return Ok(format!("data:{mime};base64,{encoded}"));
+    }
+
+    if looks_like_convertible_image(&bytes, hint_ext) {
+        #[cfg(target_os = "macos")]
+        {
+            let in_ext = hint_ext
+                .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| "img".to_string());
+            let in_path = unique_temp_path("notesync_img_in", &in_ext);
+            let out_path = unique_temp_path("notesync_img_out", "png");
+            fs::write(&in_path, &bytes)
+                .map_err(|e| format!("Không ghi được file ảnh tạm: {e}"))?;
+            let status = Command::new("/usr/bin/sips")
+                .arg("-s")
+                .arg("format")
+                .arg("png")
+                .arg(&in_path)
+                .arg("--out")
+                .arg(&out_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = fs::remove_file(&in_path);
+
+            let png_bytes = match status {
+                Ok(st) if st.success() => fs::read(&out_path).ok(),
+                _ => None,
+            };
+            let _ = fs::remove_file(&out_path);
+
+            if let Some(out_bytes) = png_bytes {
+                if out_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                    let encoded = STANDARD.encode(out_bytes);
+                    return Ok(format!("data:image/png;base64,{encoded}"));
+                }
+            }
+            return Err("Không thể chuyển đổi định dạng ảnh này sang PNG.".to_string());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let in_ext = hint_ext
+                .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| "img".to_string());
+            let in_path = unique_temp_path("notesync_img_in", &in_ext);
+            let out_path = unique_temp_path("notesync_img_out", "png");
+            fs::write(&in_path, &bytes)
+                .map_err(|e| format!("Không ghi được file ảnh tạm: {e}"))?;
+            let ps_script = "Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile($env:NOTESYNC_IMG_IN); try { $img.Save($env:NOTESYNC_IMG_OUT, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $img.Dispose() }";
+            let status = no_window_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+                .env("NOTESYNC_IMG_IN", &in_path)
+                .env("NOTESYNC_IMG_OUT", &out_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = fs::remove_file(&in_path);
+
+            let png_bytes = match status {
+                Ok(st) if st.success() => fs::read(&out_path).ok(),
+                _ => None,
+            };
+            let _ = fs::remove_file(&out_path);
+
+            if let Some(out_bytes) = png_bytes {
+                if out_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                    let encoded = STANDARD.encode(out_bytes);
+                    return Ok(format!("data:image/png;base64,{encoded}"));
+                }
+            }
+            return Err("Định dạng ảnh này chưa được hỗ trợ trực tiếp trên Windows; hãy chuyển sang PNG/JPG.".to_string());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            return Err(
+                "Định dạng ảnh này chưa được hỗ trợ trực tiếp; hãy chuyển sang PNG/JPG."
+                    .to_string(),
+            );
+        }
+    }
+
+    Err("Dữ liệu không phải hình ảnh hợp lệ.".to_string())
+}
+
+fn strip_lh3_size_suffix(url: &str) -> &str {
+    let base_no_query = url.split('?').next().unwrap_or(url);
+    if let Some(last_slash) = base_no_query.rfind('/') {
+        if let Some(eq_rel) = base_no_query[last_slash..].find('=') {
+            return &base_no_query[..last_slash + eq_rel];
+        }
+    }
+    base_no_query
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipboardImageResult {
+    pub kind: String,
+    pub data_url: Option<String>,
+    pub url: Option<String>,
+}
+
+#[tauri::command]
+async fn read_local_image_data_url(file_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = file_path.trim();
+        let decoded_path = if let Some(stripped) = trimmed.strip_prefix("file://") {
+            let without_host = stripped.strip_prefix("localhost").unwrap_or(stripped);
+            let decoded = percent_decode_path(without_host);
+            #[cfg(target_os = "windows")]
+            {
+                let b = decoded.as_bytes();
+                if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                    decoded[1..].to_string()
+                } else {
+                    decoded
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                decoded
+            }
+        } else {
+            trimmed.to_string()
+        };
+        let path = Path::new(&decoded_path);
+        if !path.is_file() {
+            return Err(format!("Không tìm thấy file ảnh: {decoded_path}"));
+        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        let bytes =
+            fs::read(path).map_err(|e| format!("Không đọc được file ảnh {decoded_path}: {e}"))?;
+        normalize_image_bytes_to_data_url(bytes, ext)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn parse_clipboard_script_output(
+    raw_stdout: &str,
+    temp_base_str: &str,
+) -> Result<ClipboardImageResult, String> {
+    let stdout = raw_stdout.trim();
+    if let Some(path_str) = stdout.strip_prefix("FILE:") {
+        let path = Path::new(path_str.trim());
+        if !path.is_file() {
+            return Err(format!("Không tìm thấy file ảnh từ clipboard: {path_str}"));
+        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        let bytes =
+            fs::read(path).map_err(|e| format!("Không đọc được file từ clipboard: {e}"))?;
+        let data_url = normalize_image_bytes_to_data_url(bytes, ext)?;
+        return Ok(ClipboardImageResult {
+            kind: "image".to_string(),
+            data_url: Some(data_url),
+            url: None,
+        });
+    }
+
+    if let Some(ext) = stdout.strip_prefix("DATA:") {
+        let clean_ext = ext.trim();
+        let data_path = PathBuf::from(format!("{temp_base_str}.{clean_ext}"));
+        let bytes_res = fs::read(&data_path);
+        let _ = fs::remove_file(&data_path);
+        let bytes = bytes_res.map_err(|e| format!("Không đọc được dữ liệu ảnh clipboard: {e}"))?;
+        let data_url = normalize_image_bytes_to_data_url(bytes, Some(clean_ext))?;
+        return Ok(ClipboardImageResult {
+            kind: "image".to_string(),
+            data_url: Some(data_url),
+            url: None,
+        });
+    }
+
+    if let Some(data_url) = stdout.strip_prefix("DATAURL:") {
+        return Ok(ClipboardImageResult {
+            kind: "image".to_string(),
+            data_url: Some(data_url.trim().to_string()),
+            url: None,
+        });
+    }
+
+    if let Some(url) = stdout.strip_prefix("URL:") {
+        return Ok(ClipboardImageResult {
+            kind: "url".to_string(),
+            data_url: None,
+            url: Some(url.trim().to_string()),
+        });
+    }
+
+    Ok(ClipboardImageResult {
+        kind: "empty".to_string(),
+        data_url: None,
+        url: None,
+    })
+}
+
+#[tauri::command]
+async fn read_clipboard_image() -> Result<ClipboardImageResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let temp_base = unique_temp_path("notesync_clip", "");
+            let temp_base_str = temp_base.to_string_lossy().to_string();
+            let jxa_script = r#"
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+
+function run(argv) {
+  var outBase = argv[0];
+  var pb = $.NSPasteboard.generalPasteboard;
+  if (!pb || pb.isNil()) {
+    return 'EMPTY';
+  }
+  var imageExts = ['png','jpg','jpeg','webp','gif','heic','heif','tif','tiff','bmp','avif'];
+
+  function hasImageExt(p) {
+    var lower = String(p || '').toLowerCase();
+    var dot = lower.lastIndexOf('.');
+    if (dot < 0) return false;
+    var ext = lower.slice(dot + 1);
+    return imageExts.indexOf(ext) >= 0;
+  }
+
+  // 1. Check public.file-url FIRST so Finder Cmd+C reads the real file instead of Finder icon TIFF
+  var fileUrlObj = pb.stringForType('public.file-url');
+  if (fileUrlObj && !fileUrlObj.isNil()) {
+    var fileUrlStr = ObjC.unwrap(fileUrlObj);
+    if (fileUrlStr) {
+      var nsUrl = $.NSURL.URLWithString(fileUrlStr);
+      if (nsUrl && !nsUrl.isNil()) {
+        var resolved = nsUrl.filePathURL;
+        var pathObj = (resolved && !resolved.isNil()) ? resolved.path : nsUrl.path;
+        var posix = pathObj && !pathObj.isNil() ? ObjC.unwrap(pathObj) : '';
+        if (posix && hasImageExt(posix)) {
+          return 'FILE:' + posix;
+        }
+      }
+      return 'EMPTY';
+    }
+  }
+
+  // 2. Check direct image pasteboard types
+  var directTypes = [
+    { uti: 'public.png', ext: 'png' },
+    { uti: 'public.jpeg', ext: 'jpg' },
+    { uti: 'com.compuserve.gif', ext: 'gif' },
+    { uti: 'org.webmproject.webp', ext: 'webp' },
+    { uti: 'public.heic', ext: 'heic' }
+  ];
+  for (var i = 0; i < directTypes.length; i++) {
+    var dt = pb.dataForType(directTypes[i].uti);
+    if (dt && !dt.isNil() && Number(dt.length) > 0) {
+      dt.writeToFileAtomically(outBase + '.' + directTypes[i].ext, true);
+      return 'DATA:' + directTypes[i].ext;
+    }
+  }
+
+  // TIFF (Apple Photos, Preview, screenshots, etc.) -> convert via NSBitmapImageRep to PNG, fallback raw tiff
+  var tiffData = pb.dataForType('public.tiff');
+  if (tiffData && !tiffData.isNil() && Number(tiffData.length) > 0) {
+    var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+    if (rep && !rep.isNil()) {
+      var pngData = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      if (pngData && !pngData.isNil() && Number(pngData.length) > 0) {
+        pngData.writeToFileAtomically(outBase + '.png', true);
+        return 'DATA:png';
+      }
+    }
+    tiffData.writeToFileAtomically(outBase + '.tiff', true);
+    return 'DATA:tiff';
+  }
+
+  // 3. Check public.html for <img src="...">
+  var htmlObj = pb.stringForType('public.html');
+  if (htmlObj && !htmlObj.isNil()) {
+    var htmlStr = ObjC.unwrap(htmlObj) || '';
+    var m = htmlStr.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (m && m[1]) {
+      var src = m[1].replace(/&amp;/g, '&').trim();
+      if (src.indexOf('data:image/') === 0) {
+        return 'DATAURL:' + src;
+      }
+      if (src.indexOf('https://') === 0 || src.indexOf('http://') === 0) {
+        return 'URL:' + src;
+      }
+    }
+  }
+
+  // 4. Check public.url and public.utf8-plain-text
+  var candidates = [pb.stringForType('public.url'), pb.stringForType('public.utf8-plain-text')];
+  for (var j = 0; j < candidates.length; j++) {
+    var sObj = candidates[j];
+    if (sObj && !sObj.isNil()) {
+      var s = (ObjC.unwrap(sObj) || '').trim();
+      if (s.indexOf('https://') === 0 || s.indexOf('http://') === 0) {
+        return 'URL:' + s;
+      }
+      if (s.indexOf('/') === 0 && hasImageExt(s)) {
+        return 'FILE:' + s;
+      }
+    }
+  }
+
+  return 'EMPTY';
+}
+"#;
+            let output = Command::new("/usr/bin/osascript")
+                .arg("-l")
+                .arg("JavaScript")
+                .arg("-e")
+                .arg(jxa_script)
+                .arg(&temp_base_str)
+                .output()
+                .map_err(|e| format!("Không đọc được Clipboard macOS: {e}"))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("Lỗi đọc Clipboard: {}", stderr.trim()));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_clipboard_script_output(&stdout, &temp_base_str)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let temp_base = unique_temp_path("notesync_clip", "");
+            let temp_base_str = temp_base.to_string_lossy().to_string();
+            let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$outBase = $env:NOTESYNC_CLIP_OUT
+$exts = @('.png','.jpg','.jpeg','.webp','.gif','.heic','.heif','.tif','.tiff','.bmp','.avif')
+
+if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+  if ($files -and $files.Count -gt 0) {
+    $first = [string]$files[0]
+    $ext = [System.IO.Path]::GetExtension($first).ToLowerInvariant()
+    if ($exts -contains $ext) {
+      Write-Output ("FILE:" + $first)
+      exit 0
+    }
+  }
+  Write-Output "EMPTY"
+  exit 0
+}
+
+if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($img) {
+    try {
+      $img.Save(($outBase + ".png"), [System.Drawing.Imaging.ImageFormat]::Png)
+      Write-Output "DATA:png"
+      exit 0
+    } finally {
+      $img.Dispose()
+    }
+  }
+}
+
+if ([System.Windows.Forms.Clipboard]::ContainsText([System.Windows.Forms.TextDataFormat]::Html)) {
+  $html = [System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::Html)
+  if ($html -match '<img[^>]+src=["'']([^"'']+)["'']') {
+    $src = $Matches[1].Replace('&amp;', '&').Trim()
+    if ($src.StartsWith('data:image/')) {
+      Write-Output ("DATAURL:" + $src)
+      exit 0
+    }
+    if ($src.StartsWith('https://') -or $src.StartsWith('http://')) {
+      Write-Output ("URL:" + $src)
+      exit 0
+    }
+  }
+}
+
+if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+  $txt = ([System.Windows.Forms.Clipboard]::GetText()).Trim()
+  if ($txt.StartsWith('https://') -or $txt.StartsWith('http://')) {
+    Write-Output ("URL:" + $txt)
+    exit 0
+  }
+  if ($txt.Length -gt 2 -and [System.IO.File]::Exists($txt)) {
+    $ext = [System.IO.Path]::GetExtension($txt).ToLowerInvariant()
+    if ($exts -contains $ext) {
+      Write-Output ("FILE:" + $txt)
+      exit 0
+    }
+  }
+}
+
+Write-Output "EMPTY"
+"#;
+            let output = no_window_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script])
+                .env("NOTESYNC_CLIP_OUT", &temp_base_str)
+                .output()
+                .map_err(|e| format!("Không đọc được Clipboard Windows: {e}"))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("Lỗi đọc Clipboard: {}", stderr.trim()));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_clipboard_script_output(&stdout, &temp_base_str)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(ClipboardImageResult {
+                kind: "empty".to_string(),
+                data_url: None,
+                url: None,
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn curl_fetch_bytes(
+    target_url: &str,
+    user_agent: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Result<(u16, String, String, Vec<u8>), String> {
+    let body_path = unique_temp_path("notesync_curl_body", "bin");
+    let mut args: Vec<String> = vec![
+        "-sSL".to_string(),
+        "--max-time".to_string(),
+        "20".to_string(),
+        "-o".to_string(),
+        body_path.to_string_lossy().to_string(),
+        "-w".to_string(),
+        "\n__STATUS__:%{http_code}\n__CTYPE__:%{content_type}\n__FINAL__:%{url_effective}".to_string(),
+    ];
+    if let Some(ua) = user_agent {
+        args.push("-A".to_string());
+        args.push(ua.to_string());
+    }
+    if let Some(token) = bearer_token.filter(|t| !t.trim().is_empty()) {
+        args.push("-H".to_string());
+        args.push(format!("Authorization: Bearer {}", token.trim()));
+    }
+    args.push(target_url.to_string());
+
+    let output = no_window_command("curl")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Không gọi được curl để tải ảnh: {e}"));
+
+    let body_bytes = fs::read(&body_path).unwrap_or_default();
+    let _ = fs::remove_file(&body_path);
+
+    let output = output?;
+    if !output.status.success() && body_bytes.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Tải ảnh thất bại: {}", stderr.trim()));
+    }
+
+    let meta_str = String::from_utf8_lossy(&output.stdout);
+    let mut status_code: u16 = 0;
+    let mut content_type = String::new();
+    let mut final_url = target_url.to_string();
+
+    for line in meta_str.lines() {
+        if let Some(v) = line.strip_prefix("__STATUS__:") {
+            status_code = v.trim().parse::<u16>().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("__CTYPE__:") {
+            content_type = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("__FINAL__:") {
+            if !v.trim().is_empty() {
+                final_url = v.trim().to_string();
+            }
+        }
+    }
+
+    Ok((status_code, content_type, final_url, body_bytes))
+}
+
+fn resolve_relative_url(base_url: &str, candidate: &str) -> String {
+    let trimmed = candidate.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("data:") {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with("//") {
+        let scheme = if base_url.starts_with("http://") { "http:" } else { "https:" };
+        return format!("{scheme}{trimmed}");
+    }
+    if let Some(scheme_end) = base_url.find("://") {
+        let rest = &base_url[scheme_end + 3..];
+        let origin_end = rest.find('/').map(|i| scheme_end + 3 + i).unwrap_or(base_url.len());
+        let origin = &base_url[..origin_end];
+        if trimmed.starts_with('/') {
+            return format!("{origin}{trimmed}");
+        }
+        let dir_end = base_url.rfind('/').filter(|&i| i >= scheme_end + 3).unwrap_or(origin_end);
+        return format!("{}/{}", &base_url[..dir_end], trimmed);
+    }
+    trimmed.to_string()
+}
+
+#[tauri::command]
+async fn fetch_remote_image(url: String, bearer_token: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = url.trim().to_string();
+        if trimmed.starts_with("data:image/") {
+            if let Some(comma_idx) = trimmed.find(";base64,") {
+                let b64 = &trimmed[comma_idx + ";base64,".len()..];
+                let decoded = STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| format!("Data URL ảnh không hợp lệ: {e}"))?;
+                return normalize_image_bytes_to_data_url(decoded, None);
+            }
+            return Err("Chỉ hỗ trợ data URL ảnh dạng base64.".to_string());
+        }
+
+        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            return Err("Đường dẫn ảnh phải bắt đầu bằng https:// hoặc http://".to_string());
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let chrome_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+        // 1. Google Drive file URL
+        if lower.contains("drive.google.com") || lower.contains("docs.google.com") {
+            if let Some(file_id) = extract_drive_file_id_rust(&trimmed) {
+                if let Some(token) = bearer_token.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let api_url = format!(
+                        "https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
+                    );
+                    if let Ok((st, _, _, bytes)) = curl_fetch_bytes(&api_url, Some(chrome_ua), Some(token)) {
+                        if (200..300).contains(&st) {
+                            if let Ok(data_url) = normalize_image_bytes_to_data_url(bytes, None) {
+                                return Ok(data_url);
+                            }
+                        }
+                    }
+                }
+                for cand in [
+                    format!("https://drive.google.com/uc?export=download&id={file_id}"),
+                    format!("https://drive.google.com/thumbnail?id={file_id}&sz=w2048"),
+                ] {
+                    if let Ok((st, _, _, bytes)) = curl_fetch_bytes(&cand, Some(chrome_ua), None) {
+                        if (200..300).contains(&st) {
+                            if let Ok(data_url) = normalize_image_bytes_to_data_url(bytes, None) {
+                                return Ok(data_url);
+                            }
+                        }
+                    }
+                }
+                return Err("Không tải được ảnh từ link Google Drive này (hãy kiểm tra quyền chia sẻ hoặc kết nối Google Drive).".to_string());
+            }
+        }
+
+        // 2. Direct lh3.googleusercontent.com URL
+        if lower.starts_with("https://lh3.googleusercontent.com/")
+            || lower.starts_with("http://lh3.googleusercontent.com/")
+        {
+            let base = strip_lh3_size_suffix(&trimmed);
+            let high_res = format!("{base}=w2048");
+            let mut candidates = vec![high_res];
+            if !candidates.contains(&trimmed) {
+                candidates.push(trimmed.clone());
+            }
+            for cand in candidates {
+                if let Ok((st, _, _, bytes)) = curl_fetch_bytes(&cand, Some(chrome_ua), None) {
+                    if (200..300).contains(&st) {
+                        if let Ok(data_url) = normalize_image_bytes_to_data_url(bytes, None) {
+                            return Ok(data_url);
+                        }
+                    }
+                }
+            }
+            return Err("Không tải được ảnh từ Google Photos CDN.".to_string());
+        }
+
+        // 3. Google Photos share / link URL
+        if lower.contains("photos.app.goo.gl") || lower.contains("photos.google.com") {
+            let crawler_ua = "Mozilla/5.0 (compatible; WhatsApp/2.0)";
+            let is_valid_photo_url = |u: &str| {
+                !u.contains("/ogw/") && !u.contains("/a/") && !u.contains("favicon")
+            };
+
+            let extract_photo_candidate = |html: &str| -> Option<String> {
+                let og_image = extract_meta_content(html, "og:image")
+                    .filter(|u| is_valid_photo_url(u));
+                let lh3_pw: Vec<String> =
+                    collect_matching_urls(html, "https://lh3.googleusercontent.com/")
+                        .into_iter()
+                        .filter(|u| u.contains("/pw/") && is_valid_photo_url(u))
+                        .collect();
+                og_image
+                    .as_ref()
+                    .filter(|u| u.contains("googleusercontent.com/"))
+                    .cloned()
+                    .or_else(|| lh3_pw.into_iter().next())
+                    .or(og_image)
+            };
+
+            let mut best_url: Option<String> = None;
+            if let Ok((_, _, _, html_bytes)) = curl_fetch_bytes(&trimmed, Some(crawler_ua), None) {
+                let html = String::from_utf8_lossy(&html_bytes);
+                best_url = extract_photo_candidate(&html);
+            }
+            if best_url.is_none() {
+                if let Ok((_, _, _, html_bytes)) = curl_fetch_bytes(&trimmed, None, None) {
+                    let html = String::from_utf8_lossy(&html_bytes);
+                    best_url = extract_photo_candidate(&html);
+                }
+            }
+
+            let Some(photo_url) = best_url else {
+                return Err("Ảnh Google Photos này đang ở chế độ riêng tư hoặc không đọc được trực tiếp. Hãy bấm chuột phải vào ảnh trên Google Photos → 'Copy Image' rồi dán (⌘V), hoặc chọn Share → Create link.".to_string());
+            };
+
+            let base = strip_lh3_size_suffix(&photo_url);
+            let mut candidates = vec![format!("{base}=w2048"), format!("{base}=s0")];
+            if !candidates.contains(&photo_url) {
+                candidates.push(photo_url);
+            }
+            for cand in candidates {
+                if let Ok((st, _, _, bytes)) = curl_fetch_bytes(&cand, Some(chrome_ua), None) {
+                    if (200..300).contains(&st) {
+                        if let Ok(data_url) = normalize_image_bytes_to_data_url(bytes, None) {
+                            return Ok(data_url);
+                        }
+                    }
+                }
+            }
+            return Err("Không tải được ảnh độ phân giải cao từ link Google Photos này. Hãy thử Copy Image rồi dán (⌘V).".to_string());
+        }
+
+        // 4. Generic HTTP(S) image or webpage with og:image / twitter:image
+        let (status_code, content_type, final_url, body_bytes) =
+            curl_fetch_bytes(&trimmed, Some(chrome_ua), None)?;
+        if (200..300).contains(&status_code) {
+            if let Ok(data_url) = normalize_image_bytes_to_data_url(body_bytes.clone(), None) {
+                return Ok(data_url);
+            }
+            let ctype_lower = content_type.to_ascii_lowercase();
+            let looks_html = ctype_lower.contains("text/html")
+                || body_bytes
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .copied()
+                    == Some(b'<');
+            if looks_html {
+                let html = String::from_utf8_lossy(&body_bytes);
+                let meta_img = extract_meta_content(&html, "og:image")
+                    .or_else(|| extract_meta_content(&html, "twitter:image"));
+                if let Some(raw_img) = meta_img {
+                    let resolved = resolve_relative_url(&final_url, &raw_img);
+                    if let Ok((st2, _, _, img_bytes)) =
+                        curl_fetch_bytes(&resolved, Some(chrome_ua), None)
+                    {
+                        if (200..300).contains(&st2) {
+                            if let Ok(data_url) = normalize_image_bytes_to_data_url(img_bytes, None)
+                            {
+                                return Ok(data_url);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err("Không tải được ảnh từ đường dẫn này. Hãy thử Copy Image rồi dán (⌘V).".to_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 #[tauri::command]
 async fn read_image_base64(image_path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2036,7 +2808,10 @@ pub fn run() {
             ollama_health_check,
             start_ollama_service,
             ollama_chat_proxy,
-            resolve_video_link
+            resolve_video_link,
+            read_local_image_data_url,
+            read_clipboard_image,
+            fetch_remote_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

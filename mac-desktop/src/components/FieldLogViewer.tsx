@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   ArrowDown,
   ArrowRight,
@@ -18,6 +19,7 @@ import {
   ImagePlus,
   Languages,
   Link2,
+  Loader2,
   MessageSquareText,
   PanelLeftOpen,
   PanelRightOpen,
@@ -37,11 +39,18 @@ import { useAppStore } from '../store/useAppStore';
 import { getDesktopTeamDisplayName } from '../services/driveSyncDesktop';
 import type { ResolvedEntry } from '../types';
 import { ImageCropEditModal } from './ImageCropEditModal';
+import { ReplaceImageModal } from './ReplaceImageModal';
 import { TableImportModal } from './TableImportModal';
 import { ResizableTable } from './ResizableTable';
 import { ShareNoteModal } from './ShareNoteModal';
 import { translateViToEn } from '../utils/translateViToEn';
 import { EmbeddedVideoPlayer } from './EmbeddedVideoPlayer';
+import {
+  extractImageFromPasteEvent,
+  extractImagesFromHtmlDrop,
+  isImagePathLike,
+  readLocalImageAsBlob,
+} from '../services/imageImportDesktop';
 import {
   appendTotalColumn,
   appendTotalRow,
@@ -103,6 +112,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     setSessionSharedTeam,
   } = useAppStore();
   const activeTeamName = getDesktopTeamDisplayName();
+  const isMac =
+    typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
+  const pasteShortcutLabel = isMac ? 'Cmd+V' : 'Ctrl+V';
   const [showTableModal, setShowTableModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -128,12 +140,20 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [translatingId, setTranslatingId] = useState<string | null>(null);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const replaceImageInputRef = useRef<HTMLInputElement | null>(null);
   const [replacingEntry, setReplacingEntry] = useState<{
     entryId: string;
     imagePath?: string | null;
+    src?: string;
     caption: string;
   } | null>(null);
+  const [replaceDropTargetId, setReplaceDropTargetId] = useState<string | null>(null);
+  const [replacingCardId, setReplacingCardId] = useState<string | null>(null);
+  const [replaceErrorToast, setReplaceErrorToast] = useState<string | null>(null);
+  const [modalDroppedFile, setModalDroppedFile] = useState<{ seq: number; path: string } | null>(
+    null
+  );
+  const [isModalNativeDraggingOver, setIsModalNativeDraggingOver] = useState(false);
+  const lastDropHandledAtRef = useRef<number>(0);
   const [armedEntryId, setArmedEntryId] = useState<string | null>(null);
   const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
@@ -228,8 +248,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     e.target.value = '';
   };
 
-  const handlePaste = (e: React.ClipboardEvent) => {
-    if (e.defaultPrevented || !activeSession) return;
+  const handlePaste = async (e: React.ClipboardEvent) => {
+    if (e.defaultPrevented || !activeSession || Boolean(replacingEntry)) return;
     const files = Array.from(e.clipboardData.items)
       .filter((it) => it.type.startsWith('image/'))
       .map((it) => it.getAsFile())
@@ -237,6 +257,19 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     if (files.length > 0) {
       e.preventDefault();
       queueImagesForCaption(files);
+      return;
+    }
+    const html = e.clipboardData.getData('text/html');
+    if (html && /<img[^>]+src=/i.test(html)) {
+      e.preventDefault();
+      try {
+        const res = await extractImageFromPasteEvent(e.nativeEvent, false);
+        if (res) queueImagesForCaption([res.blob]);
+      } catch (err) {
+        setReplaceErrorToast(
+          err instanceof Error ? err.message : typeof err === 'string' ? err : 'Không đọc được ảnh dán.'
+        );
+      }
     }
   };
 
@@ -251,12 +284,13 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     const hasOpenModal =
       showTableModal ||
       Boolean(editingImage) ||
+      Boolean(replacingEntry) ||
       showVideoModal ||
       showShareModal ||
       Boolean(pendingImagePreview);
     if (!activeSession || hasOpenModal) return;
 
-    const onWindowPaste = (e: ClipboardEvent) => {
+    const onWindowPaste = async (e: ClipboardEvent) => {
       if (e.defaultPrevented) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const isEditableTarget = Boolean(
@@ -287,6 +321,23 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       }
 
       if (!isEditableTarget) {
+        try {
+          const pastedImg = await extractImageFromPasteEvent(e, false);
+          if (pastedImg) {
+            e.preventDefault();
+            queueImagesForCaption([pastedImg.blob]);
+            return;
+          }
+        } catch (err) {
+          setReplaceErrorToast(
+            err instanceof Error
+              ? err.message
+              : typeof err === 'string'
+                ? err
+                : 'Không đọc được ảnh từ Clipboard.'
+          );
+          return;
+        }
         const pastedText = e.clipboardData?.getData('text/plain') || '';
         if (pastedText.trim()) {
           e.preventDefault();
@@ -300,14 +351,199 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     return () => window.removeEventListener('paste', onWindowPaste);
   });
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleReplaceCardWithBlob = async (entryId: string, blob: Blob) => {
+    if (!activeSession) return;
+    const target = activeSession.entries.find(
+      (x) => x.id === entryId && x.type === 'image_note'
+    );
+    if (!target) return;
+    setReplacingCardId(entryId);
+    setReplaceErrorToast(null);
+    try {
+      await replaceImageNote(
+        activeSession.session_path,
+        target.id,
+        target.image_path,
+        blob,
+        target.caption || '',
+        imageMaxWidth
+      );
+    } catch (err) {
+      setReplaceErrorToast(
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Không thể thay thế ảnh.'
+      );
+    } finally {
+      setReplacingCardId(null);
+    }
+  };
+
+  // Refs for Tauri native OS drag-drop listener (Finder, Photos, Preview, etc.)
+  const dragContextRef = useRef({
+    activeSession,
+    replacingEntry,
+    imageMaxWidth,
+    queueImagesForCaption,
+    handleReplaceCardWithBlob,
+  });
+  dragContextRef.current = {
+    activeSession,
+    replacingEntry,
+    imageMaxWidth,
+    queueImagesForCaption,
+    handleReplaceCardWithBlob,
+  };
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    const findEntryIdAtPos = (pos?: { x: number; y: number }): string | null => {
+      if (!pos) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const el = document.elementFromPoint(pos.x / dpr, pos.y / dpr);
+      return (
+        el
+          ?.closest('[data-replace-image-entry-id]')
+          ?.getAttribute('data-replace-image-entry-id') || null
+      );
+    };
+
+    const isInsideViewerAtPos = (pos?: { x: number; y: number }): boolean => {
+      if (!pos || !viewerSectionRef.current) return false;
+      const dpr = window.devicePixelRatio || 1;
+      const el = document.elementFromPoint(pos.x / dpr, pos.y / dpr);
+      return Boolean(el && viewerSectionRef.current.contains(el));
+    };
+
+    void getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (disposed) return;
+        const ctx = dragContextRef.current;
+        const payload = event.payload;
+
+        if (payload.type === 'enter' || payload.type === 'over') {
+          if (ctx.replacingEntry) {
+            setIsModalNativeDraggingOver(true);
+            setReplaceDropTargetId(null);
+            setIsDraggingOver(false);
+            return;
+          }
+          if (!ctx.activeSession) return;
+          const targetId = findEntryIdAtPos(payload.position);
+          if (targetId) {
+            setReplaceDropTargetId(targetId);
+            setIsDraggingOver(false);
+          } else if (isInsideViewerAtPos(payload.position)) {
+            setReplaceDropTargetId(null);
+            setIsDraggingOver(true);
+          } else {
+            setReplaceDropTargetId(null);
+            setIsDraggingOver(false);
+          }
+          return;
+        }
+
+        if (payload.type === 'leave') {
+          setIsModalNativeDraggingOver(false);
+          setReplaceDropTargetId(null);
+          setIsDraggingOver(false);
+          return;
+        }
+
+        if (payload.type === 'drop') {
+          setIsModalNativeDraggingOver(false);
+          setReplaceDropTargetId(null);
+          setIsDraggingOver(false);
+
+          const imagePaths = (payload.paths || []).filter((p) => isImagePathLike(p));
+          if (imagePaths.length === 0) return;
+
+          lastDropHandledAtRef.current = Date.now();
+
+          if (ctx.replacingEntry) {
+            setModalDroppedFile({ seq: Date.now(), path: imagePaths[0] });
+            return;
+          }
+
+          if (!ctx.activeSession) return;
+
+          const targetId = findEntryIdAtPos(payload.position);
+          if (targetId) {
+            try {
+              const res = await readLocalImageAsBlob(imagePaths[0]);
+              await ctx.handleReplaceCardWithBlob(targetId, res.blob);
+            } catch (err) {
+              setReplaceErrorToast(
+                err instanceof Error
+                  ? err.message
+                  : typeof err === 'string'
+                    ? err
+                    : 'Không đọc được ảnh được kéo thả.'
+              );
+            }
+            return;
+          }
+
+          if (isInsideViewerAtPos(payload.position)) {
+            try {
+              const loaded = await Promise.all(imagePaths.map((p) => readLocalImageAsBlob(p)));
+              const blobs = loaded.map((r) => r.blob);
+              if (blobs.length > 0) {
+                ctx.queueImagesForCaption(blobs);
+              }
+            } catch (err) {
+              setReplaceErrorToast(
+                err instanceof Error
+                  ? err.message
+                  : typeof err === 'string'
+                    ? err
+                    : 'Không đọc được ảnh được kéo thả.'
+              );
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Ignore if running outside Tauri webview
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingOver(false);
-    if (!activeSession) return;
+    setReplaceDropTargetId(null);
+    if (!activeSession || replacingEntry) return;
     if (draggedEntryId || e.dataTransfer.types.includes('application/x-notesync-entry')) return;
-    const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
-    if (files.length > 0) {
-      queueImagesForCaption(files);
+    if (Date.now() - lastDropHandledAtRef.current < 250) return;
+    try {
+      const res = await extractImagesFromHtmlDrop(e.dataTransfer);
+      if (res.blobs.length > 0) {
+        queueImagesForCaption(res.blobs);
+      }
+    } catch (err) {
+      setReplaceErrorToast(
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Không tải được ảnh được kéo thả.'
+      );
     }
   };
 
@@ -691,33 +927,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           <input
             ref={imageInputRef}
             type="file"
-            accept="image/*"
+            accept="image/*,.heic,.heif,.tif,.tiff"
             multiple
             onChange={handleImageFilePicked}
-            className="hidden"
-          />
-          <input
-            ref={replaceImageInputRef}
-            type="file"
-            accept="image/*"
-            onChange={async (e) => {
-              const file = e.target.files?.[0];
-              e.target.value = '';
-              if (!file || !activeSession || !replacingEntry) {
-                setReplacingEntry(null);
-                return;
-              }
-              const target = replacingEntry;
-              setReplacingEntry(null);
-              await replaceImageNote(
-                activeSession.session_path,
-                target.entryId,
-                target.imagePath,
-                file,
-                target.caption,
-                imageMaxWidth
-              );
-            }}
             className="hidden"
           />
           <div className="flex shrink-0 items-center gap-1.5">
@@ -725,7 +937,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
               type="button"
               onClick={() => imageInputRef.current?.click()}
               className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
-              title="Add image note (or paste Cmd+V / drag & drop)"
+              title={`Add image note (or paste ${pasteShortcutLabel} / drag & drop)`}
             >
               <ImagePlus className="h-3.5 w-3.5" />
               Image
@@ -774,7 +986,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                   }
                 }
               }}
-              placeholder="Quick note or Cmd+V text/image (Shift+Enter xuống dòng)..."
+              placeholder={`Quick note or ${pasteShortcutLabel} text/image (Shift+Enter xuống dòng)...`}
               className="max-h-28 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs leading-snug text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
             />
             <button
@@ -795,6 +1007,14 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
             <span>{translateError}</span>
             <button type="button" onClick={() => setTranslateError(null)}>
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+        {replaceErrorToast && (
+          <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700">
+            <span>{replaceErrorToast}</span>
+            <button type="button" onClick={() => setReplaceErrorToast(null)}>
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
@@ -846,10 +1066,14 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             };
 
             const isDropTarget = dragOverEntryId === entry.id && draggedEntryId !== entry.id;
+            const isInternalEntryDrag =
+              Boolean(draggedEntryId) ||
+              false;
 
             return (
               <div
                 key={entry.id}
+                data-replace-image-entry-id={entry.type === 'image_note' ? entry.id : undefined}
                 draggable={armedEntryId === entry.id}
                 onDragStart={(e) => {
                   e.dataTransfer.setData('application/x-notesync-entry', entry.id);
@@ -858,37 +1082,81 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                   setDraggedEntryId(entry.id);
                 }}
                 onDragOver={(e) => {
-                  if (!draggedEntryId && !e.dataTransfer.types.includes('application/x-notesync-entry')) {
+                  const isEntryDrag =
+                    isInternalEntryDrag ||
+                    e.dataTransfer.types.includes('application/x-notesync-entry');
+                  if (isEntryDrag) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    setDragOverEntryId(entry.id);
+                    setDragOverPosition(pos);
                     return;
                   }
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-                  setDragOverEntryId(entry.id);
-                  setDragOverPosition(pos);
+                  if (entry.type === 'image_note') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setReplaceDropTargetId(entry.id);
+                    setIsDraggingOver(false);
+                  }
                 }}
-                onDragLeave={() => {
+                onDragLeave={(e) => {
                   if (dragOverEntryId === entry.id) setDragOverEntryId(null);
+                  if (
+                    replaceDropTargetId === entry.id &&
+                    !e.currentTarget.contains(e.relatedTarget as Node | null)
+                  ) {
+                    setReplaceDropTargetId(null);
+                  }
                 }}
                 onDrop={(e) => {
-                  if (!draggedEntryId && !e.dataTransfer.types.includes('application/x-notesync-entry')) {
+                  const isEntryDrag =
+                    isInternalEntryDrag ||
+                    e.dataTransfer.types.includes('application/x-notesync-entry');
+                  if (isEntryDrag) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    void handleDropDesktopEntry(e, pos);
                     return;
                   }
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-                  void handleDropDesktopEntry(e, pos);
+                  if (entry.type === 'image_note') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setReplaceDropTargetId(null);
+                    setIsDraggingOver(false);
+                    if (Date.now() - lastDropHandledAtRef.current < 250) return;
+                    void (async () => {
+                      try {
+                        const res = await extractImagesFromHtmlDrop(e.dataTransfer);
+                        if (res.blobs.length > 0) {
+                          await handleReplaceCardWithBlob(entry.id, res.blobs[0]);
+                        }
+                      } catch (err) {
+                        setReplaceErrorToast(
+                          err instanceof Error
+                            ? err.message
+                            : typeof err === 'string'
+                              ? err
+                              : 'Không tải được ảnh được kéo thả.'
+                        );
+                      }
+                    })();
+                  }
                 }}
                 onDragEnd={() => {
                   setArmedEntryId(null);
                   setDraggedEntryId(null);
                   setDragOverEntryId(null);
+                  setReplaceDropTargetId(null);
                 }}
                 className={`overflow-hidden rounded-2xl border bg-white shadow-2xs transition ${
                   draggedEntryId === entry.id
                     ? 'opacity-50 border-amber-300'
+                    : replaceDropTargetId === entry.id
+                    ? 'border-blue-500 ring-2 ring-blue-400/50'
                     : isDropTarget && dragOverPosition === 'before'
                     ? 'border-slate-200 border-t-4 border-t-amber-500 ring-1 ring-amber-400/30'
                     : isDropTarget && dragOverPosition === 'after'
@@ -965,12 +1233,12 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                           setReplacingEntry({
                             entryId: entry.id,
                             imagePath: entry.image_path,
+                            src: imgDataUrl,
                             caption: entry.caption || '',
                           });
-                          replaceImageInputRef.current?.click();
                         }}
                         className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                        title="Replace with another image (keep position)"
+                        title="Thay thế ảnh (từ ứng dụng khác, Google Photos, Clipboard hoặc file)"
                       >
                         <ImagePlus className="h-3 w-3" />
                         Replace
@@ -1049,7 +1317,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                     )}
                   </div>
                 ) : entry.type === 'image_note' ? (
-                  <div>
+                  <div className="relative">
                     {imgDataUrl ? (
                       <button
                         type="button"
@@ -1066,6 +1334,20 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                     ) : (
                       <div className="flex h-28 items-center justify-center bg-slate-100 text-xs text-slate-400">
                         Loading {entry.image_file}...
+                      </div>
+                    )}
+                    {replaceDropTargetId === entry.id && (
+                      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 border-2 border-dashed border-blue-500 bg-blue-50/90 text-blue-700">
+                        <ImagePlus className="h-6 w-6" />
+                        <span className="text-xs font-bold">
+                          Thả ảnh vào đây để thay thế (Replace)
+                        </span>
+                      </div>
+                    )}
+                    {replacingCardId === entry.id && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-white/85 text-blue-700 backdrop-blur-2xs">
+                        <Loader2 className="h-5 w-5 animate-spin" />
+                        <span className="text-xs font-bold">Đang thay thế ảnh...</span>
                       </div>
                     )}
                     {entry.caption && (
@@ -1421,6 +1703,36 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             const blob = new Blob([new Uint8Array(pngBytes)], { type: 'image/png' });
             await addImageNote(activeSession.session_path, blob, cap, 0);
             setEditingImage(null);
+          }}
+        />
+      )}
+
+      {/* Replace Image Modal */}
+      {replacingEntry && activeSession && (
+        <ReplaceImageModal
+          currentImageSrc={replacingEntry.src}
+          initialCaption={replacingEntry.caption}
+          initialMaxWidth={imageMaxWidth}
+          droppedFileTrigger={modalDroppedFile}
+          isNativeDraggingOver={isModalNativeDraggingOver}
+          onCancel={() => {
+            setReplacingEntry(null);
+            setModalDroppedFile(null);
+            setIsModalNativeDraggingOver(false);
+          }}
+          onConfirm={async (blob, caption, chosenMaxWidth) => {
+            setImageMaxWidth(chosenMaxWidth);
+            await replaceImageNote(
+              activeSession.session_path,
+              replacingEntry.entryId,
+              replacingEntry.imagePath,
+              blob,
+              caption,
+              chosenMaxWidth
+            );
+            setReplacingEntry(null);
+            setModalDroppedFile(null);
+            setIsModalNativeDraggingOver(false);
           }}
         />
       )}

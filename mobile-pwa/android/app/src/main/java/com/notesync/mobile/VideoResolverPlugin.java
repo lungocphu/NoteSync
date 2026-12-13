@@ -1,5 +1,6 @@
 package com.notesync.mobile;
 
+import android.util.Base64;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -52,6 +53,289 @@ public class VideoResolverPlugin extends Plugin {
                 call.reject("Failed to resolve video link: " + e.getMessage(), e);
             }
         });
+    }
+
+    @PluginMethod
+    public void fetchImage(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        String bearerToken = call.getString("bearerToken", null);
+        if (rawUrl == null || (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://"))) {
+            call.reject("Đường dẫn ảnh phải bắt đầu bằng https:// hoặc http://");
+            return;
+        }
+        final String targetUrl = rawUrl.trim();
+        executor.execute(() -> {
+            try {
+                String dataUrl = fetchImageInternal(targetUrl, bearerToken);
+                JSObject out = new JSObject();
+                out.put("dataUrl", dataUrl);
+                call.resolve(out);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "Không tải được ảnh.", e);
+            }
+        });
+    }
+
+    private static final class FetchedResponse {
+        final int statusCode;
+        final String contentType;
+        final String finalUrl;
+        final byte[] body;
+
+        FetchedResponse(int statusCode, String contentType, String finalUrl, byte[] body) {
+            this.statusCode = statusCode;
+            this.contentType = contentType;
+            this.finalUrl = finalUrl;
+            this.body = body;
+        }
+    }
+
+    private FetchedResponse fetchBytesWithRedirects(
+        String rawUrl,
+        String userAgent,
+        String bearerToken,
+        int maxBytes
+    ) throws Exception {
+        String currentUrl = rawUrl;
+        HttpURLConnection conn = null;
+        for (int hop = 0; hop < 6; hop++) {
+            URL u = new URL(currentUrl);
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            if (userAgent != null && !userAgent.isEmpty()) {
+                conn.setRequestProperty("User-Agent", userAgent);
+            }
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9,vi;q=0.8");
+            if (bearerToken != null && !bearerToken.trim().isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken.trim());
+            }
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) break;
+                URL nextUrl = new URL(u, loc);
+                currentUrl = nextUrl.toString();
+                continue;
+            }
+            break;
+        }
+
+        if (conn == null) {
+            throw new Exception("Không kết nối được tới đường dẫn ảnh.");
+        }
+
+        int code = conn.getResponseCode();
+        String ctype = conn.getContentType();
+        if (ctype == null) ctype = "";
+        byte[] body = new byte[0];
+        try (InputStream is = code < 400 ? conn.getInputStream() : conn.getErrorStream()) {
+            if (is != null) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int read;
+                while ((read = is.read(buf)) != -1) {
+                    total += read;
+                    if (total > maxBytes) {
+                        throw new Exception("Ảnh quá lớn (> 25 MB).");
+                    }
+                    bos.write(buf, 0, read);
+                }
+                body = bos.toByteArray();
+            }
+        } finally {
+            conn.disconnect();
+        }
+        return new FetchedResponse(code, ctype, currentUrl, body);
+    }
+
+    private static String detectImageMime(byte[] bytes) {
+        if (bytes == null || bytes.length < 4) return null;
+        if ((bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if ((bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') {
+            return "image/png";
+        }
+        if (
+            bytes.length >= 12
+                && bytes[0] == 'R'
+                && bytes[1] == 'I'
+                && bytes[2] == 'F'
+                && bytes[3] == 'F'
+                && bytes[8] == 'W'
+                && bytes[9] == 'E'
+                && bytes[10] == 'B'
+                && bytes[11] == 'P'
+        ) {
+            return "image/webp";
+        }
+        if (bytes.length >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F') {
+            return "image/gif";
+        }
+        return null;
+    }
+
+    private static String bytesToDataUrlIfImage(byte[] bytes) {
+        String mime = detectImageMime(bytes);
+        if (mime == null) return null;
+        String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+        return "data:" + mime + ";base64," + b64;
+    }
+
+    private static String stripLh3SizeSuffix(String url) {
+        String noQuery = url.split("\\?")[0];
+        int lastSlash = noQuery.lastIndexOf('/');
+        if (lastSlash >= 0) {
+            int eqIdx = noQuery.indexOf('=', lastSlash);
+            if (eqIdx >= 0) {
+                return noQuery.substring(0, eqIdx);
+            }
+        }
+        return noQuery;
+    }
+
+    private static String extractDriveFileId(String rawUrl) {
+        String[] patterns = new String[] {
+            "/file/d/([a-zA-Z0-9_-]{12,})",
+            "/d/([a-zA-Z0-9_-]{12,})",
+            "[?&]id=([a-zA-Z0-9_-]{12,})"
+        };
+        for (String pat : patterns) {
+            Matcher m = Pattern.compile(pat).matcher(rawUrl);
+            if (m.find()) {
+                return m.group(1);
+            }
+        }
+        return null;
+    }
+
+    private String fetchImageInternal(String rawUrl, String bearerToken) throws Exception {
+        final int maxImageBytes = 25 * 1024 * 1024;
+        final int maxHtmlBytes = 1_500_000;
+        String lower = rawUrl.toLowerCase(Locale.US);
+
+        // 1. Google Drive
+        if (lower.contains("drive.google.com") || lower.contains("docs.google.com")) {
+            String fileId = extractDriveFileId(rawUrl);
+            if (fileId != null) {
+                if (bearerToken != null && !bearerToken.trim().isEmpty()) {
+                    try {
+                        FetchedResponse res = fetchBytesWithRedirects(
+                            "https://www.googleapis.com/drive/v3/files/" + fileId + "?alt=media&supportsAllDrives=true",
+                            USER_AGENT,
+                            bearerToken,
+                            maxImageBytes
+                        );
+                        if (res.statusCode >= 200 && res.statusCode < 300) {
+                            String dataUrl = bytesToDataUrlIfImage(res.body);
+                            if (dataUrl != null) return dataUrl;
+                        }
+                    } catch (Exception ignored) {}
+                }
+                String[] cands = new String[] {
+                    "https://drive.google.com/uc?export=download&id=" + fileId,
+                    "https://drive.google.com/thumbnail?id=" + fileId + "&sz=w2048"
+                };
+                for (String cand : cands) {
+                    try {
+                        FetchedResponse res = fetchBytesWithRedirects(cand, USER_AGENT, null, maxImageBytes);
+                        if (res.statusCode >= 200 && res.statusCode < 300) {
+                            String dataUrl = bytesToDataUrlIfImage(res.body);
+                            if (dataUrl != null) return dataUrl;
+                        }
+                    } catch (Exception ignored) {}
+                }
+                throw new Exception("Không tải được ảnh từ link Google Drive này.");
+            }
+        }
+
+        // 2. Direct lh3.googleusercontent.com
+        if (lower.startsWith("https://lh3.googleusercontent.com/")
+            || lower.startsWith("http://lh3.googleusercontent.com/")) {
+            String base = stripLh3SizeSuffix(rawUrl);
+            for (String cand : new String[] { base + "=w2048", rawUrl }) {
+                try {
+                    FetchedResponse res = fetchBytesWithRedirects(cand, USER_AGENT, null, maxImageBytes);
+                    if (res.statusCode >= 200 && res.statusCode < 300) {
+                        String dataUrl = bytesToDataUrlIfImage(res.body);
+                        if (dataUrl != null) return dataUrl;
+                    }
+                } catch (Exception ignored) {}
+            }
+            throw new Exception("Không tải được ảnh từ Google Photos CDN.");
+        }
+
+        // 3. Google Photos share links
+        if (lower.contains("photos.app.goo.gl") || lower.contains("photos.google.com")) {
+            FetchedResponse pageRes = fetchBytesWithRedirects(rawUrl, CRAWLER_USER_AGENT, null, maxHtmlBytes);
+            String html = new String(pageRes.body, StandardCharsets.UTF_8);
+            String photoUrl = findBestGooglePhotosImage(html);
+            if (photoUrl == null) {
+                FetchedResponse retryRes = fetchBytesWithRedirects(rawUrl, USER_AGENT, null, maxHtmlBytes);
+                html = new String(retryRes.body, StandardCharsets.UTF_8);
+                photoUrl = findBestGooglePhotosImage(html);
+            }
+            if (photoUrl == null) {
+                throw new Exception(
+                    "Ảnh Google Photos này đang ở chế độ riêng tư hoặc không đọc được trực tiếp. Hãy chọn Share → Create link hoặc Copy Image rồi dán."
+                );
+            }
+            String base = stripLh3SizeSuffix(photoUrl);
+            for (String cand : new String[] { base + "=w2048", base + "=s0", photoUrl }) {
+                try {
+                    FetchedResponse imgRes = fetchBytesWithRedirects(cand, USER_AGENT, null, maxImageBytes);
+                    if (imgRes.statusCode >= 200 && imgRes.statusCode < 300) {
+                        String dataUrl = bytesToDataUrlIfImage(imgRes.body);
+                        if (dataUrl != null) return dataUrl;
+                    }
+                } catch (Exception ignored) {}
+            }
+            throw new Exception("Không tải được ảnh từ link Google Photos này.");
+        }
+
+        // 4. Generic image or webpage with og:image
+        FetchedResponse res = fetchBytesWithRedirects(rawUrl, USER_AGENT, null, maxImageBytes);
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+            String direct = bytesToDataUrlIfImage(res.body);
+            if (direct != null) return direct;
+
+            String html = new String(res.body, StandardCharsets.UTF_8);
+            String ogImg = extractMetaContent(html, "og:image");
+            if (ogImg == null) ogImg = extractMetaContent(html, "twitter:image");
+            if (ogImg != null && !ogImg.isEmpty()) {
+                String resolved = new URL(new URL(res.finalUrl), ogImg).toString();
+                FetchedResponse imgRes = fetchBytesWithRedirects(resolved, USER_AGENT, null, maxImageBytes);
+                if (imgRes.statusCode >= 200 && imgRes.statusCode < 300) {
+                    String dataUrl = bytesToDataUrlIfImage(imgRes.body);
+                    if (dataUrl != null) return dataUrl;
+                }
+            }
+        }
+
+        throw new Exception("Không tải được ảnh từ đường dẫn này.");
+    }
+
+    private static String findBestGooglePhotosImage(String html) {
+        if (html == null || html.isEmpty()) return null;
+        String ogImage = extractMetaContent(html, "og:image");
+        if (ogImage != null && !ogImage.contains("/ogw/") && !ogImage.contains("/a/") && ogImage.contains("googleusercontent.com/")) {
+            return ogImage;
+        }
+        Set<String> lh3 = new LinkedHashSet<>();
+        collectMatchingUrls(html, "https://lh3.googleusercontent.com/", lh3);
+        for (String cand : lh3) {
+            if (cand.contains("/pw/") && !cand.contains("/ogw/") && !cand.contains("/a/")) {
+                return cand;
+            }
+        }
+        if (ogImage != null && !ogImage.contains("/ogw/") && !ogImage.contains("/a/")) {
+            return ogImage;
+        }
+        return null;
     }
 
     private JSObject resolveInternal(String rawUrl) throws Exception {

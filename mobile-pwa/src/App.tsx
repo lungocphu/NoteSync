@@ -76,7 +76,9 @@ import { ShareNoteModal } from './components/ShareNoteModal';
 import { SyncStatusPill } from './components/SyncStatusPill';
 import { TableNoteModal } from './components/TableNoteModal';
 import { VideoNoteModal } from './components/VideoNoteModal';
+import { ReplaceImageModal } from './components/ReplaceImageModal';
 import { EmbeddedVideoPlayer } from './components/EmbeddedVideoPlayer';
+import { extractImageFromDropMobile } from './services/imageImportMobile';
 import { VoiceInputButton } from './components/VoiceInputButton';
 import { SpreadsheetTable } from './components/SpreadsheetTable';
 import {
@@ -171,7 +173,13 @@ export function App() {
   const [showShareModal, setShowShareModal] = useState(false);
   const [showNewSessionDialog, setShowNewSessionDialog] = useState(false);
   const [showVideoModal, setShowVideoModal] = useState(false);
-  const [replacingEntryId, setReplacingEntryId] = useState<string | null>(null);
+  const [replacingEntry, setReplacingEntry] = useState<{
+    id: string;
+    imageUrl?: string;
+    caption: string;
+  } | null>(null);
+  const [replaceDropTargetId, setReplaceDropTargetId] = useState<string | null>(null);
+  const [replacingCardId, setReplacingCardId] = useState<string | null>(null);
   const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
   const [dragOverPosition, setDragOverPosition] = useState<'before' | 'after'>('before');
@@ -234,7 +242,6 @@ export function App() {
 
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
-  const replaceImageInputRef = useRef<HTMLInputElement | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef<number>(0);
@@ -1163,59 +1170,48 @@ export function App() {
     syncAbortRef.current?.abort();
   };
 
-  const handleReplaceImageFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !activeSession || !replacingEntryId) {
-      setReplacingEntryId(null);
-      return;
-    }
-    const targetId = replacingEntryId;
-    setReplacingEntryId(null);
-    try {
-      const savedMax = Number(
-        localStorage.getItem('linelog_annotator_max_width') ??
-          localStorage.getItem('notesync_image_max_width') ??
-          '1600'
-      );
-      const maxWidth = Number.isFinite(savedMax) && savedMax >= 0 ? savedMax : 1600;
-      const resizedBlob = await new Promise<Blob>((resolve) => {
-        if (maxWidth === 0) {
-          resolve(file);
+  const replaceEntryWithBlob = async (entryId: string, rawBlob: Blob, caption?: string) => {
+    if (!activeSession) return;
+    const savedMax = Number(
+      localStorage.getItem('linelog_annotator_max_width') ??
+        localStorage.getItem('notesync_image_max_width') ??
+        '1600'
+    );
+    const maxWidth = Number.isFinite(savedMax) && savedMax >= 0 ? savedMax : 1600;
+    const resizedBlob = await new Promise<Blob>((resolve) => {
+      if (maxWidth === 0) {
+        resolve(rawBlob);
+        return;
+      }
+      const img = new Image();
+      const url = URL.createObjectURL(rawBlob);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawBlob);
           return;
         }
-        const img = new Image();
-        const url = URL.createObjectURL(file);
-        img.onload = () => {
-          URL.revokeObjectURL(url);
-          const scale = img.width > maxWidth ? maxWidth / img.width : 1;
-          const w = Math.max(1, Math.round(img.width * scale));
-          const h = Math.max(1, Math.round(img.height * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve(file);
-            return;
-          }
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, w, h);
-          ctx.drawImage(img, 0, 0, w, h);
-          canvas.toBlob((b) => resolve(b || file), 'image/jpeg', 0.85);
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(url);
-          resolve(file);
-        };
-        img.src = url;
-      });
-      await replaceImageNote(activeSession.session_id, targetId, resizedBlob);
-      await loadSessions();
-      void triggerAutoSync(activeSession.session_id);
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Failed to replace image');
-    }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        canvas.toBlob((b) => resolve(b || rawBlob), 'image/jpeg', 0.85);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(rawBlob);
+      };
+      img.src = url;
+    });
+    await replaceImageNote(activeSession.session_id, entryId, resizedBlob, caption);
+    await loadSessions();
+    void triggerAutoSync(activeSession.session_id);
   };
 
   const handleMoveEntry = async (entryId: string, delta: -1 | 1) => {
@@ -2068,17 +2064,50 @@ export function App() {
                   onDragOver={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    const isExternalImageDrag =
+                      !draggedEntryId &&
+                      entry.type === 'image_note' &&
+                      (e.dataTransfer.types.includes('Files') ||
+                        e.dataTransfer.types.includes('text/uri-list') ||
+                        e.dataTransfer.types.includes('text/html'));
+                    if (isExternalImageDrag) {
+                      setReplaceDropTargetId(entry.id);
+                      return;
+                    }
                     const rect = e.currentTarget.getBoundingClientRect();
                     const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
                     setDragOverEntryId(entry.id);
                     setDragOverPosition(pos);
                   }}
-                  onDragLeave={() => {
+                  onDragLeave={(e) => {
                     if (dragOverEntryId === entry.id) setDragOverEntryId(null);
+                    if (
+                      replaceDropTargetId === entry.id &&
+                      !e.currentTarget.contains(e.relatedTarget as Node | null)
+                    ) {
+                      setReplaceDropTargetId(null);
+                    }
                   }}
                   onDrop={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    if (replaceDropTargetId === entry.id || (!draggedEntryId && entry.type === 'image_note' && (e.dataTransfer.files.length > 0 || e.dataTransfer.types.includes('text/uri-list') || e.dataTransfer.types.includes('text/html')))) {
+                      setReplaceDropTargetId(null);
+                      void (async () => {
+                        setReplacingCardId(entry.id);
+                        try {
+                          const res = await extractImageFromDropMobile(e.dataTransfer);
+                          if (res) {
+                            await replaceEntryWithBlob(entry.id, res.blob);
+                          }
+                        } catch (err) {
+                          setSyncError(err instanceof Error ? err.message : 'Không thể thay thế ảnh.');
+                        } finally {
+                          setReplacingCardId(null);
+                        }
+                      })();
+                      return;
+                    }
                     const rect = e.currentTarget.getBoundingClientRect();
                     const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
                     const fromId = e.dataTransfer.getData('text/plain') || undefined;
@@ -2087,10 +2116,13 @@ export function App() {
                   onDragEnd={() => {
                     setDraggedEntryId(null);
                     setDragOverEntryId(null);
+                    setReplaceDropTargetId(null);
                   }}
                   className={`overflow-hidden rounded-2xl border bg-white shadow-sm transition dark:bg-slate-900 ${
                     draggedEntryId === entry.id
                       ? 'opacity-50 border-amber-300'
+                      : replaceDropTargetId === entry.id
+                      ? 'border-blue-500 ring-2 ring-blue-400/50'
                       : isDropTarget && dragOverPosition === 'before'
                       ? 'border-slate-200 border-t-4 border-t-amber-500 ring-1 ring-amber-400/30 dark:border-slate-800'
                       : isDropTarget && dragOverPosition === 'after'
@@ -2200,11 +2232,14 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            setReplacingEntryId(entry.id);
-                            replaceImageInputRef.current?.click();
+                            setReplacingEntry({
+                              id: entry.id,
+                              imageUrl: imageUrls[entry.image_file],
+                              caption: entry.caption || '',
+                            });
                           }}
                           className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800"
-                          title="Replace image (keep position)"
+                          title="Thay thế ảnh (Clipboard, Google Photos, kéo thả hoặc file)"
                         >
                           <ImagePlus className="h-3.5 w-3.5" />
                         </button>
@@ -2254,7 +2289,7 @@ export function App() {
                       )}
                     </div>
                   ) : entry.type === 'image_note' ? (
-                    <div>
+                    <div className="relative">
                       {imageUrls[entry.image_file] ? (
                         <button
                           type="button"
@@ -2270,6 +2305,17 @@ export function App() {
                       ) : (
                         <div className="flex h-36 items-center justify-center bg-slate-100 text-xs text-slate-500 dark:bg-slate-950">
                           Loading {entry.image_file}...
+                        </div>
+                      )}
+                      {replaceDropTargetId === entry.id && (
+                        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 border-2 border-dashed border-blue-500 bg-blue-50/90 text-blue-700">
+                          <ImagePlus className="h-6 w-6" />
+                          <span className="text-xs font-bold">Thả ảnh để thay thế</span>
+                        </div>
+                      )}
+                      {replacingCardId === entry.id && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-white/85 text-xs font-bold text-blue-700">
+                          Đang thay thế ảnh...
                         </div>
                       )}
                       {entry.caption && (
@@ -2463,13 +2509,6 @@ export function App() {
               accept="image/*"
               multiple
               onChange={handlePhotoSelected}
-              className="hidden"
-            />
-            <input
-              ref={replaceImageInputRef}
-              type="file"
-              accept="image/*"
-              onChange={handleReplaceImageFileSelected}
               className="hidden"
             />
             <button
@@ -2715,6 +2754,19 @@ export function App() {
         <VideoNoteModal
           onClose={() => setShowVideoModal(false)}
           onSave={handleSaveVideoNote}
+        />
+      )}
+
+      {/* Replace Image Modal */}
+      {replacingEntry && activeSession && (
+        <ReplaceImageModal
+          currentImageSrc={replacingEntry.imageUrl}
+          initialCaption={replacingEntry.caption}
+          onCancel={() => setReplacingEntry(null)}
+          onConfirm={async (blob, caption) => {
+            await replaceEntryWithBlob(replacingEntry.id, blob, caption);
+            setReplacingEntry(null);
+          }}
         />
       )}
 
