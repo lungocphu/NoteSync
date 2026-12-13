@@ -20,6 +20,7 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const TEAM_FOLDER_STORAGE_KEY = 'notesync_team_folder';
 const TEAM_FOLDER_NAME_STORAGE_KEY = 'notesync_team_folder_name';
 const CACHED_ROOT_FOLDER_KEY = 'notesync_cached_root_folder_v1';
+const CACHED_PERSONAL_ROOT_FOLDER_KEY = 'notesync_cached_personal_root_folder_v1';
 const CLIENT_ID_STORAGE_KEY = 'linelog_google_client_id';
 const ANDROID_CLIENT_ID_STORAGE_KEY = 'linelog_google_android_client_id';
 const IOS_CLIENT_ID_STORAGE_KEY = 'linelog_google_ios_client_id';
@@ -1487,12 +1488,16 @@ async function pullUpdatesFromDrive(
     justUploadedFolderIds?: Set<string>;
     activeFolderName?: string;
     forceActiveCheck?: boolean;
+    prefetchedRemoteJsonFiles?: Array<{ id: string; parents?: string[]; modifiedTime?: string }>;
+    skipTeamTaggedRemotes?: boolean;
   }
 ): Promise<number> {
   onProgress?.('Checking latest updates from Drive...');
   const [remoteFolders, remoteJsonFiles] = await Promise.all([
     listChildFolders(token, noteSyncRootId, signal),
-    listRemoteSessionJsonFiles(token, signal),
+    opts?.prefetchedRemoteJsonFiles
+      ? Promise.resolve(opts.prefetchedRemoteJsonFiles)
+      : listRemoteSessionJsonFiles(token, signal),
   ]);
 
   const folderById = new Map<string, { id: string; name: string; modifiedTime?: string }>();
@@ -1553,8 +1558,11 @@ async function pullUpdatesFromDrive(
       localIdByFolderId.get(rf.id) ||
       localIdByFolderName.get(rf.name);
     const isActiveFolder = Boolean(opts?.activeFolderName && rf.name === opts.activeFolderName);
+    const currentLocal = matchedSessionId ? await db.sessions.get(matchedSessionId) : undefined;
+    if (opts?.skipTeamTaggedRemotes && currentLocal && Boolean(currentLocal.shared_team)) {
+      return;
+    }
     if (matchedSessionId && !(opts?.forceActiveCheck && isActiveFolder)) {
-      const currentLocal = await db.sessions.get(matchedSessionId);
       if (
         currentLocal &&
         currentLocal.drive_json_modified_time &&
@@ -1570,7 +1578,14 @@ async function pullUpdatesFromDrive(
     const remoteJson = JSON.parse(jsonText) as SessionJson;
     const localMatch =
       (await db.sessions.get(remoteJson.session_id)) ||
-      (matchedSessionId ? await db.sessions.get(matchedSessionId) : undefined);
+      currentLocal;
+
+    if (
+      opts?.skipTeamTaggedRemotes &&
+      (Boolean(remoteJson.shared_team) || Boolean(localMatch?.shared_team))
+    ) {
+      return;
+    }
 
     if (!localMatch) {
       onProgress?.(`Downloading ${remoteJson.title}...`);
@@ -1807,10 +1822,41 @@ let cachedRootFolder: {
   label: string;
   teamLabel?: string;
 } | null = null;
+let cachedPersonalRootFolder: string | null = null;
 
 function clearCachedRootFolder(): void {
   cachedRootFolder = null;
+  cachedPersonalRootFolder = null;
   localStorage.removeItem(CACHED_ROOT_FOLDER_KEY);
+  localStorage.removeItem(CACHED_PERSONAL_ROOT_FOLDER_KEY);
+}
+
+async function resolvePersonalRootFolder(
+  token: string,
+  signal?: AbortSignal,
+  forceRefresh = false
+): Promise<string> {
+  if (!forceRefresh) {
+    if (cachedPersonalRootFolder) return cachedPersonalRootFolder;
+    try {
+      const stored = localStorage.getItem(CACHED_PERSONAL_ROOT_FOLDER_KEY);
+      if (stored) {
+        cachedPersonalRootFolder = stored;
+        return stored;
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+  }
+
+  const id = await ensureFolder(token, 'NoteSync', undefined, signal);
+  cachedPersonalRootFolder = id;
+  try {
+    localStorage.setItem(CACHED_PERSONAL_ROOT_FOLDER_KEY, id);
+  } catch {
+    // Ignore storage error
+  }
+  return id;
 }
 
 export function setTeamFolderSetting(value: string, displayName?: string): void {
@@ -1948,44 +1994,42 @@ export async function syncSessionToDrive(
       const batchSignal = batchAbort.signal;
       const activeTarget = (await db.sessions.get(session.session_id)) || session;
       onProgress?.('Locating Google Drive sync folder...');
-      const { id: noteSyncRootId, teamLabel } = await resolveSyncRootFolder(
-        token,
-        batchSignal,
-        forceRootRefresh
-      );
+      const [{ id: primaryRootId, teamLabel }, personalRootId] = getTeamFolderSetting()
+        ? await Promise.all([
+            resolveSyncRootFolder(token, batchSignal, forceRootRefresh),
+            resolvePersonalRootFolder(token, batchSignal, forceRootRefresh),
+          ])
+        : [await resolveSyncRootFolder(token, batchSignal, forceRootRefresh), ''];
+      const hasDualRoots = Boolean(teamLabel && personalRootId && personalRootId !== primaryRootId);
+      const targetRootForSession = (s: LocalSession) =>
+        hasDualRoots && !s.shared_team ? personalRootId : primaryRootId;
 
       const justUploadedFolderIds = new Set<string>();
       let pushedSessions = 0;
 
       // Step 1: Always prioritize uploading the active/newly edited session FIRST
-      const canUploadActive = !teamLabel || Boolean(activeTarget.shared_team);
-      let syncedSession = activeTarget;
-      if (canUploadActive) {
-        const res = await uploadSessionPending(
-          token,
-          noteSyncRootId,
-          activeTarget,
-          onProgress,
-          batchSignal
-        );
-        syncedSession = res.session;
-        if (res.uploaded) {
-          pushedSessions++;
-          if (syncedSession.drive_folder_id) {
-            justUploadedFolderIds.add(syncedSession.drive_folder_id);
-          }
-          options?.onActiveSynced?.();
-          options?.onSessionSynced?.();
+      const res = await uploadSessionPending(
+        token,
+        targetRootForSession(activeTarget),
+        activeTarget,
+        onProgress,
+        batchSignal
+      );
+      let syncedSession = res.session;
+      if (res.uploaded) {
+        pushedSessions++;
+        if (syncedSession.drive_folder_id) {
+          justUploadedFolderIds.add(syncedSession.drive_folder_id);
         }
+        options?.onActiveSynced?.();
+        options?.onSessionSynced?.();
       }
 
       // Step 2: Parallel burst upload for any other dirty sessions (concurrency = 3, newest first)
       const allSessions = await db.sessions.orderBy('updated_at').reverse().toArray();
       const dirtyOthers = allSessions.filter(
         (other) =>
-          other.session_id !== syncedSession.session_id &&
-          (!teamLabel || Boolean(other.shared_team)) &&
-          sessionNeedsUpload(other)
+          other.session_id !== syncedSession.session_id && sessionNeedsUpload(other)
       );
 
       if (dirtyOthers.length > 0) {
@@ -1996,7 +2040,7 @@ export async function syncSessionToDrive(
             if (batchSignal.aborted) throw new SyncCancelledError();
             const res = await uploadSessionPending(
               token,
-              noteSyncRootId,
+              targetRootForSession(other),
               other,
               (msg) => {
                 onProgress?.(
@@ -2026,23 +2070,56 @@ export async function syncSessionToDrive(
       // Step 3: Fast incremental pull from Drive (concurrency = 3, skipping unchanged cached notes)
       let pulledSessions = 0;
       if (!options?.skipPull) {
-        pulledSessions = await pullUpdatesFromDrive(
-          token,
-          noteSyncRootId,
-          teamLabel,
-          onProgress,
-          batchSignal,
-          {
-            justUploadedFolderIds,
-            activeFolderName: syncedSession.folder_name,
-            forceActiveCheck: Boolean(options?.interactiveAuth),
-          }
-        );
+        if (hasDualRoots) {
+          const remoteJsonFiles = await listRemoteSessionJsonFiles(token, batchSignal);
+          const teamPulled = await pullUpdatesFromDrive(
+            token,
+            primaryRootId,
+            teamLabel,
+            onProgress,
+            batchSignal,
+            {
+              justUploadedFolderIds,
+              activeFolderName: syncedSession.folder_name,
+              forceActiveCheck: Boolean(options?.interactiveAuth),
+              prefetchedRemoteJsonFiles: remoteJsonFiles,
+              skipTeamTaggedRemotes: false,
+            }
+          );
+          const personalPulled = await pullUpdatesFromDrive(
+            token,
+            personalRootId,
+            undefined,
+            onProgress,
+            batchSignal,
+            {
+              justUploadedFolderIds,
+              activeFolderName: syncedSession.folder_name,
+              forceActiveCheck: Boolean(options?.interactiveAuth),
+              prefetchedRemoteJsonFiles: remoteJsonFiles,
+              skipTeamTaggedRemotes: true,
+            }
+          );
+          pulledSessions = teamPulled + personalPulled;
+        } else {
+          pulledSessions = await pullUpdatesFromDrive(
+            token,
+            primaryRootId,
+            teamLabel,
+            onProgress,
+            batchSignal,
+            {
+              justUploadedFolderIds,
+              activeFolderName: syncedSession.folder_name,
+              forceActiveCheck: Boolean(options?.interactiveAuth),
+            }
+          );
+        }
       }
 
       // Step 4: 2-way smart-merge sync for _reports/topic-notebooks.json & deep-analyses.json
       try {
-        await syncReportsMetadataWithDrive(token, noteSyncRootId, batchSignal);
+        await syncReportsMetadataWithDrive(token, primaryRootId, batchSignal);
       } catch (err) {
         if (err instanceof SyncCancelledError || err instanceof AuthRequiredError) {
           throw err;

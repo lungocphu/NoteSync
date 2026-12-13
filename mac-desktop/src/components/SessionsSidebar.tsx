@@ -441,7 +441,11 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               connectivityState={connectivityState}
               syncPhase={syncPhase}
               isGoogleLinked={isGoogleLinked}
-              pendingCount={dirtySessionIds.length}
+              pendingCount={
+                sessions.length > 0
+                  ? dirtySessionIds.filter((id) => sessions.some((s) => s.session_id === id)).length
+                  : dirtySessionIds.length
+              }
               syncProgress={syncProgress}
               lastSyncedAt={lastSyncedAt}
               onSyncNow={handleDriveSync}

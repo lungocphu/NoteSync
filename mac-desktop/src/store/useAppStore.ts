@@ -98,13 +98,9 @@ function clearDirtyMediaForSession(sessionId: string): void {
 }
 
 function countSyncableDirty(dirtyIds: string[], sessions: SessionSummary[]): number {
-  const activeTeam = getDesktopTeamDisplayName();
-  if (!activeTeam) return dirtyIds.length;
-  const byId = new Map(sessions.map((s) => [s.session_id, s]));
-  return dirtyIds.filter((id) => {
-    const s = byId.get(id);
-    return !s || Boolean(s.shared_team);
-  }).length;
+  if (sessions.length === 0) return dirtyIds.length;
+  const byId = new Set(sessions.map((s) => s.session_id));
+  return dirtyIds.filter((id) => byId.has(id)).length;
 }
 
 function loadAutoSyncEnabled(): boolean {
@@ -532,7 +528,18 @@ export const useAppStore = create<AppState>((set, get) => {
         const latestSessions = await invoke<SessionSummary[]>('list_sessions', {
           rootPath: watchFolder,
         });
-        set({ sessions: latestSessions });
+        const validIds = new Set(latestSessions.map((s) => s.session_id));
+        const currentDirty = get().dirtySessionIds;
+        const prunedDirty = currentDirty.filter((id) => validIds.has(id));
+        if (prunedDirty.length !== currentDirty.length) {
+          for (const staleId of currentDirty) {
+            if (!validIds.has(staleId)) {
+              clearDirtyMediaForSession(staleId);
+            }
+          }
+          saveDirtySessionIds(prunedDirty);
+        }
+        set({ sessions: latestSessions, dirtySessionIds: prunedDirty });
         const res = await syncDesktopWithGoogleDrive(
           watchFolder,
           latestSessions,
@@ -541,7 +548,7 @@ export const useAppStore = create<AppState>((set, get) => {
             signal: controller.signal,
             interactiveAuth: opts?.interactive ?? false,
             skipPull: opts?.skipPull,
-            dirtySessionIds: get().dirtySessionIds,
+            dirtySessionIds: prunedDirty,
             dirtyMediaKeys: loadDirtyMediaKeys(),
             activeSessionId: opts?.preferredSessionId || get().activeSession?.session_id,
             onSessionPushed: (sid) => get().clearSessionDirty(sid),

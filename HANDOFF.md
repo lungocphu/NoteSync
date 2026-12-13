@@ -1,31 +1,25 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-13 16:30
-- **Current Goal:** Fix cross-device Google Drive 2-way sync (MacBook <-> S26 Ultra / iPad), add touch image crop/rotate on Mobile/iPad, and deploy updated builds across Mac, Windows, S26 Ultra, and iPad mini.
+- **Last Updated:** 2026-12-13 16:45
+- **Current Goal:** Fix dual-root sync (Team + Personal notes stuck in `Pending (6)` on MacBook) and deploy updated builds across Mac, Windows, Android APK, and iPad mini.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Fixed MacBook -> Drive Push & Pull Sync:** Resolved missing folder cache on fast push (`skipPull`), clock-skew timestamp filtering, large (>4 MB) WKWebView resumable upload failures, missing media-edit tracking, PNG bloat, and stale `imageCache` / `list_sessions` state.
-- **Fixed S26 Ultra / iPad Pull Sync:** Forced re-download when replaced/cropped images reuse existing filenames, preserved remote entry order on pull, and bypassed `drive_json_modified_time` fast-skip for the active note on manual Sync.
-- **Added Image Crop & Rotate on Mobile/iPad:** Upgraded `AnnotatorModal.tsx` with interactive touch crop (`Tự do`, `4:3`, `16:9`, `1:1`), `Xoay 90°`, `Áp dụng cắt`, and `Ảnh gốc` reset; added `Crop` / `Cắt / Sửa ảnh` buttons on image note cards and Lightbox in `mobile-pwa/src/App.tsx`.
-- **Built & Installed Updated Binaries:** Installed `NoteSync.app` on macOS, `NoteSync-S26Ultra.apk` on Samsung S26 Ultra (`R5GL11HJMYN`), `App.app` on iPad mini (`00008130-000650890A90001C`), and exported `NoteSync-Windows-Setup.exe` (v1.2.0).
+- **Fixed MacBook `Pending (6)` Dual-Root Sync:** Previously, configuring a Team folder (`Candy Team 2025`) caused both Desktop (`driveSyncDesktop.ts`, `useAppStore.ts`) and Mobile (`driveSync.ts`) to skip all Personal notes (`!shared_team`). Updated both clients to sync Team-tagged notes against the Team Drive folder AND Personal notes against `/NoteSync` on My Drive in parallel, while preventing Team-tagged mirrors from colliding (`skipTeamTaggedRemotes`).
+- **Fixed Desktop Duplicate Conflict Folders & Stale Pending Count:** Added `dedupeLocalSessionsById` in `driveSyncDesktop.ts`, pruned non-existent `dirtySessionIds` on sync start in `useAppStore.ts`, and aligned sidebar `pendingCount` in `SessionsSidebar.tsx`.
+- **Rebuilt & Deployed:** Installed updated `NoteSync.app` on MacBook and `com.notesync.mobile` on iPad mini; exported `NoteSync-S26Ultra.apk` (`8.6M`) and `NoteSync-Windows-Setup.exe`.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mac-desktop/src-tauri/src/lib.rs`: Added `drive_resumable_upload_curl` command (2-step curl using `no_window_command`) to bypass WKWebView header/CORS issues on resumable uploads.
-- `mac-desktop/src/services/driveSyncDesktop.ts`: Added `parseIsoEpoch`, `remoteFolderMap`, `dirtyMediaKeys`, 60s clock-skew tolerance, `desktopEntriesSignature`, order-preserving `mergeDesktopSessionJson`, `updatedImagePaths` return, and `activeFolderName` force-check on manual sync.
-- `mac-desktop/src/store/useAppStore.ts`: Replaced heavy PNG re-encoding with `convertBlobToOptimizedBytes`, tracked `dirtyMediaKeys`, read fresh `list_sessions` before sync, and evicted `imageCache` for updated pulled images.
-- `mobile-pwa/src/types.ts` & `mobile-pwa/src/db.ts`: Added `updated_at` and `drive_modified_time` on `LocalImageBlob` and populated them in `addImageNote` / `replaceImageNote`.
-- `mobile-pwa/src/services/driveSync.ts`: Added `parseIsoEpoch`, `entriesSignature`, order-preserving `mergeSessionJson`, `forceActiveCheck`, and re-download when remote media `modifiedTime` or `entry.updated_at` is newer than local.
-- `mobile-pwa/src/components/AnnotatorModal.tsx`: Added pointer-based crop box + aspect presets + 90° rotation + auto-apply crop on Save, supporting both initial capture and existing photo editing.
-- `mobile-pwa/src/App.tsx`: Wired `handleOpenImageEditor`, `<Crop />` action on cards, `Cắt / Sửa ảnh` in Lightbox, and `replaceImageNote` save flow.
+- `mac-desktop/src/services/driveSyncDesktop.ts`: Added `resolveDesktopPersonalRootFolder`, `dedupeLocalSessionsById`, dual-root handling for both fast `skipPull` pushes and full 2-way `syncRootPass`, plus `skipTeamTaggedRemotes` guard on personal root pull.
+- `mac-desktop/src/store/useAppStore.ts`: Updated `countSyncableDirty` for dual-root sync and pruned stale `dirtySessionIds`/`dirtyMediaKeys` against `list_sessions`.
+- `mac-desktop/src/components/SessionsSidebar.tsx`: Filtered `pendingCount` to valid loaded session IDs.
+- `mobile-pwa/src/services/driveSync.ts`: Added `resolvePersonalRootFolder`, `prefetchedRemoteJsonFiles`, `skipTeamTaggedRemotes`, and dual-root upload/pull routing in `syncSessionToDrive` + `pullUpdatesFromDrive`.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- **Light-First Theme:** `.agent/rules/ui-theme.md` requires bright light surfaces (`#FFFFFF`, `#F8FAFC`, `#F1F5F9`) and amber/blue accents across Desktop & Mobile.
-- **Native Sync Reliability:** Desktop >4 MB Drive uploads use curl via Rust `drive_resumable_upload_curl`; Desktop local edits optimize photos as JPEG (`0.88`) to keep sync fast; Mobile tracks `drive_modified_time` + `updated_at` per image blob.
-- **OTA Ready:** Desktop v1.2.0 uses `tauri-plugin-updater` (`~/.tauri/notesync.key` stays local, never committed); Mobile uses `@capgo/capacitor-updater`.
+- **Dual-Root Routing:** When a Team folder is active, notes with `shared_team` sync with the configured Team Drive root; notes without `shared_team` sync with `/NoteSync` on Google My Drive.
+- **Light-First Theme & Security:** `.agent/rules/ui-theme.md` enforces bright surfaces; `~/.tauri/notesync.key` remains local-only.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] User-side test: edit/replace/reorder a note on MacBook, press Sync on MacBook then Sync on S26 Ultra/iPad to confirm instant sync, and test crop/rotate on S26 Ultra & iPad.
-- [ ] Optional GitHub push: run `gh auth refresh -h github.com -s workflow && git push origin main` (requires interactive OAuth `workflow` scope).
+- [ ] Reconnect Samsung S26 Ultra (`R5GL11HJMYN`) via USB if needed and install updated `NoteSync-S26Ultra.apk` (`adb install -r NoteSync-S26Ultra.apk`).
+- [ ] Click `Pending` / `Sync` on MacBook to verify the 6 personal notes push cleanly to `/NoteSync` on Drive and badge turns `Synced`.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- `git push` from automated CLI is blocked by GitHub OAuth missing `workflow` scope (`.github/workflows/*` touched in commit `132f9e7`).
-- Never commit `~/.tauri/notesync.key` or `*.tsbuildinfo`.
+- `adb devices -l` showed no attached Android device during this build; `NoteSync-S26Ultra.apk` was regenerated at project root for install.

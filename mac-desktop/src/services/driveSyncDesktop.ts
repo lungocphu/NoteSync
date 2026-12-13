@@ -21,6 +21,7 @@ const TOKEN_EXP_STORAGE_KEY = 'notesync_desktop_drive_token_exp';
 const ACCOUNT_EMAIL_KEY = 'notesync_desktop_account_email';
 const AUTH_LINKED_KEY = 'notesync_desktop_auth_linked';
 const CACHED_ROOT_FOLDER_KEY = 'notesync_desktop_cached_root_v1';
+const CACHED_PERSONAL_ROOT_FOLDER_KEY = 'notesync_desktop_cached_personal_root_v1';
 const AUTHOR_STORAGE_KEY = 'notesync_author_name';
 const TEAM_FOLDER_STORAGE_KEY = 'notesync_team_folder';
 const TEAM_FOLDER_NAME_STORAGE_KEY = 'notesync_team_folder_name';
@@ -220,10 +221,41 @@ export function getDesktopTeamDisplayName(): string {
 }
 
 let cachedRootFolder: { setting: string; id: string } | null = null;
+let cachedPersonalRootFolder: string | null = null;
 
 function clearCachedDesktopRootFolder(): void {
   cachedRootFolder = null;
+  cachedPersonalRootFolder = null;
   localStorage.removeItem(CACHED_ROOT_FOLDER_KEY);
+  localStorage.removeItem(CACHED_PERSONAL_ROOT_FOLDER_KEY);
+}
+
+async function resolveDesktopPersonalRootFolder(
+  token: string,
+  signal?: AbortSignal,
+  forceRefresh = false
+): Promise<string> {
+  if (!forceRefresh) {
+    if (cachedPersonalRootFolder) return cachedPersonalRootFolder;
+    try {
+      const stored = localStorage.getItem(CACHED_PERSONAL_ROOT_FOLDER_KEY);
+      if (stored) {
+        cachedPersonalRootFolder = stored;
+        return stored;
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+  }
+
+  const resolvedId = await ensureFolder(token, 'NoteSync', undefined, signal);
+  cachedPersonalRootFolder = resolvedId;
+  try {
+    localStorage.setItem(CACHED_PERSONAL_ROOT_FOLDER_KEY, resolvedId);
+  } catch {
+    // Ignore storage error
+  }
+  return resolvedId;
 }
 
 export function setDesktopTeamFolderSetting(val: string, displayName?: string): void {
@@ -765,6 +797,33 @@ function desktopEntriesSignature(entries: RawSessionEntry[]): string {
     .join('|');
 }
 
+function dedupeLocalSessionsById(sessions: SessionSummary[]): SessionSummary[] {
+  const bestById = new Map<string, SessionSummary>();
+  for (const s of sessions) {
+    const prev = bestById.get(s.session_id);
+    if (!prev) {
+      bestById.set(s.session_id, s);
+      continue;
+    }
+    const curEpoch = parseIsoEpoch(s.updated_at);
+    const prevEpoch = parseIsoEpoch(prev.updated_at);
+    if (curEpoch !== prevEpoch) {
+      if (curEpoch > prevEpoch) bestById.set(s.session_id, s);
+      continue;
+    }
+    const curTeam = Boolean(s.shared_team);
+    const prevTeam = Boolean(prev.shared_team);
+    if (curTeam !== prevTeam) {
+      if (curTeam) bestById.set(s.session_id, s);
+      continue;
+    }
+    if (prev.folder_name.endsWith(')') && !s.folder_name.endsWith(')')) {
+      bestById.set(s.session_id, s);
+    }
+  }
+  return Array.from(bestById.values());
+}
+
 function mergeDesktopSessionJson(
   local: RawSessionJson,
   remote: RawSessionJson,
@@ -1069,14 +1128,21 @@ export async function syncDesktopWithGoogleDrive(
     try {
       const batchSignal = batchAbort.signal;
       onProgress?.('Locating Google Drive sync folder...');
-      const noteSyncRootId = await resolveDesktopSyncRootFolder(
-        token,
-        batchSignal,
-        forceRootRefresh
-      );
       const activeTeamLabel = getDesktopTeamDisplayName() || undefined;
+      const [primaryRootId, personalRootId] = activeTeamLabel
+        ? await Promise.all([
+            resolveDesktopSyncRootFolder(token, batchSignal, forceRootRefresh),
+            resolveDesktopPersonalRootFolder(token, batchSignal, forceRootRefresh),
+          ])
+        : [await resolveDesktopSyncRootFolder(token, batchSignal, forceRootRefresh), ''];
+      const hasDualRoots = Boolean(
+        activeTeamLabel && personalRootId && personalRootId !== primaryRootId
+      );
+
       const mtimeCache = loadDesktopMtimeCache();
       const remoteFolderMap = loadRemoteFolderMap();
+      const dedupedSessions = dedupeLocalSessionsById(localSessions);
+      const allLocalById = new Map(dedupedSessions.map((s) => [s.session_id, s]));
 
       let pulled = 0;
       let pushed = 0;
@@ -1096,22 +1162,25 @@ export async function syncDesktopWithGoogleDrive(
         });
       };
 
-      // Fast push-only path (used immediately after local edits when skipPull=true)
-      if (options?.skipPull && dirtySet.size > 0) {
-        const dirtyTargets = sortPushPriority(
-          localSessions.filter(
-            (s) =>
-              dirtySet.has(s.session_id) && (!activeTeamLabel || Boolean(s.shared_team))
-          )
-        );
-        if (dirtyTargets.length > 0) {
-          const [first, ...rest] = dirtyTargets;
+      const pushDirtyBatch = async (
+        targets: SessionSummary[],
+        rootId: string,
+        passTeamLabel?: string,
+        remoteByFolder?: Map<string, string>
+      ) => {
+        if (targets.length === 0) return;
+        const sorted = sortPushPriority(targets);
+        const [first, ...rest] = sorted;
+        const pushOne = async (ls: SessionSummary) => {
           await pushLocalSessionToDrive({
             token,
             watchFolder,
-            noteSyncRootId,
-            ls: first,
-            activeTeamLabel,
+            noteSyncRootId: rootId,
+            ls,
+            remoteFolderId:
+              remoteFolderMap[`${rootId}:${ls.session_id}`] ||
+              remoteByFolder?.get(ls.folder_name),
+            activeTeamLabel: passTeamLabel,
             dirtyMediaSet,
             mtimeCache,
             remoteFolderMap,
@@ -1119,92 +1188,357 @@ export async function syncDesktopWithGoogleDrive(
             onProgress,
           });
           pushed++;
-          pushedIds.add(first.session_id);
-          options?.onSessionPushed?.(first.session_id);
+          pushedIds.add(ls.session_id);
+          options?.onSessionPushed?.(ls.session_id);
+        };
 
-          try {
-            await runWithConcurrency(rest, 3, async (ls) => {
-              await pushLocalSessionToDrive({
-                token,
-                watchFolder,
-                noteSyncRootId,
-                ls,
-                activeTeamLabel,
-                dirtyMediaSet,
-                mtimeCache,
-                remoteFolderMap,
-                signal: batchSignal,
-                onProgress,
-              });
-              pushed++;
-              pushedIds.add(ls.session_id);
-              options?.onSessionPushed?.(ls.session_id);
-            });
-          } catch (err) {
-            batchAbort.abort();
-            throw err;
-          }
+        await pushOne(first);
+        try {
+          await runWithConcurrency(rest, 3, pushOne);
+        } catch (err) {
+          batchAbort.abort();
+          throw err;
+        }
+      };
+
+      // Fast push-only path (used immediately after local edits when skipPull=true)
+      if (options?.skipPull && dirtySet.size > 0) {
+        const allDirty = dedupedSessions.filter((s) => dirtySet.has(s.session_id));
+        if (hasDualRoots) {
+          await pushDirtyBatch(
+            allDirty.filter((s) => Boolean(s.shared_team)),
+            primaryRootId,
+            activeTeamLabel
+          );
+          await pushDirtyBatch(
+            allDirty.filter((s) => !s.shared_team),
+            personalRootId,
+            undefined
+          );
+        } else {
+          await pushDirtyBatch(
+            allDirty.filter((s) => !activeTeamLabel || Boolean(s.shared_team)),
+            primaryRootId,
+            activeTeamLabel
+          );
         }
         saveDesktopMtimeCache(mtimeCache);
         saveRemoteFolderMap(remoteFolderMap);
         return { pulled, pushed, durationMs: Date.now() - startedAt, updatedImagePaths };
       }
 
-      // Full 2-way burst sync: fetch folder & session.json index once in parallel
-      const [remoteFolders, remoteJsonFiles] = await Promise.all([
-        listChildFolders(token, noteSyncRootId, batchSignal),
-        listRemoteSessionJsonFiles(token, batchSignal),
-      ]);
+      const syncRootPass = async (pass: {
+        rootId: string;
+        remoteFolders: Array<{ id: string; name: string; modifiedTime?: string }>;
+        remoteJsonFiles: Array<{ id: string; parents?: string[]; modifiedTime?: string }>;
+        localSubset: SessionSummary[];
+        passTeamLabel?: string;
+        skipTeamTaggedRemotes: boolean;
+      }) => {
+        const {
+          rootId,
+          remoteFolders,
+          remoteJsonFiles,
+          localSubset,
+          passTeamLabel,
+          skipTeamTaggedRemotes,
+        } = pass;
 
-      const folderById = new Map<string, { id: string; name: string; modifiedTime?: string }>();
-      const remoteByFolder = new Map<string, string>();
-      for (const rf of remoteFolders) {
-        if (!rf.name.startsWith('_')) {
-          folderById.set(rf.id, rf);
-          remoteByFolder.set(rf.name, rf.id);
+        const folderById = new Map<string, { id: string; name: string; modifiedTime?: string }>();
+        const remoteByFolder = new Map<string, string>();
+        for (const rf of remoteFolders) {
+          if (!rf.name.startsWith('_')) {
+            folderById.set(rf.id, rf);
+            remoteByFolder.set(rf.name, rf.id);
+          }
         }
-      }
 
-      // Phase 1: Push explicitly dirty local sessions FIRST (active note first, rest concurrency = 3)
-      if (dirtySet.size > 0) {
-        const dirtyTargets = sortPushPriority(
-          localSessions.filter(
-            (s) =>
-              dirtySet.has(s.session_id) && (!activeTeamLabel || Boolean(s.shared_team))
-          )
-        );
-        if (dirtyTargets.length > 0) {
-          const [first, ...rest] = dirtyTargets;
-          await pushLocalSessionToDrive({
-            token,
-            watchFolder,
-            noteSyncRootId,
-            ls: first,
-            remoteFolderId:
-              remoteFolderMap[`${noteSyncRootId}:${first.session_id}`] ||
-              remoteByFolder.get(first.folder_name),
-            activeTeamLabel,
-            dirtyMediaSet,
-            mtimeCache,
-            remoteFolderMap,
-            signal: batchSignal,
-            onProgress,
+        // Phase 1: Push explicitly dirty local sessions FIRST (active note first, rest concurrency = 3)
+        if (dirtySet.size > 0) {
+          const dirtyTargets = localSubset.filter((s) => dirtySet.has(s.session_id));
+          await pushDirtyBatch(dirtyTargets, rootId, passTeamLabel, remoteByFolder);
+        }
+
+        // Phase 2: Fast incremental pull (mtime cache skip + concurrency = 3)
+        const matchedRemotes: Array<{
+          folder: { id: string; name: string; modifiedTime?: string };
+          jsonFile: { id: string; modifiedTime?: string };
+        }> = [];
+        const seenFolderIds = new Set<string>();
+        for (const jf of remoteJsonFiles) {
+          const parentId = jf.parents?.find((p) => folderById.has(p));
+          if (!parentId || seenFolderIds.has(parentId)) continue;
+          seenFolderIds.add(parentId);
+          matchedRemotes.push({
+            folder: folderById.get(parentId)!,
+            jsonFile: { id: jf.id, modifiedTime: jf.modifiedTime },
           });
-          pushed++;
-          pushedIds.add(first.session_id);
-          options?.onSessionPushed?.(first.session_id);
+        }
 
+        const subsetByFolder = new Map(localSubset.map((s) => [s.folder_name, s]));
+        const subsetById = new Map(localSubset.map((s) => [s.session_id, s]));
+        const remoteUpdatedMap = new Map<string, string>();
+        const remoteFolderById = new Map<string, { id: string; folderName: string }>();
+
+        try {
+          await runWithConcurrency(matchedRemotes, 3, async ({ folder: rf, jsonFile }) => {
+            if (batchSignal.aborted) throw new SyncCancelledError();
+            const cacheKey = `${rootId}:${rf.id}`;
+            const cached = mtimeCache[cacheKey];
+            const localCandidate =
+              (cached ? subsetById.get(cached.sessionId) : undefined) ||
+              subsetByFolder.get(rf.name) ||
+              (cached ? allLocalById.get(cached.sessionId) : undefined);
+
+            if (skipTeamTaggedRemotes && localCandidate && Boolean(localCandidate.shared_team)) {
+              return;
+            }
+
+            if (localCandidate && pushedIds.has(localCandidate.session_id)) {
+              remoteUpdatedMap.set(localCandidate.session_id, localCandidate.updated_at || '');
+              remoteFolderById.set(localCandidate.session_id, { id: rf.id, folderName: rf.name });
+              remoteFolderMap[`${rootId}:${localCandidate.session_id}`] = rf.id;
+              return;
+            }
+
+            const bypassCacheForActive =
+              Boolean(options?.interactiveAuth) &&
+              Boolean(options?.activeSessionId) &&
+              localCandidate?.session_id === options?.activeSessionId;
+
+            if (
+              !bypassCacheForActive &&
+              cached &&
+              jsonFile.modifiedTime &&
+              cached.mtime === jsonFile.modifiedTime &&
+              localCandidate
+            ) {
+              try {
+                const [localText, localFilesList] = await Promise.all([
+                  invoke<string>('read_text_file', {
+                    filePath: `${localCandidate.session_path}/session.json`,
+                  }),
+                  invoke<string[]>('list_folder_files', {
+                    folderPath: localCandidate.session_path,
+                  }),
+                ]);
+                const localParsed = JSON.parse(localText) as RawSessionJson;
+                const localFileSet = new Set(localFilesList);
+                const allMediaPresent = (localParsed.entries || []).every((e) => {
+                  if (e.type === 'image_note' && e.image_file) return localFileSet.has(e.image_file);
+                  if (e.type === 'video_note' && e.video_file) return localFileSet.has(e.video_file);
+                  return true;
+                });
+                if (allMediaPresent) {
+                  const prevRemoteUpdated = remoteUpdatedMap.get(localCandidate.session_id) || '';
+                  if (
+                    !prevRemoteUpdated ||
+                    parseIsoEpoch(prevRemoteUpdated) < parseIsoEpoch(cached.updatedAt)
+                  ) {
+                    remoteUpdatedMap.set(localCandidate.session_id, cached.updatedAt);
+                    remoteFolderById.set(localCandidate.session_id, {
+                      id: rf.id,
+                      folderName: rf.name,
+                    });
+                  }
+                  remoteFolderMap[`${rootId}:${localCandidate.session_id}`] = rf.id;
+                  return;
+                }
+              } catch {
+                // Fall through to full check if local file read fails
+              }
+            }
+
+            onProgress?.(`Checking ${rf.name}...`);
+            const remoteJsonBytes = await downloadFileBytes(token, jsonFile.id, batchSignal);
+            const remoteText = new TextDecoder().decode(remoteJsonBytes);
+            const remoteJson = JSON.parse(remoteText) as RawSessionJson;
+            const remoteId = remoteJson.session_id || rf.name;
+            const remoteUpdated = remoteJson.updated_at || '';
+
+            if (
+              skipTeamTaggedRemotes &&
+              (Boolean(remoteJson.shared_team) || Boolean(allLocalById.get(remoteId)?.shared_team))
+            ) {
+              return;
+            }
+
+            const prevRemoteUpdated = remoteUpdatedMap.get(remoteId) || '';
+            if (
+              prevRemoteUpdated &&
+              parseIsoEpoch(prevRemoteUpdated) >= parseIsoEpoch(remoteUpdated)
+            ) {
+              return;
+            }
+            remoteUpdatedMap.set(remoteId, remoteUpdated);
+            remoteFolderById.set(remoteId, { id: rf.id, folderName: rf.name });
+            remoteFolderMap[`${rootId}:${remoteId}`] = rf.id;
+
+            const localMatch =
+              subsetById.get(remoteId) ||
+              subsetByFolder.get(rf.name) ||
+              allLocalById.get(remoteId);
+            const targetFolderName = localMatch?.folder_name || rf.name;
+
+            if (!localMatch) {
+              const deletedSet = new Set(remoteJson.deleted_ids || []);
+              const cleanedRemote: RawSessionJson = {
+                ...remoteJson,
+                ...(passTeamLabel
+                  ? { shared_team: remoteJson.shared_team || passTeamLabel }
+                  : {}),
+                entries: (remoteJson.entries || []).filter((e) => !deletedSet.has(e.id)),
+              };
+              const outText = JSON.stringify(cleanedRemote, null, 2);
+              await invoke('write_session_text_file', {
+                rootPath: watchFolder,
+                folderName: targetFolderName,
+                fileName: 'session.json',
+                content: outText,
+              });
+              pulled++;
+
+              const hasMedia = cleanedRemote.entries.some(
+                (e) =>
+                  (e.type === 'image_note' && Boolean(e.image_file)) ||
+                  (e.type === 'video_note' && Boolean(e.video_file))
+              );
+              if (hasMedia) {
+                const remoteFiles = await listFilesInFolder(token, rf.id, batchSignal);
+                const mediaFiles = remoteFiles.filter((f) => {
+                  const lower = f.name.toLowerCase();
+                  return (
+                    lower.endsWith('.png') ||
+                    lower.endsWith('.jpg') ||
+                    lower.endsWith('.jpeg') ||
+                    lower.endsWith('.webp') ||
+                    lower.endsWith('.mp4') ||
+                    lower.endsWith('.mov') ||
+                    lower.endsWith('.webm') ||
+                    lower.endsWith('.m4v')
+                  );
+                });
+                await runWithConcurrency(mediaFiles, 3, async (f) => {
+                  const imgBytes = await downloadFileBytes(token, f.id, batchSignal);
+                  await invoke('write_session_file_base64', {
+                    rootPath: watchFolder,
+                    folderName: targetFolderName,
+                    fileName: f.name,
+                    contentBase64: uint8ArrayToBase64(imgBytes),
+                  });
+                });
+              }
+
+              if (jsonFile.modifiedTime) {
+                mtimeCache[cacheKey] = {
+                  mtime: jsonFile.modifiedTime,
+                  updatedAt: remoteUpdated,
+                  sessionId: remoteId,
+                };
+              }
+            } else {
+              const localFilesList = await invoke<string[]>('list_folder_files', {
+                folderPath: localMatch.session_path,
+              });
+              const localFileSet = new Set(localFilesList);
+              const localText = await invoke<string>('read_text_file', {
+                filePath: `${localMatch.session_path}/session.json`,
+              });
+              const localJson = JSON.parse(localText) as RawSessionJson;
+
+              const remoteDiffers =
+                remoteUpdated !== (localJson.updated_at || '') ||
+                remoteJson.entries.length !== localJson.entries.length ||
+                (remoteJson.deleted_ids?.length || 0) !== (localJson.deleted_ids?.length || 0) ||
+                desktopEntriesSignature(remoteJson.entries) !==
+                  desktopEntriesSignature(localJson.entries) ||
+                remoteJson.title !== localJson.title ||
+                (remoteJson.topic || '') !== (localJson.topic || '') ||
+                Boolean(remoteJson.pinned) !== Boolean(localJson.pinned) ||
+                JSON.stringify(remoteJson.tags || []) !== JSON.stringify(localJson.tags || []);
+
+              let entriesForMediaCheck = localJson.entries || [];
+              const mediaToRefresh = new Set<string>();
+              if (remoteDiffers) {
+                const { merged, updatedMediaFiles } = mergeDesktopSessionJson(
+                  localJson,
+                  remoteJson,
+                  passTeamLabel
+                );
+                entriesForMediaCheck = merged.entries;
+                for (const mf of updatedMediaFiles) {
+                  mediaToRefresh.add(mf);
+                }
+                await invoke('write_session_text_file', {
+                  rootPath: watchFolder,
+                  folderName: targetFolderName,
+                  fileName: 'session.json',
+                  content: JSON.stringify(merged, null, 2),
+                });
+                pulled++;
+              }
+
+              for (const e of entriesForMediaCheck) {
+                if (e.type === 'image_note' && e.image_file && !localFileSet.has(e.image_file)) {
+                  mediaToRefresh.add(e.image_file);
+                }
+                if (e.type === 'video_note' && e.video_file && !localFileSet.has(e.video_file)) {
+                  mediaToRefresh.add(e.video_file);
+                }
+              }
+              if (mediaToRefresh.size > 0) {
+                const remoteFiles = await listFilesInFolder(token, rf.id, batchSignal);
+                const toDownload = remoteFiles.filter((f) => mediaToRefresh.has(f.name));
+                await runWithConcurrency(toDownload, 3, async (f) => {
+                  const imgBytes = await downloadFileBytes(token, f.id, batchSignal);
+                  await invoke('write_session_file_base64', {
+                    rootPath: watchFolder,
+                    folderName: targetFolderName,
+                    fileName: f.name,
+                    contentBase64: uint8ArrayToBase64(imgBytes),
+                  });
+                  updatedImagePaths.push(`${localMatch.session_path}/${f.name}`);
+                  pulled++;
+                });
+              }
+
+              if (
+                jsonFile.modifiedTime &&
+                parseIsoEpoch(remoteUpdated) >= parseIsoEpoch(localMatch.updated_at)
+              ) {
+                mtimeCache[cacheKey] = {
+                  mtime: jsonFile.modifiedTime,
+                  updatedAt: remoteUpdated,
+                  sessionId: remoteId,
+                };
+              }
+            }
+          });
+        } catch (err) {
+          batchAbort.abort();
+          throw err;
+        }
+
+        // Push any remaining local sessions in this subset that are newer than remote
+        const remainingToPush = localSubset.filter((ls) => {
+          if (pushedIds.has(ls.session_id)) return false;
+          const remoteUpdated = remoteUpdatedMap.get(ls.session_id) || '';
+          return !remoteUpdated || parseIsoEpoch(remoteUpdated) < parseIsoEpoch(ls.updated_at);
+        });
+
+        if (remainingToPush.length > 0) {
           try {
-            await runWithConcurrency(rest, 3, async (ls) => {
+            await runWithConcurrency(remainingToPush, 3, async (ls) => {
               await pushLocalSessionToDrive({
                 token,
                 watchFolder,
-                noteSyncRootId,
+                noteSyncRootId: rootId,
                 ls,
                 remoteFolderId:
-                  remoteFolderMap[`${noteSyncRootId}:${ls.session_id}`] ||
+                  remoteFolderById.get(ls.session_id)?.id ||
+                  remoteFolderMap[`${rootId}:${ls.session_id}`] ||
                   remoteByFolder.get(ls.folder_name),
-                activeTeamLabel,
+                activeTeamLabel: passTeamLabel,
                 dirtyMediaSet,
                 mtimeCache,
                 remoteFolderMap,
@@ -1220,283 +1554,50 @@ export async function syncDesktopWithGoogleDrive(
             throw err;
           }
         }
-      }
+      };
 
-      // Phase 2: Fast incremental pull (mtime cache skip + concurrency = 3)
-      const matchedRemotes: Array<{
-        folder: { id: string; name: string; modifiedTime?: string };
-        jsonFile: { id: string; modifiedTime?: string };
-      }> = [];
-      const seenFolderIds = new Set<string>();
-      for (const jf of remoteJsonFiles) {
-        const parentId = jf.parents?.find((p) => folderById.has(p));
-        if (!parentId || seenFolderIds.has(parentId)) continue;
-        seenFolderIds.add(parentId);
-        matchedRemotes.push({
-          folder: folderById.get(parentId)!,
-          jsonFile: { id: jf.id, modifiedTime: jf.modifiedTime },
+      // Full 2-way burst sync: fetch folder & session.json index once in parallel
+      const noteSyncRootId = primaryRootId;
+      let remoteFolders: Array<{ id: string; name: string; modifiedTime?: string }>;
+      if (hasDualRoots) {
+        const [teamFolders, personalFolders, remoteJsonFiles] = await Promise.all([
+          listChildFolders(token, primaryRootId, batchSignal),
+          listChildFolders(token, personalRootId, batchSignal),
+          listRemoteSessionJsonFiles(token, batchSignal),
+        ]);
+        remoteFolders = teamFolders;
+
+        await syncRootPass({
+          rootId: primaryRootId,
+          remoteFolders: teamFolders,
+          remoteJsonFiles,
+          localSubset: dedupedSessions.filter((s) => Boolean(s.shared_team)),
+          passTeamLabel: activeTeamLabel,
+          skipTeamTaggedRemotes: false,
         });
-      }
-
-      const localByFolder = new Map(localSessions.map((s) => [s.folder_name, s]));
-      const localById = new Map(localSessions.map((s) => [s.session_id, s]));
-      const remoteUpdatedMap = new Map<string, string>();
-      const remoteFolderById = new Map<string, { id: string; folderName: string }>();
-
-      try {
-        await runWithConcurrency(matchedRemotes, 3, async ({ folder: rf, jsonFile }) => {
-          if (batchSignal.aborted) throw new SyncCancelledError();
-          const cacheKey = `${noteSyncRootId}:${rf.id}`;
-          const cached = mtimeCache[cacheKey];
-          const localCandidate =
-            (cached ? localById.get(cached.sessionId) : undefined) || localByFolder.get(rf.name);
-
-          if (localCandidate && pushedIds.has(localCandidate.session_id)) {
-            remoteUpdatedMap.set(localCandidate.session_id, localCandidate.updated_at || '');
-            remoteFolderById.set(localCandidate.session_id, { id: rf.id, folderName: rf.name });
-            remoteFolderMap[`${noteSyncRootId}:${localCandidate.session_id}`] = rf.id;
-            return;
-          }
-
-          const bypassCacheForActive =
-            Boolean(options?.interactiveAuth) &&
-            Boolean(options?.activeSessionId) &&
-            localCandidate?.session_id === options?.activeSessionId;
-
-          if (
-            !bypassCacheForActive &&
-            cached &&
-            jsonFile.modifiedTime &&
-            cached.mtime === jsonFile.modifiedTime &&
-            localCandidate
-          ) {
-            try {
-              const [localText, localFilesList] = await Promise.all([
-                invoke<string>('read_text_file', {
-                  filePath: `${localCandidate.session_path}/session.json`,
-                }),
-                invoke<string[]>('list_folder_files', {
-                  folderPath: localCandidate.session_path,
-                }),
-              ]);
-              const localParsed = JSON.parse(localText) as RawSessionJson;
-              const localFileSet = new Set(localFilesList);
-              const allMediaPresent = (localParsed.entries || []).every((e) => {
-                if (e.type === 'image_note' && e.image_file) return localFileSet.has(e.image_file);
-                if (e.type === 'video_note' && e.video_file) return localFileSet.has(e.video_file);
-                return true;
-              });
-              if (allMediaPresent) {
-                const prevRemoteUpdated = remoteUpdatedMap.get(localCandidate.session_id) || '';
-                if (!prevRemoteUpdated || parseIsoEpoch(prevRemoteUpdated) < parseIsoEpoch(cached.updatedAt)) {
-                  remoteUpdatedMap.set(localCandidate.session_id, cached.updatedAt);
-                  remoteFolderById.set(localCandidate.session_id, {
-                    id: rf.id,
-                    folderName: rf.name,
-                  });
-                }
-                remoteFolderMap[`${noteSyncRootId}:${localCandidate.session_id}`] = rf.id;
-                return;
-              }
-            } catch {
-              // Fall through to full check if local file read fails
-            }
-          }
-
-          onProgress?.(`Checking ${rf.name}...`);
-          const remoteJsonBytes = await downloadFileBytes(token, jsonFile.id, batchSignal);
-          const remoteText = new TextDecoder().decode(remoteJsonBytes);
-          const remoteJson = JSON.parse(remoteText) as RawSessionJson;
-          const remoteId = remoteJson.session_id || rf.name;
-          const remoteUpdated = remoteJson.updated_at || '';
-
-          const prevRemoteUpdated = remoteUpdatedMap.get(remoteId) || '';
-          if (
-            prevRemoteUpdated &&
-            parseIsoEpoch(prevRemoteUpdated) >= parseIsoEpoch(remoteUpdated)
-          ) {
-            return;
-          }
-          remoteUpdatedMap.set(remoteId, remoteUpdated);
-          remoteFolderById.set(remoteId, { id: rf.id, folderName: rf.name });
-          remoteFolderMap[`${noteSyncRootId}:${remoteId}`] = rf.id;
-
-          const localMatch = localById.get(remoteId) || localByFolder.get(rf.name);
-          const targetFolderName = localMatch?.folder_name || rf.name;
-
-          if (!localMatch) {
-            const deletedSet = new Set(remoteJson.deleted_ids || []);
-            const cleanedRemote: RawSessionJson = {
-              ...remoteJson,
-              ...(activeTeamLabel
-                ? { shared_team: remoteJson.shared_team || activeTeamLabel }
-                : {}),
-              entries: (remoteJson.entries || []).filter((e) => !deletedSet.has(e.id)),
-            };
-            const outText = JSON.stringify(cleanedRemote, null, 2);
-            await invoke('write_session_text_file', {
-              rootPath: watchFolder,
-              folderName: targetFolderName,
-              fileName: 'session.json',
-              content: outText,
-            });
-            pulled++;
-
-            const hasMedia = cleanedRemote.entries.some(
-              (e) =>
-                (e.type === 'image_note' && Boolean(e.image_file)) ||
-                (e.type === 'video_note' && Boolean(e.video_file))
-            );
-            if (hasMedia) {
-              const remoteFiles = await listFilesInFolder(token, rf.id, batchSignal);
-              const mediaFiles = remoteFiles.filter((f) => {
-                const lower = f.name.toLowerCase();
-                return (
-                  lower.endsWith('.png') ||
-                  lower.endsWith('.jpg') ||
-                  lower.endsWith('.jpeg') ||
-                  lower.endsWith('.webp') ||
-                  lower.endsWith('.mp4') ||
-                  lower.endsWith('.mov') ||
-                  lower.endsWith('.webm') ||
-                  lower.endsWith('.m4v')
-                );
-              });
-              await runWithConcurrency(mediaFiles, 3, async (f) => {
-                const imgBytes = await downloadFileBytes(token, f.id, batchSignal);
-                await invoke('write_session_file_base64', {
-                  rootPath: watchFolder,
-                  folderName: targetFolderName,
-                  fileName: f.name,
-                  contentBase64: uint8ArrayToBase64(imgBytes),
-                });
-              });
-            }
-
-            if (jsonFile.modifiedTime) {
-              mtimeCache[cacheKey] = {
-                mtime: jsonFile.modifiedTime,
-                updatedAt: remoteUpdated,
-                sessionId: remoteId,
-              };
-            }
-          } else {
-            const localFilesList = await invoke<string[]>('list_folder_files', {
-              folderPath: localMatch.session_path,
-            });
-            const localFileSet = new Set(localFilesList);
-            const localText = await invoke<string>('read_text_file', {
-              filePath: `${localMatch.session_path}/session.json`,
-            });
-            const localJson = JSON.parse(localText) as RawSessionJson;
-
-            const remoteDiffers =
-              remoteUpdated !== (localJson.updated_at || '') ||
-              remoteJson.entries.length !== localJson.entries.length ||
-              (remoteJson.deleted_ids?.length || 0) !== (localJson.deleted_ids?.length || 0) ||
-              desktopEntriesSignature(remoteJson.entries) !==
-                desktopEntriesSignature(localJson.entries) ||
-              remoteJson.title !== localJson.title ||
-              (remoteJson.topic || '') !== (localJson.topic || '') ||
-              Boolean(remoteJson.pinned) !== Boolean(localJson.pinned) ||
-              JSON.stringify(remoteJson.tags || []) !== JSON.stringify(localJson.tags || []);
-
-            let entriesForMediaCheck = localJson.entries || [];
-            const mediaToRefresh = new Set<string>();
-            if (remoteDiffers) {
-              const { merged, updatedMediaFiles } = mergeDesktopSessionJson(
-                localJson,
-                remoteJson,
-                activeTeamLabel
-              );
-              entriesForMediaCheck = merged.entries;
-              for (const mf of updatedMediaFiles) {
-                mediaToRefresh.add(mf);
-              }
-              await invoke('write_session_text_file', {
-                rootPath: watchFolder,
-                folderName: targetFolderName,
-                fileName: 'session.json',
-                content: JSON.stringify(merged, null, 2),
-              });
-              pulled++;
-            }
-
-            for (const e of entriesForMediaCheck) {
-              if (e.type === 'image_note' && e.image_file && !localFileSet.has(e.image_file)) {
-                mediaToRefresh.add(e.image_file);
-              }
-              if (e.type === 'video_note' && e.video_file && !localFileSet.has(e.video_file)) {
-                mediaToRefresh.add(e.video_file);
-              }
-            }
-            if (mediaToRefresh.size > 0) {
-              const remoteFiles = await listFilesInFolder(token, rf.id, batchSignal);
-              const toDownload = remoteFiles.filter((f) => mediaToRefresh.has(f.name));
-              await runWithConcurrency(toDownload, 3, async (f) => {
-                const imgBytes = await downloadFileBytes(token, f.id, batchSignal);
-                await invoke('write_session_file_base64', {
-                  rootPath: watchFolder,
-                  folderName: targetFolderName,
-                  fileName: f.name,
-                  contentBase64: uint8ArrayToBase64(imgBytes),
-                });
-                updatedImagePaths.push(`${localMatch.session_path}/${f.name}`);
-                pulled++;
-              });
-            }
-
-            if (
-              jsonFile.modifiedTime &&
-              parseIsoEpoch(remoteUpdated) >= parseIsoEpoch(localMatch.updated_at)
-            ) {
-              mtimeCache[cacheKey] = {
-                mtime: jsonFile.modifiedTime,
-                updatedAt: remoteUpdated,
-                sessionId: remoteId,
-              };
-            }
-          }
+        await syncRootPass({
+          rootId: personalRootId,
+          remoteFolders: personalFolders,
+          remoteJsonFiles,
+          localSubset: dedupedSessions.filter((s) => !s.shared_team),
+          passTeamLabel: undefined,
+          skipTeamTaggedRemotes: true,
         });
-      } catch (err) {
-        batchAbort.abort();
-        throw err;
-      }
+      } else {
+        const [folders, remoteJsonFiles] = await Promise.all([
+          listChildFolders(token, primaryRootId, batchSignal),
+          listRemoteSessionJsonFiles(token, batchSignal),
+        ]);
+        remoteFolders = folders;
 
-      // Push any remaining local sessions that are newer than remote (concurrency = 3)
-      const remainingToPush = localSessions.filter((ls) => {
-        if (pushedIds.has(ls.session_id)) return false;
-        if (activeTeamLabel && !ls.shared_team) return false;
-        const remoteUpdated = remoteUpdatedMap.get(ls.session_id) || '';
-        return !remoteUpdated || parseIsoEpoch(remoteUpdated) < parseIsoEpoch(ls.updated_at);
-      });
-
-      if (remainingToPush.length > 0) {
-        try {
-          await runWithConcurrency(remainingToPush, 3, async (ls) => {
-            await pushLocalSessionToDrive({
-              token,
-              watchFolder,
-              noteSyncRootId,
-              ls,
-              remoteFolderId:
-                remoteFolderById.get(ls.session_id)?.id ||
-                remoteFolderMap[`${noteSyncRootId}:${ls.session_id}`] ||
-                remoteByFolder.get(ls.folder_name),
-              activeTeamLabel,
-              dirtyMediaSet,
-              mtimeCache,
-              remoteFolderMap,
-              signal: batchSignal,
-              onProgress,
-            });
-            pushed++;
-            options?.onSessionPushed?.(ls.session_id);
-          });
-        } catch (err) {
-          batchAbort.abort();
-          throw err;
-        }
+        await syncRootPass({
+          rootId: primaryRootId,
+          remoteFolders: folders,
+          remoteJsonFiles,
+          localSubset: dedupedSessions,
+          passTeamLabel: activeTeamLabel,
+          skipTeamTaggedRemotes: false,
+        });
       }
 
       saveDesktopMtimeCache(mtimeCache);
