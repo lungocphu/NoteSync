@@ -1,25 +1,20 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-13 16:45
-- **Current Goal:** Fix dual-root sync (Team + Personal notes stuck in `Pending (6)` on MacBook) and deploy updated builds across Mac, Windows, Android APK, and iPad mini.
+- **Last Updated:** 2026-12-13 17:08
+- **Current Goal:** Fix Android/iOS OTA download error (`Checksum required`) by adding SHA-256 checksum generation & verification across GitHub Pages OTA manifest and `otaUpdaterMobile.ts`.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Fixed MacBook `Pending (6)` Dual-Root Sync:** Previously, configuring a Team folder (`Candy Team 2025`) caused both Desktop (`driveSyncDesktop.ts`, `useAppStore.ts`) and Mobile (`driveSync.ts`) to skip all Personal notes (`!shared_team`). Updated both clients to sync Team-tagged notes against the Team Drive folder AND Personal notes against `/NoteSync` on My Drive in parallel, while preventing Team-tagged mirrors from colliding (`skipTeamTaggedRemotes`).
-- **Fixed Desktop Duplicate Conflict Folders & Stale Pending Count:** Added `dedupeLocalSessionsById` in `driveSyncDesktop.ts`, pruned non-existent `dirtySessionIds` on sync start in `useAppStore.ts`, and aligned sidebar `pendingCount` in `SessionsSidebar.tsx`.
-- **Rebuilt & Deployed:** Installed updated `NoteSync.app` on MacBook and `com.notesync.mobile` on iPad mini; exported `NoteSync-S26Ultra.apk` (`8.6M`) and `NoteSync-Windows-Setup.exe`.
+- **Fixed Mobile OTA Download Error (`Checksum required`):** `@capgo/capacitor-updater@8.54.3` rejects `CapacitorUpdater.download()` on Android/iOS unless a valid lowercase SHA-256 `checksum` is provided. Added SHA-256 calculation + versioned bundle URL (`mobile-ota-${BUILD_NUMBER}.zip`) in `.github/workflows/deploy-pages.yml` and wired `manifest.checksum` validation/passing in `mobile-pwa/src/services/otaUpdaterMobile.ts`.
+- **Rebuilt & Updated Release / Devices:** Rebuilt `mobile-pwa`, `NoteSync-S26Ultra.apk`, and iPad `App.app`, updated `NoteSync-v1.2.0-Android.apk` on GitHub Release `v1.2.0`, and verified the live Pages manifest.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mac-desktop/src/services/driveSyncDesktop.ts`: Added `resolveDesktopPersonalRootFolder`, `dedupeLocalSessionsById`, dual-root handling for both fast `skipPull` pushes and full 2-way `syncRootPass`, plus `skipTeamTaggedRemotes` guard on personal root pull.
-- `mac-desktop/src/store/useAppStore.ts`: Updated `countSyncableDirty` for dual-root sync and pruned stale `dirtySessionIds`/`dirtyMediaKeys` against `list_sessions`.
-- `mac-desktop/src/components/SessionsSidebar.tsx`: Filtered `pendingCount` to valid loaded session IDs.
-- `mobile-pwa/src/services/driveSync.ts`: Added `resolvePersonalRootFolder`, `prefetchedRemoteJsonFiles`, `skipTeamTaggedRemotes`, and dual-root upload/pull routing in `syncSessionToDrive` + `pullUpdatesFromDrive`.
+- `.github/workflows/deploy-pages.yml`: Added Node `crypto` SHA-256 `checksum` calculation and versioned `mobile-ota-${BUILD_NUMBER}.zip` filename to bypass CDN `max-age=600` stale cache.
+- `mobile-pwa/src/services/otaUpdaterMobile.ts`: Added `checksum?: string` to `MobileOtaManifest`, parsed `manifest.checksum`, validated it, and passed `checksum` into `CapacitorUpdater.download()`.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- **Dual-Root Routing:** When a Team folder is active, notes with `shared_team` sync with the configured Team Drive root; notes without `shared_team` sync with `/NoteSync` on Google My Drive.
-- **Light-First Theme & Security:** `.agent/rules/ui-theme.md` enforces bright surfaces; `~/.tauri/notesync.key` remains local-only.
+- **OTA Zip Integrity:** Every GitHub Pages deploy generates a unique `mobile-ota-${BUILD_NUMBER}.zip` + lowercase SHA-256 `checksum` in `mobile-ota.json`.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] Reconnect Samsung S26 Ultra (`R5GL11HJMYN`) via USB if needed and install updated `NoteSync-S26Ultra.apk` (`adb install -r NoteSync-S26Ultra.apk`).
-- [ ] Click `Pending` / `Sync` on MacBook to verify the 6 personal notes push cleanly to `/NoteSync` on Drive and badge turns `Synced`.
+- [ ] On Samsung S26 Ultra, install `NoteSync-v1.2.0-Android.apk` once (via Release `v1.2.0` or USB) so future mobile OTA updates include SHA-256 checksums natively.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- `adb devices -l` showed no attached Android device during this build; `NoteSync-S26Ultra.apk` was regenerated at project root for install.
+- Previously installed S26 Ultra APK lacks `checksum` in `CapacitorUpdater.download()`, so that device must update the APK once via GitHub Release `v1.2.0` or USB before future OTA updates succeed.

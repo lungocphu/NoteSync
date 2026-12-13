@@ -13,6 +13,7 @@ export interface MobileOtaManifest {
   buildNumber?: string;
   commitSha?: string;
   minNativeSchema?: number;
+  checksum?: string;
   url: string;
   notes?: string;
   publishedAt?: string;
@@ -135,6 +136,7 @@ export async function checkMobileOtaUpdate(opts?: {
       commitSha: parsed.commitSha ? String(parsed.commitSha) : undefined,
       minNativeSchema:
         typeof parsed.minNativeSchema === 'number' ? parsed.minNativeSchema : 1,
+      checksum: parsed.checksum ? String(parsed.checksum).trim().toLowerCase() : undefined,
       url: String(parsed.url),
       notes: parsed.notes ? String(parsed.notes) : undefined,
       publishedAt: parsed.publishedAt ? String(parsed.publishedAt) : undefined,
@@ -198,9 +200,16 @@ export async function downloadAndApplyMobileOta(
       onProgress?.(Math.min(100, Math.max(0, Math.round(info.percent))));
     });
     const targetBundleVersion = manifest.buildNumber || manifest.version;
+    const checksum = (manifest.checksum || '').trim().toLowerCase();
+    if (!checksum) {
+      throw new Error(
+        'Manifest OTA thiếu mã kiểm tra SHA-256 (checksum) — vui lòng cài lại APK / IPA mới nhất.'
+      );
+    }
     const bundle = await CapacitorUpdater.download({
       url: manifest.url,
       version: targetBundleVersion,
+      checksum,
     });
     try {
       localStorage.setItem(APPLIED_OTA_BUILD_KEY, targetBundleVersion);

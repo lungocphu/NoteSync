@@ -64,15 +64,20 @@ jobs:
         run: |
           npm run build
           mkdir -p dist/ota
+          cp ../mobile-ota-bundle.zip "dist/ota/mobile-ota-${BUILD_NUMBER}.zip"
           cp ../mobile-ota-bundle.zip dist/ota/mobile-ota-bundle.zip
           node -e '
             const fs = require("fs");
+            const crypto = require("crypto");
+            const zipBytes = fs.readFileSync("../mobile-ota-bundle.zip");
+            const checksum = crypto.createHash("sha256").update(zipBytes).digest("hex");
             const manifest = {
               version: process.env.APP_VERSION,
               buildNumber: process.env.BUILD_NUMBER,
               commitSha: process.env.COMMIT_SHA,
               minNativeSchema: 1,
-              url: "https://lungocphu.github.io/NoteSync/ota/mobile-ota-bundle.zip",
+              checksum,
+              url: "https://lungocphu.github.io/NoteSync/ota/mobile-ota-" + process.env.BUILD_NUMBER + ".zip",
               notes: (process.env.COMMIT_MSG || "Cập nhật OTA mới nhất").split("\n")[0],
               publishedAt: new Date().toISOString()
             };
