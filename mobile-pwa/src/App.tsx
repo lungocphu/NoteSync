@@ -79,6 +79,11 @@ import { VideoNoteModal } from './components/VideoNoteModal';
 import { ReplaceImageModal } from './components/ReplaceImageModal';
 import { EmbeddedVideoPlayer } from './components/EmbeddedVideoPlayer';
 import { extractImageFromDropMobile } from './services/imageImportMobile';
+import {
+  checkMobileOtaUpdate,
+  downloadAndApplyMobileOta,
+  type MobileOtaManifest,
+} from './services/otaUpdaterMobile';
 import { VoiceInputButton } from './components/VoiceInputButton';
 import { SpreadsheetTable } from './components/SpreadsheetTable';
 import {
@@ -180,6 +185,10 @@ export function App() {
   } | null>(null);
   const [replaceDropTargetId, setReplaceDropTargetId] = useState<string | null>(null);
   const [replacingCardId, setReplacingCardId] = useState<string | null>(null);
+  const [otaUpdateManifest, setOtaUpdateManifest] = useState<MobileOtaManifest | null>(null);
+  const [otaApplying, setOtaApplying] = useState(false);
+  const [otaPercent, setOtaPercent] = useState<number>(0);
+  const [otaBannerError, setOtaBannerError] = useState<string | null>(null);
   const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
   const [dragOverPosition, setDragOverPosition] = useState<'before' | 'after'>('before');
@@ -259,6 +268,22 @@ export function App() {
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (!navigator.onLine) return;
+      void checkMobileOtaUpdate({ silent: true }).then((res) => {
+        if (!cancelled && res.status === 'available' && res.manifest) {
+          setOtaUpdateManifest(res.manifest);
+        }
+      });
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -2806,6 +2831,86 @@ export function App() {
           }}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {/* OTA Update Banner */}
+      {otaUpdateManifest && (
+        <div className="fixed bottom-20 left-3 right-3 z-50 mx-auto max-w-md rounded-2xl border border-blue-200 bg-white p-3 text-xs text-slate-900 shadow-xl">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+                <Download className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="font-bold text-slate-900">
+                  Có bản cập nhật OTA ({otaUpdateManifest.buildNumber || otaUpdateManifest.version})
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Tải về tự động &amp; dùng offline ngay
+                </div>
+              </div>
+            </div>
+            {!otaApplying && (
+              <button
+                type="button"
+                onClick={() => setOtaUpdateManifest(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          {otaApplying && (
+            <div className="mt-2 space-y-1">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className="h-full bg-blue-600 transition-all"
+                  style={{ width: `${Math.max(10, otaPercent)}%` }}
+                />
+              </div>
+              <div className="text-[10px] font-semibold text-blue-700">
+                Đang tải &amp; cài đặt OTA ({otaPercent}%)...
+              </div>
+            </div>
+          )}
+          {otaBannerError && (
+            <div className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+              {otaBannerError}
+            </div>
+          )}
+          <div className="mt-2.5 flex justify-end gap-2">
+            {!otaApplying && (
+              <button
+                type="button"
+                onClick={() => setOtaUpdateManifest(null)}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-600"
+              >
+                Để sau
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={otaApplying}
+              onClick={async () => {
+                setOtaApplying(true);
+                setOtaBannerError(null);
+                setOtaPercent(0);
+                try {
+                  await downloadAndApplyMobileOta(otaUpdateManifest, (p) => setOtaPercent(p));
+                } catch (err) {
+                  setOtaBannerError(
+                    err instanceof Error ? err.message : 'Cập nhật OTA thất bại.'
+                  );
+                  setOtaApplying(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-bold text-white disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {otaApplying ? 'Đang cập nhật...' : 'Cập nhật OTA'}
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Image Lightbox */}

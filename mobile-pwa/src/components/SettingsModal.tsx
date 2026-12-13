@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import {
   CheckCircle2,
@@ -6,9 +6,11 @@ import {
   ChevronRight,
   Cloud,
   Copy,
+  Download,
   FolderGit2,
   FolderPlus,
   KeyRound,
+  Loader2,
   LogOut,
   Moon,
   RefreshCw,
@@ -21,6 +23,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {
+  checkMobileOtaUpdate,
+  downloadAndApplyMobileOta,
+  getCurrentMobileOtaInfo,
+  reloadPwaUpdate,
+  type MobileOtaCurrentInfo,
+  type MobileOtaManifest,
+} from '../services/otaUpdaterMobile';
 import { getAuthorName, setAuthorName } from '../db';
 import {
   getMobileGeminiApiKey,
@@ -121,6 +131,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [geminiApiKey, setGeminiApiKey] = useState(() => getMobileGeminiApiKey());
   const [geminiModel, setGeminiModel] = useState(() => getMobileGeminiModel());
   const [geminiSaved, setGeminiSaved] = useState(false);
+  const [otaInfo, setOtaInfo] = useState<MobileOtaCurrentInfo | null>(null);
+  const [otaChecking, setOtaChecking] = useState(false);
+  const [otaApplying, setOtaApplying] = useState(false);
+  const [otaPercent, setOtaPercent] = useState(0);
+  const [otaStatusText, setOtaStatusText] = useState<string | null>(null);
+  const [otaManifest, setOtaManifest] = useState<MobileOtaManifest | null>(null);
+  const [otaNeedsPwaReload, setOtaNeedsPwaReload] = useState(false);
+
+  useEffect(() => {
+    void getCurrentMobileOtaInfo().then(setOtaInfo);
+  }, []);
 
   const authReady = isSignedIn || hasStoredGoogleAuth();
   const displayEmail = accountEmail || getStoredGoogleEmail();
@@ -769,6 +790,111 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
           </form>
+
+          {/* App OTA Update */}
+          <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                  <Download className="h-3.5 w-3.5 text-blue-600" />
+                  Cập nhật ứng dụng (OTA)
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500">
+                  {nativeLabel} ·{' '}
+                  {otaInfo
+                    ? otaInfo.nativeBundleVersion !== 'builtin'
+                      ? otaInfo.nativeBundleVersion
+                      : `v${otaInfo.appVersion}`
+                    : 'v1.2.0'}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={otaChecking || otaApplying}
+                onClick={async () => {
+                  setOtaChecking(true);
+                  setOtaStatusText(null);
+                  setOtaNeedsPwaReload(false);
+                  const res = await checkMobileOtaUpdate({ silent: false });
+                  setOtaInfo(res.current);
+                  if (res.status === 'available' && res.manifest) {
+                    setOtaManifest(res.manifest);
+                    setOtaStatusText(
+                      res.message || `Có bản mới (${res.manifest.buildNumber || res.manifest.version})`
+                    );
+                  } else if (res.status === 'pwa-reload') {
+                    setOtaManifest(null);
+                    setOtaNeedsPwaReload(true);
+                    setOtaStatusText(res.message || 'Đã có bản Web PWA mới.');
+                  } else {
+                    setOtaManifest(null);
+                    setOtaStatusText(res.message || 'Đang dùng bản mới nhất.');
+                  }
+                  setOtaChecking(false);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 active:scale-95 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${otaChecking ? 'animate-spin' : ''}`} />
+                {otaChecking ? 'Đang kiểm tra...' : 'Kiểm tra'}
+              </button>
+            </div>
+            {otaStatusText && (
+              <div className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] text-slate-700">
+                {otaStatusText}
+              </div>
+            )}
+            {otaApplying && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full bg-blue-600 transition-all"
+                    style={{ width: `${Math.max(10, otaPercent)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] font-semibold text-blue-700">
+                  Đang tải gói OTA ({otaPercent}%)...
+                </div>
+              </div>
+            )}
+            {otaManifest && (
+              <button
+                type="button"
+                disabled={otaApplying}
+                onClick={async () => {
+                  setOtaApplying(true);
+                  setOtaPercent(0);
+                  try {
+                    await downloadAndApplyMobileOta(otaManifest, (p) => setOtaPercent(p));
+                  } catch (err) {
+                    setOtaStatusText(
+                      err instanceof Error ? err.message : 'Cập nhật OTA thất bại.'
+                    );
+                    setOtaApplying(false);
+                  }
+                }}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50"
+              >
+                {otaApplying ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {otaApplying
+                  ? 'Đang cài đặt...'
+                  : `Cập nhật ngay (${otaManifest.buildNumber || otaManifest.version})`}
+              </button>
+            )}
+            {otaNeedsPwaReload && (
+              <button
+                type="button"
+                onClick={() => void reloadPwaUpdate()}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Tải lại để cập nhật ngay
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

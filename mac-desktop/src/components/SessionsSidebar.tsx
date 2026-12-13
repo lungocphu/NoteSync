@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -9,9 +9,11 @@ import {
   ChevronRight,
   Cloud,
   Copy,
+  Download,
   Folder,
   FolderOpen,
   FolderPlus,
+  Loader2,
   Lock,
   LogOut,
   PanelLeftClose,
@@ -24,6 +26,13 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {
+  checkDesktopUpdate,
+  DESKTOP_FALLBACK_VERSION,
+  getDesktopAppVersion,
+  installDesktopUpdate,
+  type DesktopUpdateInfo,
+} from '../services/otaUpdaterDesktop';
 import { useAppStore } from '../store/useAppStore';
 import { SyncStatusPill } from './SyncStatusPill';
 import {
@@ -113,6 +122,16 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   const [inviteRole, setInviteRole] = useState<'writer' | 'reader'>('writer');
   const [teamMsg, setTeamMsg] = useState<string | null>(null);
   const [showNewNoteModal, setShowNewNoteModal] = useState(false);
+  const [desktopVersion, setDesktopVersion] = useState(DESKTOP_FALLBACK_VERSION);
+  const [otaChecking, setOtaChecking] = useState(false);
+  const [otaInstalling, setOtaInstalling] = useState(false);
+  const [otaPercent, setOtaPercent] = useState<number | undefined>(undefined);
+  const [otaStatusText, setOtaStatusText] = useState<string | null>(null);
+  const [otaAvailable, setOtaAvailable] = useState<DesktopUpdateInfo | null>(null);
+
+  useEffect(() => {
+    void getDesktopAppVersion().then(setDesktopVersion);
+  }, []);
   const [newNoteTitle, setNewNoteTitle] = useState('');
   const [newNoteTopic, setNewNoteTopic] = useState('');
   const [newNoteShareToTeam, setNewNoteShareToTeam] = useState(true);
@@ -1287,6 +1306,78 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                         </div>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+
+              {/* OTA App Update */}
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-800">Cập nhật ứng dụng (OTA)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Phiên bản hiện tại: <strong>v{desktopVersion}</strong>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={otaChecking || otaInstalling}
+                    onClick={async () => {
+                      setOtaChecking(true);
+                      setOtaStatusText(null);
+                      const res = await checkDesktopUpdate({ silent: false });
+                      setDesktopVersion(res.currentVersion);
+                      if (res.status === 'available' && res.update) {
+                        setOtaAvailable(res.update);
+                        setOtaStatusText(`Có bản mới v${res.update.version}`);
+                      } else {
+                        setOtaAvailable(null);
+                        setOtaStatusText(res.message || `Đang dùng bản mới nhất (v${res.currentVersion}).`);
+                      }
+                      setOtaChecking(false);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${otaChecking ? 'animate-spin' : ''}`} />
+                    {otaChecking ? 'Đang kiểm tra...' : 'Kiểm tra cập nhật'}
+                  </button>
+                </div>
+                {otaStatusText && (
+                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700">
+                    {otaStatusText}
+                  </div>
+                )}
+                {otaAvailable && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-2">
+                    <span className="text-[11px] font-semibold text-blue-800">
+                      {otaInstalling
+                        ? `Đang tải v${otaAvailable.version}${otaPercent !== undefined ? ` (${otaPercent}%)` : '...'}`
+                        : `Sẵn sàng nâng cấp lên v${otaAvailable.version}`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={otaInstalling}
+                      onClick={async () => {
+                        setOtaInstalling(true);
+                        setOtaPercent(0);
+                        try {
+                          await installDesktopUpdate(otaAvailable, (p) => setOtaPercent(p.percent));
+                        } catch (err) {
+                          setOtaStatusText(
+                            err instanceof Error ? err.message : 'Cập nhật thất bại.'
+                          );
+                          setOtaInstalling(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {otaInstalling ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Download className="h-3 w-3" />
+                      )}
+                      {otaInstalling ? 'Đang cài...' : 'Cập nhật ngay'}
+                    </button>
                   </div>
                 )}
               </div>

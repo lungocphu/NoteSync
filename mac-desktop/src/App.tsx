@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { CheckCircle2, X } from 'lucide-react';
+import { CheckCircle2, Download, Loader2, X } from 'lucide-react';
+import {
+  checkDesktopUpdate,
+  installDesktopUpdate,
+  type DesktopUpdateInfo,
+  type DesktopUpdateProgress,
+} from './services/otaUpdaterDesktop';
 import { useAppStore } from './store/useAppStore';
 import {
   hasEverLinkedDesktopAuth,
@@ -104,6 +110,10 @@ export function App() {
   const [activeReport, setActiveReport] = useState<DailyTestReport | null>(null);
   const [activeComparison, setActiveComparison] = useState<MultiDayComparisonReport | null>(null);
   const [customTemplates, setCustomTemplates] = useState<ReportTemplateSchema[]>([]);
+  const [availableUpdate, setAvailableUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const sidebarDraggingRef = useRef(false);
   const draggingRef = useRef(false);
@@ -117,6 +127,34 @@ export function App() {
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void checkDesktopUpdate({ silent: true }).then((res) => {
+        if (!cancelled && res.status === 'available' && res.update) {
+          setAvailableUpdate(res.update);
+        }
+      });
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const handleInstallDesktopUpdate = useCallback(async () => {
+    if (!availableUpdate || installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgress({ downloaded: 0, percent: 0 });
+    try {
+      await installDesktopUpdate(availableUpdate, (p) => setUpdateProgress(p));
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+      setInstallingUpdate(false);
+    }
+  }, [availableUpdate, installingUpdate]);
 
   useEffect(() => {
     localStorage.setItem('notesync_sidebar_width', String(sidebarWidth));
@@ -942,6 +980,83 @@ export function App() {
           </>
         )}
       </div>
+
+      {availableUpdate && (
+        <div className="no-print-shell fixed bottom-4 right-4 z-50 w-80 rounded-2xl border border-blue-200 bg-white p-3.5 text-xs text-slate-900 shadow-xl print:hidden">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+                <Download className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="font-bold text-slate-900">
+                  Có bản cập nhật NoteSync v{availableUpdate.version}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Sẵn sàng cài đặt OTA &amp; khởi động lại
+                </div>
+              </div>
+            </div>
+            {!installingUpdate && (
+              <button
+                type="button"
+                onClick={() => setAvailableUpdate(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                title="Đóng"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          {availableUpdate.notes && (
+            <p className="mt-2 line-clamp-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+              {availableUpdate.notes}
+            </p>
+          )}
+          {installingUpdate && (
+            <div className="mt-2.5 space-y-1">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                <div
+                  className="h-full bg-blue-600 transition-all"
+                  style={{ width: `${updateProgress?.percent ?? 15}%` }}
+                />
+              </div>
+              <div className="text-[10px] font-semibold text-blue-700">
+                Đang tải bản cập nhật{updateProgress?.percent !== undefined ? ` (${updateProgress.percent}%)` : '...'}
+              </div>
+            </div>
+          )}
+          {updateError && (
+            <div className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+              {updateError}
+            </div>
+          )}
+          <div className="mt-3 flex items-center justify-end gap-2">
+            {!installingUpdate && (
+              <button
+                type="button"
+                onClick={() => setAvailableUpdate(null)}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                Để sau
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={installingUpdate}
+              onClick={() => void handleInstallDesktopUpdate()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-2xs hover:bg-blue-700 disabled:opacity-50"
+            >
+              {installingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {installingUpdate ? 'Đang cập nhật...' : 'Cập nhật & khởi động lại'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Dedicated Printable Note View */}
       {printingMode === 'note' && activeSession && (
