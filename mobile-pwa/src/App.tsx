@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   BookOpen,
   Camera,
   Check,
@@ -9,13 +10,16 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
-  CloudOff,
-  ExternalLink,
+  Download,
   Folder,
   FolderPlus,
+  FunctionSquare,
   GripVertical,
+  HardDrive,
+  Image as ImageIcon,
   ImagePlus,
   MessageSquarePlus,
+  MessageSquareText,
   Mic,
   Pencil,
   Pin,
@@ -25,6 +29,8 @@ import {
   Send,
   Settings,
   Share2,
+  Sigma,
+  Sparkles,
   Table2,
   Tag,
   Trash2,
@@ -32,6 +38,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { NotebookHubModal } from './components/NotebookHubModal';
 import {
   addCustomTag,
   addImageNote,
@@ -55,28 +62,64 @@ import {
   updateSessionTopic,
   updateTableNoteEntry,
 } from './db';
-import type { GlobalSyncState, LocalSession, SessionEntry } from './types';
+import type {
+  ConnectivityState,
+  GlobalSyncState,
+  LocalSession,
+  SessionEntry,
+} from './types';
 import { AnnotatorModal } from './components/AnnotatorModal';
 import { NewSessionDialog } from './components/NewSessionDialog';
 import { SettingsModal } from './components/SettingsModal';
 import { SharedNoteViewer } from './components/SharedNoteViewer';
 import { ShareNoteModal } from './components/ShareNoteModal';
+import { SyncStatusPill } from './components/SyncStatusPill';
 import { TableNoteModal } from './components/TableNoteModal';
 import { VideoNoteModal } from './components/VideoNoteModal';
+import { EmbeddedVideoPlayer } from './components/EmbeddedVideoPlayer';
 import { VoiceInputButton } from './components/VoiceInputButton';
-import { AutoGrowCell } from './components/AutoGrowCell';
+import { SpreadsheetTable } from './components/SpreadsheetTable';
+import {
+  appendTotalColumn,
+  appendTotalRow,
+  commitTableCell,
+  exportTableToXlsxMobile,
+  recalculateTable,
+} from './utils/formulaTable';
 import { dictateSpeech, getSavedVoiceLang } from './services/voiceInput';
 import {
+  AuthRequiredError,
+  countPendingWork,
+  getStoredGoogleEmail,
+  hasEverLinkedGoogleAuth,
   hasStoredGoogleAuth,
-  hasValidAccessToken,
+  isInternetReachable,
   OfflineError,
   requestGoogleAccessToken,
+  sessionNeedsUpload,
   SyncCancelledError,
   syncSessionToDrive,
 } from './services/driveSync';
+import { getNetworkStatus, subscribeNetworkAndResume } from './services/networkMonitor';
 
 const ACTIVE_SESSION_KEY = 'linelog_active_session_id';
-const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+const LOCAL_MODE_KEY = 'notesync_local_mode';
+const NOTE_SORT_MODE_KEY = 'notesync_note_sort_mode';
+const NOTE_CUSTOM_ORDER_KEY = 'notesync_custom_note_order';
+const RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 25_000, 45_000, 90_000];
+
+type NoteSortMode = 'date_desc' | 'date_asc' | 'updated_desc' | 'custom';
+
+function loadCustomNoteOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(NOTE_CUSTOM_ORDER_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 export function App() {
   const [sessions, setSessions] = useState<LocalSession[]>([]);
@@ -85,17 +128,28 @@ export function App() {
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
 
   // Online & Sync states
+  const [localMode, setLocalMode] = useState<boolean>(
+    () => localStorage.getItem(LOCAL_MODE_KEY) === '1'
+  );
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
-  const [isSignedIn, setIsSignedIn] = useState<boolean>(hasValidAccessToken());
+  const [connectivityState, setConnectivityState] = useState<ConnectivityState>(() =>
+    navigator.onLine ? 'online' : 'offline'
+  );
+  const [isSignedIn, setIsSignedIn] = useState<boolean>(() => hasStoredGoogleAuth());
+  const [needsReauth, setNeedsReauth] = useState<boolean>(false);
+  const [accountEmail, setAccountEmail] = useState<string>(() => getStoredGoogleEmail());
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncToast, setSyncToast] = useState<string | null>(null);
 
   // Note management & editing states
   const [pendingPhotos, setPendingPhotos] = useState<File[]>([]);
   const [pendingPhotoIndex, setPendingPhotoIndex] = useState(0);
   const [showTextComposer, setShowTextComposer] = useState(false);
   const [showTableModal, setShowTableModal] = useState(false);
+  const [gridCoordsMap, setGridCoordsMap] = useState<Record<string, boolean>>({});
   const [textNoteInput, setTextNoteInput] = useState('');
   const [voiceListening, setVoiceListening] = useState(false);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
@@ -113,12 +167,34 @@ export function App() {
   const [headerTopicInput, setHeaderTopicInput] = useState('');
 
   const [showSettings, setShowSettings] = useState(false);
+  const [showNotebookHub, setShowNotebookHub] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showNewSessionDialog, setShowNewSessionDialog] = useState(false);
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [replacingEntryId, setReplacingEntryId] = useState<string | null>(null);
   const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
+  const [dragOverPosition, setDragOverPosition] = useState<'before' | 'after'>('before');
+  const [sortMode, setSortMode] = useState<NoteSortMode>(() => {
+    const saved = localStorage.getItem(NOTE_SORT_MODE_KEY);
+    return saved === 'date_asc' || saved === 'updated_desc' || saved === 'custom'
+      ? saved
+      : 'date_desc';
+  });
+  const [customNoteOrder, setCustomNoteOrder] = useState<string[]>(() => loadCustomNoteOrder());
+  const [draggedNoteId, setDraggedNoteId] = useState<string | null>(null);
+  const [dragOverNoteId, setDragOverNoteId] = useState<string | null>(null);
+  const [dragOverNotePos, setDragOverNotePos] = useState<'before' | 'after'>('before');
+
+  const updateSortMode = (mode: NoteSortMode) => {
+    setSortMode(mode);
+    localStorage.setItem(NOTE_SORT_MODE_KEY, mode);
+  };
+
+  const saveCustomNoteOrder = (order: string[]) => {
+    setCustomNoteOrder(order);
+    localStorage.setItem(NOTE_CUSTOM_ORDER_KEY, JSON.stringify(order));
+  };
   const [shareRoute, setShareRoute] = useState<{
     shareHash: string | null;
     gistId: string | null;
@@ -163,12 +239,35 @@ export function App() {
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef<number>(0);
   const isSyncingRef = useRef<boolean>(false);
+  const isOnlineRef = useRef<boolean>(navigator.onLine);
+  const needsFullSyncOnReconnectRef = useRef<boolean>(false);
   const pendingAutoSyncRef = useRef<boolean>(false);
+  const pendingAutoSyncSessionIdRef = useRef<string | undefined>(undefined);
+  const pendingAutoSyncForceFullRef = useRef<boolean>(false);
+  const reconnectSettleTimerRef = useRef<number | null>(null);
+  const syncToastTimerRef = useRef<number | null>(null);
+  const editSyncDebounceRef = useRef<number | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     localStorage.setItem('linelog_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
+
+  const showToast = useCallback((msg: string) => {
+    setSyncToast(msg);
+    if (syncToastTimerRef.current !== null) {
+      window.clearTimeout(syncToastTimerRef.current);
+    }
+    syncToastTimerRef.current = window.setTimeout(() => {
+      syncToastTimerRef.current = null;
+      setSyncToast(null);
+    }, 3500);
+  }, []);
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -177,9 +276,13 @@ export function App() {
     }
   }, []);
 
-  const runSyncRef = useRef<(session: LocalSession, interactiveAuth: boolean) => Promise<void>>(
-    async () => {}
-  );
+  const runSyncRef = useRef<
+    (
+      session: LocalSession,
+      interactiveAuth: boolean,
+      opts?: { skipPull?: boolean }
+    ) => Promise<void>
+  >(async () => {});
 
   const scheduleRetry = useCallback(() => {
     if (!hasStoredGoogleAuth()) return;
@@ -189,68 +292,269 @@ export function App() {
     retryAttemptRef.current += 1;
     retryTimerRef.current = window.setTimeout(async () => {
       retryTimerRef.current = null;
-      const all = await db.sessions.toArray();
-      const pendingSession = all.find(
-        (s) => !s.drive_json_file_id || s.entries.some((e) => e.sync_status !== 'synced')
-      );
+      const net = await getNetworkStatus();
+      if (!net.connected) {
+        isOnlineRef.current = false;
+        setIsOnline(false);
+        setConnectivityState('offline');
+        needsFullSyncOnReconnectRef.current = true;
+        scheduleRetry();
+        return;
+      }
+      if (!net.validated) {
+        setConnectivityState('reconnecting');
+        const reachable = await isInternetReachable(undefined, 2_500);
+        if (!reachable) {
+          isOnlineRef.current = false;
+          setIsOnline(false);
+          setConnectivityState('offline');
+          needsFullSyncOnReconnectRef.current = true;
+          scheduleRetry();
+          return;
+        }
+      }
+      isOnlineRef.current = true;
+      setIsOnline(true);
+      setConnectivityState('online');
+      const all = await db.sessions.orderBy('updated_at').reverse().toArray();
+      if (all.length === 0) return;
+      const pendingSession = all.find((s) => sessionNeedsUpload(s));
       if (pendingSession) {
-        void runSyncRef.current(pendingSession, false);
+        void runSyncRef.current(pendingSession, false, {
+          skipPull: !needsFullSyncOnReconnectRef.current,
+        });
+      } else if (needsFullSyncOnReconnectRef.current) {
+        const target =
+          all.find((s) => s.session_id === activeSessionIdRef.current) || all[0];
+        void runSyncRef.current(target, false, { skipPull: false });
       }
     }, delay);
   }, [clearRetryTimer]);
 
-  const triggerAutoSync = useCallback(async (preferredSessionId?: string) => {
-    if (!navigator.onLine || !hasStoredGoogleAuth()) return;
-    if (isSyncingRef.current) {
-      pendingAutoSyncRef.current = true;
-      return;
-    }
-    const all = await db.sessions.toArray();
-    if (all.length === 0) return;
-    const target =
-      (preferredSessionId && all.find((s) => s.session_id === preferredSessionId)) ||
-      all.find((s) => !s.drive_json_file_id || s.entries.some((e) => e.sync_status !== 'synced')) ||
-      all[0];
-    if (target) {
-      void runSyncRef.current(target, false);
-    }
-  }, []);
+  const triggerAutoSync = useCallback(
+    async (
+      preferredSessionId?: string,
+      opts?: { forceFullSync?: boolean; skipNavigatorCheck?: boolean }
+    ) => {
+      if (!hasStoredGoogleAuth()) return;
+      if (!opts?.skipNavigatorCheck) {
+        const net = await getNetworkStatus();
+        if (!net.connected) {
+          isOnlineRef.current = false;
+          setIsOnline(false);
+          setConnectivityState('offline');
+          needsFullSyncOnReconnectRef.current = true;
+          return;
+        }
+        isOnlineRef.current = true;
+        setIsOnline(true);
+        setConnectivityState('online');
+      }
+      if (isSyncingRef.current) {
+        pendingAutoSyncRef.current = true;
+        if (preferredSessionId) {
+          pendingAutoSyncSessionIdRef.current = preferredSessionId;
+        }
+        if (opts?.forceFullSync) {
+          pendingAutoSyncForceFullRef.current = true;
+        }
+        return;
+      }
+      const all = await db.sessions.orderBy('updated_at').reverse().toArray();
+      if (all.length === 0) return;
+      const target =
+        (preferredSessionId && all.find((s) => s.session_id === preferredSessionId)) ||
+        all.find((s) => sessionNeedsUpload(s)) ||
+        all.find((s) => s.session_id === activeSessionIdRef.current) ||
+        all[0];
+      if (target) {
+        // After a local edit on a specific note, prioritize pushing that note immediately
+        // without scanning all old folders on Drive (unless reconnect full sync is pending).
+        const skipPull =
+          !opts?.forceFullSync &&
+          !needsFullSyncOnReconnectRef.current &&
+          Boolean(preferredSessionId);
+        void runSyncRef.current(target, false, { skipPull });
+      }
+    },
+    []
+  );
+
+  const scheduleDebouncedEditSync = useCallback(
+    (sessionId: string) => {
+      if (editSyncDebounceRef.current !== null) {
+        window.clearTimeout(editSyncDebounceRef.current);
+      }
+      editSyncDebounceRef.current = window.setTimeout(() => {
+        editSyncDebounceRef.current = null;
+        void triggerAutoSync(sessionId);
+      }, 800);
+    },
+    [triggerAutoSync]
+  );
 
   useEffect(() => {
-    const onOnline = async () => {
-      setIsOnline(true);
-      setSyncError(null);
-      retryAttemptRef.current = 0;
-      clearRetryTimer();
-      void triggerAutoSync();
-    };
-    const onOffline = () => setIsOnline(false);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void triggerAutoSync();
-      }
-    };
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-      document.removeEventListener('visibilitychange', onVisibility);
-      clearRetryTimer();
-    };
-  }, [clearRetryTimer, triggerAutoSync]);
+    const unsubscribe = subscribeNetworkAndResume({
+      onReconnecting: () => {
+        setConnectivityState('reconnecting');
+      },
+      onOnline: (validated) => {
+        setSyncError(null);
+        retryAttemptRef.current = 0;
+        clearRetryTimer();
+        needsFullSyncOnReconnectRef.current = true;
+        if (reconnectSettleTimerRef.current !== null) {
+          window.clearTimeout(reconnectSettleTimerRef.current);
+        }
 
-  const loadSessions = useCallback(async () => {
-    if (!hasStoredGoogleAuth() && !isSignedIn) {
-      return;
-    }
+        if (validated) {
+          isOnlineRef.current = true;
+          setIsOnline(true);
+          setConnectivityState('online');
+          reconnectSettleTimerRef.current = window.setTimeout(() => {
+            reconnectSettleTimerRef.current = null;
+            void triggerAutoSync(undefined, {
+              forceFullSync: true,
+              skipNavigatorCheck: true,
+            });
+          }, 150);
+          return;
+        }
+
+        setConnectivityState('reconnecting');
+        reconnectSettleTimerRef.current = window.setTimeout(async () => {
+          reconnectSettleTimerRef.current = null;
+          const reachable = await isInternetReachable(undefined, 2_500);
+          if (reachable) {
+            isOnlineRef.current = true;
+            setIsOnline(true);
+            setConnectivityState('online');
+            void triggerAutoSync(undefined, {
+              forceFullSync: true,
+              skipNavigatorCheck: true,
+            });
+          } else {
+            isOnlineRef.current = false;
+            setIsOnline(false);
+            setConnectivityState('offline');
+            scheduleRetry();
+          }
+        }, 250);
+      },
+      onOffline: () => {
+        syncAbortRef.current?.abort();
+        isOnlineRef.current = false;
+        setIsOnline(false);
+        setConnectivityState('offline');
+        setSyncError(null);
+        needsFullSyncOnReconnectRef.current = true;
+        if (reconnectSettleTimerRef.current !== null) {
+          window.clearTimeout(reconnectSettleTimerRef.current);
+          reconnectSettleTimerRef.current = null;
+        }
+      },
+      onAppResume: () => {
+        void getNetworkStatus().then(async (net) => {
+          if (!net.connected) {
+            isOnlineRef.current = false;
+            setIsOnline(false);
+            setConnectivityState('offline');
+            needsFullSyncOnReconnectRef.current = true;
+            return;
+          }
+          if (!net.validated) {
+            setConnectivityState('reconnecting');
+            const reachable = await isInternetReachable(undefined, 2_500);
+            if (!reachable) {
+              isOnlineRef.current = false;
+              setIsOnline(false);
+              setConnectivityState('offline');
+              needsFullSyncOnReconnectRef.current = true;
+              return;
+            }
+          }
+          isOnlineRef.current = true;
+          setIsOnline(true);
+          setConnectivityState('online');
+          retryAttemptRef.current = 0;
+          clearRetryTimer();
+          void triggerAutoSync(undefined, {
+            forceFullSync: needsFullSyncOnReconnectRef.current,
+            skipNavigatorCheck: true,
+          });
+        });
+      },
+    });
+
+    // Foreground safety net: recover from missed WebView/Android network transition events
+    const safetyInterval = window.setInterval(async () => {
+      if (
+        document.visibilityState !== 'visible' ||
+        !hasStoredGoogleAuth() ||
+        isSyncingRef.current
+      ) {
+        return;
+      }
+      const all = await db.sessions.toArray();
+      const hasPending = all.some((s) => sessionNeedsUpload(s));
+      if (!hasPending && isOnlineRef.current && !needsFullSyncOnReconnectRef.current) {
+        return;
+      }
+      const net = await getNetworkStatus();
+      if (net.connected) {
+        if (!net.validated) {
+          const reachable = await isInternetReachable(undefined, 2_500);
+          if (!reachable) return;
+        }
+        isOnlineRef.current = true;
+        setIsOnline(true);
+        setConnectivityState('online');
+        void triggerAutoSync(undefined, {
+          forceFullSync: needsFullSyncOnReconnectRef.current,
+          skipNavigatorCheck: true,
+        });
+      }
+    }, 15_000);
+
+    return () => {
+      unsubscribe();
+      window.clearInterval(safetyInterval);
+      if (reconnectSettleTimerRef.current !== null) {
+        window.clearTimeout(reconnectSettleTimerRef.current);
+        reconnectSettleTimerRef.current = null;
+      }
+      if (syncToastTimerRef.current !== null) {
+        window.clearTimeout(syncToastTimerRef.current);
+        syncToastTimerRef.current = null;
+      }
+      if (editSyncDebounceRef.current !== null) {
+        window.clearTimeout(editSyncDebounceRef.current);
+        editSyncDebounceRef.current = null;
+      }
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer, scheduleRetry, triggerAutoSync]);
+
+  const loadSessions = useCallback(async (forceCreateIfEmpty = false) => {
     const [all, tags] = await Promise.all([
       db.sessions.orderBy('updated_at').reverse().toArray(),
       getAllTags(),
     ]);
     setGlobalTags(tags);
+    const canCreateInitial =
+      forceCreateIfEmpty ||
+      localMode ||
+      isSignedIn ||
+      hasStoredGoogleAuth() ||
+      hasEverLinkedGoogleAuth();
+
     if (all.length === 0) {
+      if (!canCreateInitial) {
+        setSessions([]);
+        setActiveSessionId(null);
+        setTitleDraft('');
+        return;
+      }
       const initial = await createNewSession('Quick Note 1', ['Work']);
       setSessions([initial]);
       setActiveSessionId(initial.session_id);
@@ -259,35 +563,32 @@ export function App() {
       return;
     }
 
-    // Sort pinned notes first, then by updated_at desc
+    // Sort pinned notes first, then by created_at desc (fallback updated_at desc)
     const sorted = [...all].sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      return b.updated_at.localeCompare(a.updated_at);
+      return (
+        b.created_at.localeCompare(a.created_at) ||
+        b.updated_at.localeCompare(a.updated_at)
+      );
     });
 
     setSessions(sorted);
     const savedId = localStorage.getItem(ACTIVE_SESSION_KEY);
     const chosen =
-      sorted.find((s) => s.session_id === (activeSessionId || savedId)) || sorted[0];
+      sorted.find((s) => s.session_id === (activeSessionIdRef.current || savedId)) || sorted[0];
     setActiveSessionId(chosen.session_id);
     setTitleDraft(chosen.title);
     localStorage.setItem(ACTIVE_SESSION_KEY, chosen.session_id);
-  }, [activeSessionId, isSignedIn]);
-
-  // Clear local cached notes whenever user is not authenticated
-  useEffect(() => {
-    if (isSignedIn || hasStoredGoogleAuth()) return;
-    setSessions([]);
-    setActiveSessionId('');
-    setTitleDraft('');
-    localStorage.removeItem(ACTIVE_SESSION_KEY);
-    void db.sessions.clear();
-    void db.images.clear();
-  }, [isSignedIn]);
+  }, [isSignedIn, localMode]);
 
   useEffect(() => {
+    void getNetworkStatus().then((net) => {
+      isOnlineRef.current = net.connected;
+      setIsOnline(net.connected);
+      setConnectivityState(net.connected ? (net.validated ? 'online' : 'reconnecting') : 'offline');
+    });
     void loadSessions().then(() => {
-      void triggerAutoSync();
+      void triggerAutoSync(undefined, { forceFullSync: true });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -328,6 +629,38 @@ export function App() {
   }, [sessions, noteSearch, noteFilter, selectedTopicFilter]);
 
   const groupedSessions = useMemo(() => {
+    const orderIndex = new Map<string, number>();
+    customNoteOrder.forEach((id, idx) => orderIndex.set(id, idx));
+
+    const sortList = (items: LocalSession[]) =>
+      [...items].sort((a, b) => {
+        if (sortMode === 'custom') {
+          const ia = orderIndex.get(a.session_id);
+          const ib = orderIndex.get(b.session_id);
+          if (ia !== undefined && ib !== undefined) return ia - ib;
+          if (ia !== undefined) return 1;
+          if (ib !== undefined) return -1;
+          return b.created_at.localeCompare(a.created_at);
+        }
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        if (sortMode === 'date_asc') {
+          return (
+            a.created_at.localeCompare(b.created_at) ||
+            a.updated_at.localeCompare(b.updated_at)
+          );
+        }
+        if (sortMode === 'updated_desc') {
+          return (
+            b.updated_at.localeCompare(a.updated_at) ||
+            b.created_at.localeCompare(a.created_at)
+          );
+        }
+        return (
+          b.created_at.localeCompare(a.created_at) ||
+          b.updated_at.localeCompare(a.updated_at)
+        );
+      });
+
     const groups = new Map<string, LocalSession[]>();
     const uncategorized: LocalSession[] = [];
     for (const s of filteredSessions) {
@@ -344,17 +677,56 @@ export function App() {
       groups.entries()
     )
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([topic, items]) => ({ key: topic, label: topic, items }));
+      .map(([topic, items]) => ({ key: topic, label: topic, items: sortList(items) }));
 
     if (uncategorized.length > 0) {
       result.push({
         key: '__uncategorized__',
         label: 'Uncategorized',
-        items: uncategorized,
+        items: sortList(uncategorized),
       });
     }
     return result;
-  }, [filteredSessions]);
+  }, [filteredSessions, sortMode, customNoteOrder]);
+
+  const handleNudgeCustomNote = (
+    groupItems: LocalSession[],
+    sessionId: string,
+    delta: -1 | 1
+  ) => {
+    const idx = groupItems.findIndex((x) => x.session_id === sessionId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= groupItems.length) return;
+    const targetId = groupItems[nextIdx].session_id;
+    const visibleIds = groupedSessions.flatMap((g) => g.items.map((x) => x.session_id));
+    const seed = Array.from(new Set([...customNoteOrder, ...visibleIds, ...sessions.map((s) => s.session_id)]));
+    const nextOrder = seed.filter((id) => id !== sessionId);
+    const tIdx = nextOrder.indexOf(targetId);
+    if (tIdx >= 0) {
+      nextOrder.splice(delta > 0 ? tIdx + 1 : tIdx, 0, sessionId);
+      saveCustomNoteOrder(nextOrder);
+      updateSortMode('custom');
+    }
+  };
+
+  const handleDropCustomNote = (
+    fromId: string,
+    targetId: string,
+    pos: 'before' | 'after'
+  ) => {
+    setDraggedNoteId(null);
+    setDragOverNoteId(null);
+    if (!fromId || fromId === targetId) return;
+    const visibleIds = groupedSessions.flatMap((g) => g.items.map((x) => x.session_id));
+    const seed = Array.from(new Set([...customNoteOrder, ...visibleIds, ...sessions.map((s) => s.session_id)]));
+    const nextOrder = seed.filter((id) => id !== fromId);
+    const tIdx = nextOrder.indexOf(targetId);
+    if (tIdx >= 0) {
+      nextOrder.splice(pos === 'after' ? tIdx + 1 : tIdx, 0, fromId);
+      saveCustomNoteOrder(nextOrder);
+      updateSortMode('custom');
+    }
+  };
 
   const toggleTopicCollapsed = (key: string) => {
     setCollapsedTopics((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -390,18 +762,28 @@ export function App() {
     };
   }, [activeSession]);
 
-  const pendingCount = useMemo(() => {
-    if (!activeSession) return 0;
-    return activeSession.entries.filter((e) => e.sync_status !== 'synced').length;
-  }, [activeSession]);
+  const globalPending = useMemo(() => countPendingWork(sessions), [sessions]);
+  const isGoogleLinked =
+    isSignedIn || hasStoredGoogleAuth() || hasEverLinkedGoogleAuth();
 
   const syncState: GlobalSyncState = useMemo(() => {
-    if (!isOnline) return 'offline';
     if (isSyncing) return 'syncing';
+    if (connectivityState === 'reconnecting') return 'reconnecting';
+    if (!isGoogleLinked) return 'local';
+    if (needsReauth) return 'reauth';
+    if (connectivityState === 'offline' || !isOnline) return 'offline';
     if (syncError) return 'error';
-    if (pendingCount > 0) return 'pending';
+    if (globalPending.pendingSessions > 0) return 'pending';
     return 'synced';
-  }, [isOnline, isSyncing, syncError, pendingCount]);
+  }, [
+    isSyncing,
+    connectivityState,
+    isGoogleLinked,
+    needsReauth,
+    isOnline,
+    syncError,
+    globalPending.pendingSessions,
+  ]);
 
   const handleTitleBlur = async () => {
     if (!activeSession) return;
@@ -516,7 +898,7 @@ export function App() {
       });
   }, [globalTags, activeSession, sessions]);
 
-  const resizeImageFileToPngBlob = async (file: File, maxWidth: number): Promise<Blob> => {
+  const resizeImageFileToJpegBlob = async (file: File, maxWidth: number): Promise<Blob> => {
     const url = URL.createObjectURL(file);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -533,11 +915,14 @@ export function App() {
       canvas.height = targetHeight;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Could not initialize canvas');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetWidth, targetHeight);
       ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
       return await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob(
-          (b) => (b ? resolve(b) : reject(new Error('Failed to export PNG blob'))),
-          'image/png'
+          (b) => (b ? resolve(b) : reject(new Error('Failed to export JPEG blob'))),
+          'image/jpeg',
+          0.85
         );
       });
     } finally {
@@ -546,7 +931,9 @@ export function App() {
   };
 
   const handlePhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []).filter((f) => f.type.startsWith('image/'));
+    const files = Array.from(e.target.files || []).filter(
+      (f) => !f.type || f.type.startsWith('image/')
+    );
     if (files.length > 0) {
       setPendingPhotos(files);
       setPendingPhotoIndex(0);
@@ -556,15 +943,20 @@ export function App() {
 
   const handleSaveAnnotation = async (blob: Blob, caption: string) => {
     if (!activeSession) return;
-    await addImageNote(activeSession.session_id, blob, caption);
-    if (pendingPhotoIndex + 1 < pendingPhotos.length) {
+    const sessionId = activeSession.session_id;
+    await addImageNote(sessionId, blob, caption);
+    const hasMorePhotos = pendingPhotoIndex + 1 < pendingPhotos.length;
+    if (hasMorePhotos) {
       setPendingPhotoIndex((i) => i + 1);
     } else {
       setPendingPhotos([]);
       setPendingPhotoIndex(0);
     }
     await loadSessions();
-    void triggerAutoSync(activeSession.session_id);
+    // Wait until the last photo in the batch is saved before kicking off auto-sync
+    if (!hasMorePhotos) {
+      void triggerAutoSync(sessionId);
+    }
   };
 
   const handleSaveAllAnnotations = async (
@@ -573,15 +965,21 @@ export function App() {
     maxWidth: number
   ) => {
     if (!activeSession) return;
-    await addImageNote(activeSession.session_id, firstBlob, firstCaption);
+    const sessionId = activeSession.session_id;
+    await addImageNote(sessionId, firstBlob, firstCaption);
     for (const file of pendingPhotos.slice(pendingPhotoIndex + 1)) {
-      const blob = await resizeImageFileToPngBlob(file, maxWidth);
-      await addImageNote(activeSession.session_id, blob, '');
+      let blob: Blob = file;
+      try {
+        blob = await resizeImageFileToJpegBlob(file, maxWidth);
+      } catch {
+        blob = file;
+      }
+      await addImageNote(sessionId, blob, '');
     }
     setPendingPhotos([]);
     setPendingPhotoIndex(0);
     await loadSessions();
-    void triggerAutoSync(activeSession.session_id);
+    void triggerAutoSync(sessionId);
   };
 
   const handleAddTextNote = async (e: React.FormEvent) => {
@@ -632,19 +1030,36 @@ export function App() {
     void triggerAutoSync(activeSession.session_id);
   };
 
+  const handleStartOffline = async () => {
+    localStorage.setItem(LOCAL_MODE_KEY, '1');
+    setLocalMode(true);
+    setSyncError(null);
+    await loadSessions(true);
+  };
+
   const handleGoogleSignIn = async () => {
     setSyncError(null);
     try {
       await requestGoogleAccessToken(true);
+      localStorage.removeItem(LOCAL_MODE_KEY);
+      setLocalMode(false);
       setIsSignedIn(true);
+      setNeedsReauth(false);
+      setAccountEmail(getStoredGoogleEmail());
+      await loadSessions(true);
+      void triggerAutoSync(activeSessionIdRef.current || undefined, { forceFullSync: true });
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Google Sign-In failed');
     }
   };
 
   const runSync = useCallback(
-    async (targetSession: LocalSession, interactiveAuth: boolean) => {
-      if (isSyncingRef.current || isSyncing) return;
+    async (
+      targetSession: LocalSession,
+      interactiveAuth: boolean,
+      opts?: { skipPull?: boolean }
+    ) => {
+      if (isSyncingRef.current) return;
       isSyncingRef.current = true;
       clearRetryTimer();
       const controller = new AbortController();
@@ -652,25 +1067,60 @@ export function App() {
       setSyncError(null);
       setIsSyncing(true);
       try {
-        await syncSessionToDrive(
-          targetSession,
+        const freshTarget =
+          (await db.sessions.get(targetSession.session_id)) || targetSession;
+        const stats = await syncSessionToDrive(
+          freshTarget,
           (msg) => setSyncMessage(msg),
           controller.signal,
-          { interactiveAuth }
+          {
+            interactiveAuth,
+            skipPull: opts?.skipPull,
+            onAuthenticated: () => {
+              setIsSignedIn(true);
+              setNeedsReauth(false);
+              setAccountEmail(getStoredGoogleEmail());
+            },
+            onSessionSynced: () => {
+              void loadSessions();
+            },
+          }
         );
         retryAttemptRef.current = 0;
+        isOnlineRef.current = true;
         setIsOnline(true);
+        setConnectivityState('online');
         setIsSignedIn(true);
+        setNeedsReauth(false);
+        setAccountEmail(getStoredGoogleEmail());
+        setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+        if (!opts?.skipPull) {
+          needsFullSyncOnReconnectRef.current = false;
+        }
         setSyncMessage(null);
         await loadSessions();
+        if (stats.pushedSessions > 0 || stats.pulledSessions > 0) {
+          const parts: string[] = [];
+          if (stats.pushedSessions > 0) parts.push(`${stats.pushedSessions}↑`);
+          if (stats.pulledSessions > 0) parts.push(`${stats.pulledSessions}↓`);
+          const sec = (stats.durationMs / 1000).toFixed(1);
+          showToast(`Synced ${parts.join(' · ')} in ${sec}s`);
+        }
       } catch (err) {
         setSyncMessage(null);
         if (err instanceof SyncCancelledError) {
           setSyncError(null);
+        } else if (err instanceof AuthRequiredError) {
+          setNeedsReauth(true);
+          setSyncError(err.message);
         } else if (err instanceof OfflineError) {
-          if (!navigator.onLine) {
+          const net = await getNetworkStatus();
+          if (!net.connected) {
+            isOnlineRef.current = false;
             setIsOnline(false);
+            setConnectivityState('offline');
           }
+          needsFullSyncOnReconnectRef.current = true;
           // When internet is absent or very weak, stay Pending quietly and retry automatically
           setSyncError(interactiveAuth ? err.message : null);
           scheduleRetry();
@@ -685,14 +1135,18 @@ export function App() {
         isSyncingRef.current = false;
         setIsSyncing(false);
         if (pendingAutoSyncRef.current) {
+          const nextPreferredId = pendingAutoSyncSessionIdRef.current;
+          const nextForceFull = pendingAutoSyncForceFullRef.current;
           pendingAutoSyncRef.current = false;
+          pendingAutoSyncSessionIdRef.current = undefined;
+          pendingAutoSyncForceFullRef.current = false;
           window.setTimeout(() => {
-            void triggerAutoSync();
+            void triggerAutoSync(nextPreferredId, { forceFullSync: nextForceFull });
           }, 150);
         }
       }
     },
-    [clearRetryTimer, isSyncing, loadSessions, scheduleRetry, triggerAutoSync]
+    [clearRetryTimer, loadSessions, scheduleRetry, showToast, triggerAutoSync]
   );
 
   useEffect(() => {
@@ -701,7 +1155,8 @@ export function App() {
 
   const handleSyncNow = async () => {
     if (!activeSession || isSyncing) return;
-    await runSync(activeSession, true);
+    const fresh = (await db.sessions.get(activeSession.session_id)) || activeSession;
+    await runSync(fresh, true, { skipPull: false });
   };
 
   const handleCancelSync = () => {
@@ -718,7 +1173,11 @@ export function App() {
     const targetId = replacingEntryId;
     setReplacingEntryId(null);
     try {
-      const savedMax = Number(localStorage.getItem('linelog_annotator_max_width') || '1600');
+      const savedMax = Number(
+        localStorage.getItem('linelog_annotator_max_width') ??
+          localStorage.getItem('notesync_image_max_width') ??
+          '1600'
+      );
       const maxWidth = Number.isFinite(savedMax) && savedMax >= 0 ? savedMax : 1600;
       const resizedBlob = await new Promise<Blob>((resolve) => {
         if (maxWidth === 0) {
@@ -740,8 +1199,10 @@ export function App() {
             resolve(file);
             return;
           }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          canvas.toBlob((b) => resolve(b || file), 'image/png');
+          canvas.toBlob((b) => resolve(b || file), 'image/jpeg', 0.85);
         };
         img.onerror = () => {
           URL.revokeObjectURL(url);
@@ -771,21 +1232,25 @@ export function App() {
     void triggerAutoSync(activeSession.session_id);
   };
 
-  const handleDropEntry = async (targetEntryId: string) => {
-    if (!activeSession || !draggedEntryId || draggedEntryId === targetEntryId) {
-      setDraggedEntryId(null);
-      setDragOverEntryId(null);
+  const handleDropEntry = async (
+    targetEntryId: string,
+    position: 'before' | 'after' = dragOverPosition,
+    explicitFromId?: string
+  ) => {
+    const fromId = explicitFromId || draggedEntryId;
+    setDraggedEntryId(null);
+    setDragOverEntryId(null);
+    if (!activeSession || !fromId || fromId === targetEntryId) {
       return;
     }
     const ids = activeSession.entries.map((e) => e.id);
-    const fromIdx = ids.indexOf(draggedEntryId);
-    const toIdx = ids.indexOf(targetEntryId);
-    setDraggedEntryId(null);
-    setDragOverEntryId(null);
-    if (fromIdx < 0 || toIdx < 0) return;
+    const fromIdx = ids.indexOf(fromId);
+    if (fromIdx < 0 || !ids.includes(targetEntryId)) return;
     const next = [...ids];
     const [moved] = next.splice(fromIdx, 1);
-    next.splice(toIdx, 0, moved);
+    const targetIdx = next.indexOf(targetEntryId);
+    const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+    next.splice(insertIdx, 0, moved);
     await reorderSessionEntries(activeSession.session_id, next);
     await loadSessions();
     void triggerAutoSync(activeSession.session_id);
@@ -806,13 +1271,25 @@ export function App() {
 
   const renderNotesSidebarBody = (showCloseButton: boolean) => (
     <>
-      <div className="mb-2 flex shrink-0 items-center justify-between">
-        <h2 className="text-sm font-bold sm:text-base">All Notes ({sessions.length})</h2>
+      <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <img src="/icon.svg" alt="" className="h-5 w-5 rounded-md" />
+            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 sm:text-base">
+              Notes ({sessions.length})
+            </h2>
+          </div>
+          {globalPending.pendingSessions > 0 && (
+            <p className="mt-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+              {globalPending.pendingSessions} note(s) waiting to sync
+            </p>
+          )}
+        </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => setShowNewSessionDialog(true)}
-            className="flex items-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950"
+            className="flex items-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 shadow-2xs transition hover:bg-amber-400 active:scale-95"
           >
             <FolderPlus className="h-3.5 w-3.5" />
             New
@@ -821,7 +1298,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowSessionList(false)}
-              className="rounded-xl bg-slate-100 p-1.5 dark:bg-slate-800"
+              className="rounded-xl bg-slate-100 p-1.5 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
             >
               <X className="h-4 w-4" />
             </button>
@@ -854,6 +1331,25 @@ export function App() {
           <Pin className="h-3.5 w-3.5" />
           Pin
         </button>
+      </div>
+
+      {/* Sort Selector */}
+      <div className="mb-2 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950">
+        <span className="flex shrink-0 items-center gap-1 text-[11px] font-semibold text-slate-500">
+          <ArrowUpDown className="h-3.5 w-3.5 text-amber-500" />
+          Sắp xếp:
+        </span>
+        <select
+          value={sortMode}
+          onChange={(e) => updateSortMode(e.target.value as NoteSortMode)}
+          aria-label="Sắp xếp note"
+          className="min-w-0 flex-1 bg-transparent text-right text-xs font-semibold text-slate-800 focus:outline-none dark:text-slate-100"
+        >
+          <option value="date_desc">Ngày: Mới → Cũ</option>
+          <option value="date_asc">Ngày: Cũ → Mới</option>
+          <option value="updated_desc">Vừa chỉnh sửa</option>
+          <option value="custom">Tùy chỉnh</option>
+        </select>
       </div>
 
       {/* Topic Filter Pills */}
@@ -928,26 +1424,105 @@ export function App() {
 
                 {!isCollapsed && (
                   <div className="space-y-1.5 pl-1">
-                    {group.items.map((s) => {
+                    {group.items.map((s, sIdx) => {
                       const pending = s.entries.filter((e) => e.sync_status !== 'synced').length;
+                      const needsSync = sessionNeedsUpload(s);
                       const isActive = s.session_id === activeSession?.session_id;
+                      const dateSource =
+                        sortMode === 'updated_desc' ? s.updated_at : s.created_at;
+                      const timeLabel = dateSource.slice(0, 16).replace('T', ' ');
+                      const isNoteDropTarget =
+                        dragOverNoteId === s.session_id && draggedNoteId !== s.session_id;
                       return (
                         <div
                           key={s.session_id}
+                          draggable
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData('text/plain', s.session_id);
+                            e.dataTransfer.effectAllowed = 'move';
+                            setDraggedNoteId(s.session_id);
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggedNoteId) return;
+                            e.preventDefault();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                            setDragOverNoteId(s.session_id);
+                            setDragOverNotePos(pos);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverNoteId === s.session_id) setDragOverNoteId(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const fromId =
+                              draggedNoteId || e.dataTransfer.getData('text/plain');
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                            handleDropCustomNote(fromId, s.session_id, pos);
+                          }}
+                          onDragEnd={() => {
+                            setDraggedNoteId(null);
+                            setDragOverNoteId(null);
+                          }}
                           onClick={() => handleSelectSession(s)}
                           className={`cursor-pointer rounded-2xl border p-2.5 transition ${
                             isActive
-                              ? 'border-amber-500 bg-amber-500/10'
-                              : 'border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950'
+                              ? 'border-amber-400 bg-amber-50/90 ring-1 ring-amber-400/60 dark:border-amber-500 dark:bg-amber-500/15'
+                              : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950'
+                          } ${draggedNoteId === s.session_id ? 'opacity-50' : ''} ${
+                            isNoteDropTarget && dragOverNotePos === 'before'
+                              ? 'border-t-4 border-t-amber-500'
+                              : isNoteDropTarget && dragOverNotePos === 'after'
+                              ? 'border-b-4 border-b-amber-500'
+                              : ''
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1.5">
-                            <div className="flex min-w-0 items-center gap-1">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {isGoogleLinked && (
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full ${
+                                    needsSync ? 'bg-amber-500' : 'bg-emerald-500'
+                                  }`}
+                                  title={needsSync ? 'Pending sync' : 'Synced'}
+                                />
+                              )}
                               {s.pinned && <Pin className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
-                              <span className="truncate text-xs font-bold">{s.title}</span>
+                              <span className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
+                                {s.title}
+                              </span>
                             </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <span className="text-[11px] text-slate-500">
+                            <div className="flex shrink-0 items-center gap-1">
+                              {sortMode === 'custom' && group.items.length > 1 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={sIdx === 0}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleNudgeCustomNote(group.items, s.session_id, -1);
+                                    }}
+                                    className="rounded-md p-1 text-slate-400 hover:text-amber-600 disabled:opacity-25"
+                                    title="Đưa lên"
+                                  >
+                                    <ArrowUp className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sIdx === group.items.length - 1}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleNudgeCustomNote(group.items, s.session_id, 1);
+                                    }}
+                                    className="rounded-md p-1 text-slate-400 hover:text-amber-600 disabled:opacity-25"
+                                    title="Đưa xuống"
+                                  >
+                                    <ArrowDown className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
+                              <span className="tabular-nums rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                                 {s.entries.length}
                                 {pending > 0 ? ` · ${pending}p` : ''}
                               </span>
@@ -962,6 +1537,15 @@ export function App() {
                                 </button>
                               )}
                             </div>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                            <span className="truncate tabular-nums">{timeLabel}</span>
+                            {s.shared_team && (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
+                                <Users className="h-2.5 w-2.5" />
+                                Team
+                              </span>
+                            )}
                           </div>
                           {s.tags && s.tags.length > 0 && (
                             <div className="mt-1.5 flex flex-wrap gap-1">
@@ -1002,17 +1586,27 @@ export function App() {
     );
   }
 
-  if (!isSignedIn && !hasStoredGoogleAuth()) {
+  if (!localMode && !isSignedIn && !hasStoredGoogleAuth() && !hasEverLinkedGoogleAuth() && sessions.length === 0) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 p-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
         <div className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-xl dark:border-slate-800 dark:bg-slate-900">
-          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-600 dark:bg-amber-500/20 dark:text-amber-400">
-            <BookOpen className="h-7 w-7" />
-          </div>
-          <h1 className="text-xl font-bold">NoteSync</h1>
-          <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-            Sign in with your Google Account to access and sync your notes across devices.
+          <img
+            src="/icon.svg"
+            alt="NoteSync"
+            className="mx-auto mb-3 h-16 w-16 rounded-2xl border border-slate-200 bg-white p-1 shadow-xs"
+          />
+          <h1 className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
+            NoteSync
+          </h1>
+          <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+            Capture field notes, annotated photos, tables &amp; voice offline — sync automatically with Google Drive when online.
           </p>
+
+          {!isOnline && (
+            <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300">
+              You are currently offline. Start offline right now and connect Google Drive later!
+            </div>
+          )}
 
           {syncError && (
             <div className="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
@@ -1020,29 +1614,34 @@ export function App() {
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={async () => {
-              setSyncError(null);
-              try {
-                await requestGoogleAccessToken(true);
-                setIsSignedIn(true);
-                await loadSessions();
-                void triggerAutoSync();
-              } catch (err) {
-                setSyncError(err instanceof Error ? err.message : 'Google Sign-In failed');
-              }
-            }}
-            className="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl bg-amber-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-sm transition hover:bg-amber-400 active:scale-95"
-          >
-            <Cloud className="h-4 w-4" />
-            Sign In with Google
-          </button>
+          <div className="mt-5 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => void handleGoogleSignIn()}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-amber-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-sm transition hover:bg-amber-400 active:scale-95"
+            >
+              <Cloud className="h-4 w-4" />
+              Sign In with Google Drive
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleStartOffline()}
+              className={`flex w-full items-center justify-center gap-2 rounded-2xl border px-4 py-2.5 text-xs font-bold transition active:scale-95 ${
+                !isOnline
+                  ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-500/40 dark:bg-blue-500/15 dark:text-blue-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              }`}
+            >
+              <HardDrive className="h-4 w-4" />
+              Start Offline Now (Local Mode)
+            </button>
+          </div>
 
           <button
             type="button"
             onClick={() => setShowSettings(true)}
-            className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+            className="mt-4 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
           >
             <Settings className="h-3.5 w-3.5" />
             OAuth &amp; App Settings
@@ -1053,12 +1652,22 @@ export function App() {
           <SettingsModal
             darkMode={darkMode}
             isSignedIn={isSignedIn}
+            needsReauth={needsReauth}
+            accountEmail={accountEmail}
+            connectivityState={connectivityState}
+            pendingCount={globalPending.pendingSessions}
             onToggleDarkMode={() => setDarkMode((d) => !d)}
             onAuthChanged={(signedIn) => {
               setIsSignedIn(signedIn);
               if (signedIn) {
+                localStorage.removeItem(LOCAL_MODE_KEY);
+                setLocalMode(false);
+                setNeedsReauth(false);
+                setAccountEmail(getStoredGoogleEmail());
                 setSyncError(null);
-                void loadSessions().then(() => triggerAutoSync());
+                void loadSessions(true).then(() =>
+                  triggerAutoSync(undefined, { forceFullSync: true })
+                );
               }
             }}
             onClose={() => setShowSettings(false)}
@@ -1080,16 +1689,19 @@ export function App() {
       {/* Top Header (non-sticky flex child so Android keyboard never overlaps or hides title) */}
       <header className="shrink-0 border-b border-slate-200 bg-white px-3 py-2 shadow-2xs dark:border-slate-800 dark:bg-slate-900 sm:py-1.5">
         <div className="mx-auto flex max-w-2xl flex-col gap-1.5">
-          {/* Row 1: Notes Drawer (portrait only < 640px), Title input, Pin, Tags, Settings */}
+          {/* Row 1: Notes Drawer (portrait), Title input, SyncStatusPill, Settings */}
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setShowSessionList(true)}
-              className="flex shrink-0 items-center gap-1.5 rounded-xl bg-slate-200 px-2.5 py-2 text-xs font-bold text-slate-800 dark:bg-slate-800 dark:text-slate-200 sm:hidden"
+              className="relative flex shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 px-2.5 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 sm:hidden"
               title="All Notes"
             >
               <BookOpen className="h-4 w-4 text-amber-500" />
-              <span>Notes ({sessions.length})</span>
+              <span className="tabular-nums">{sessions.length}</span>
+              {globalPending.pendingSessions > 0 && (
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+              )}
             </button>
 
             <input
@@ -1101,29 +1713,40 @@ export function App() {
                 if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
               }}
               placeholder="Note Title..."
-              className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-50"
+              className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm font-bold text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-50"
+            />
+
+            <SyncStatusPill
+              state={syncState}
+              pendingCount={globalPending.pendingSessions}
+              syncMessage={syncMessage}
+              lastSyncedAt={lastSyncedAt}
+              onSyncNow={() => void handleSyncNow()}
+              onCancelSync={handleCancelSync}
+              onReconnect={() => void handleGoogleSignIn()}
+              onConnectDrive={() => void handleGoogleSignIn()}
             />
 
             <button
               type="button"
               onClick={() => setShowSettings(true)}
-              className="shrink-0 rounded-xl bg-slate-200 p-2 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              className="shrink-0 rounded-xl border border-slate-200 bg-slate-100 p-1.5 text-slate-700 transition hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
               title="Settings"
             >
               <Settings className="h-4 w-4" />
             </button>
           </div>
 
-          {/* Topic + Quick Actions + Tag Pills Row */}
+          {/* Row 2: Compact single-line scrollable pills (Pin, Topic, Tags, Team, Share, #tags) */}
           {activeSession && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5">
               <button
                 type="button"
                 onClick={handleTogglePin}
                 className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
                   activeSession?.pinned
                     ? 'bg-amber-500 text-slate-950'
-                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
                 }`}
                 title={activeSession?.pinned ? 'Unpin note' : 'Pin note'}
               >
@@ -1131,32 +1754,8 @@ export function App() {
                 {activeSession?.pinned ? 'Pinned' : 'Pin'}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setShowTagPicker((v) => !v)}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                  showTagPicker
-                    ? 'bg-amber-500 text-slate-950'
-                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                }`}
-                title="Manage Tags"
-              >
-                <Tag className="h-3 w-3" />
-                Tags
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowShareModal(true)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-xs hover:bg-blue-700 active:scale-95"
-                title="Share Read-Only Link"
-              >
-                <Share2 className="h-3 w-3" />
-                Share
-              </button>
-
               {/* Topic selector pill */}
-              <div className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              <div className="inline-flex shrink-0 items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
                 <Folder className="h-3 w-3 text-amber-500" />
                 {addingHeaderTopic ? (
                   <form
@@ -1218,8 +1817,42 @@ export function App() {
                 )}
               </div>
 
+              <button
+                type="button"
+                onClick={() => setShowTagPicker((v) => !v)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                  showTagPicker
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+                title="Manage Tags"
+              >
+                <Tag className="h-3 w-3" />
+                Tags
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-2xs hover:bg-blue-700 active:scale-95"
+                title="Share Read-Only Link"
+              >
+                <Share2 className="h-3 w-3" />
+                Share
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowNotebookHub(true)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700 shadow-2xs hover:bg-indigo-100 active:scale-95"
+                title="AI & NotebookLM Hub"
+              >
+                <Sparkles className="h-3 w-3 text-indigo-600" />
+                AI &amp; Notebook
+              </button>
+
               {activeSession.shared_team ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-bold text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-bold text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
                   <Users className="h-3 w-3" />
                   Team: {activeSession.shared_team}
                   <button
@@ -1230,6 +1863,7 @@ export function App() {
                         setSessions((prev) =>
                           prev.map((s) => (s.session_id === updated.session_id ? updated : s))
                         );
+                        scheduleDebouncedEditSync(updated.session_id);
                       }
                     }}
                     className="ml-0.5 rounded-full p-0.5 hover:bg-sky-200 dark:hover:bg-sky-500/30"
@@ -1250,10 +1884,10 @@ export function App() {
                         setSessions((prev) =>
                           prev.map((s) => (s.session_id === updated.session_id ? updated : s))
                         );
-                        void triggerAutoSync(updated.session_id);
+                        scheduleDebouncedEditSync(updated.session_id);
                       }
                     }}
-                    className="inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-300"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-300"
                   >
                     <Users className="h-3 w-3" />
                     Share to {getActiveTeamLabel()}
@@ -1266,127 +1900,78 @@ export function App() {
                   key={tag}
                   type="button"
                   onClick={() => handleToggleTag(tag)}
-                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-bold text-amber-600 dark:text-amber-400"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-bold text-amber-700 dark:text-amber-400"
                   title="Tap to remove tag"
                 >
                   #{tag}
                   <X className="h-3 w-3" />
                 </button>
               ))}
-
-              {showTagPicker && (
-                <>
-                  {sortedAvailableTags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="inline-flex items-center gap-1 rounded-full border border-slate-300 pl-2 pr-1 py-0.5 text-[11px] font-medium text-slate-600 hover:border-amber-500 dark:border-slate-700 dark:text-slate-400"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleToggleTag(tag)}
-                        className="hover:text-amber-600 dark:hover:text-amber-400"
-                      >
-                        + {tag}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => handleRemoveGlobalTag(tag, e)}
-                        className="rounded-full p-0.5 text-slate-400 hover:bg-slate-200 hover:text-rose-500 dark:hover:bg-slate-700"
-                        title={`Remove "${tag}" from tag list`}
-                        aria-label={`Remove ${tag} from tag list`}
-                      >
-                        <X className="h-2.5 w-2.5" />
-                      </button>
-                    </span>
-                  ))}
-                  <form onSubmit={handleAddCustomTag} className="inline-flex items-center gap-1">
-                    <input
-                      type="text"
-                      value={customTagInput}
-                      onChange={(e) => setCustomTagInput(e.target.value)}
-                      placeholder="Custom tag..."
-                      className="w-24 rounded-full border border-slate-300 bg-transparent px-2.5 py-0.5 text-[11px] focus:border-amber-500 focus:outline-none dark:border-slate-700"
-                    />
-                    <button
-                      type="submit"
-                      className="rounded-full bg-slate-200 p-1 text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                    >
-                      <Plus className="h-3 w-3" />
-                    </button>
-                  </form>
-                </>
-              )}
             </div>
           )}
 
-          {/* Row 2: Sync Status Badge + Google Sign-In + Sync Now */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              {syncState === 'offline' && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-200 px-2.5 py-1 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                  <CloudOff className="h-3.5 w-3.5" />
-                  Offline
+          {/* Expandable Tag Picker Tray */}
+          {activeSession && showTagPicker && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950">
+              {sortedAvailableTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-white pl-2 pr-1 py-0.5 text-[11px] font-medium text-slate-600 hover:border-amber-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleToggleTag(tag)}
+                    className="hover:text-amber-600 dark:hover:text-amber-400"
+                  >
+                    + {tag}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => handleRemoveGlobalTag(tag, e)}
+                    className="rounded-full p-0.5 text-slate-400 hover:bg-slate-200 hover:text-rose-500 dark:hover:bg-slate-700"
+                    title={`Remove "${tag}" from tag list`}
+                    aria-label={`Remove ${tag} from tag list`}
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
                 </span>
-              )}
-              {syncState === 'pending' && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-2.5 py-1 text-xs font-bold text-amber-600 dark:text-amber-400">
-                  <Cloud className="h-3.5 w-3.5" />
-                  Pending ({pendingCount})
-                </span>
-              )}
-              {syncState === 'syncing' && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/20 px-2.5 py-1 text-xs font-bold text-sky-600 dark:text-sky-400">
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  {syncMessage || 'Syncing...'}
-                </span>
-              )}
-              {syncState === 'synced' && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Synced
-                </span>
-              )}
-              {syncState === 'error' && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-2.5 py-1 text-xs font-bold text-rose-500">
-                  Sync Error
-                </span>
-              )}
+              ))}
+              <form onSubmit={handleAddCustomTag} className="inline-flex items-center gap-1">
+                <input
+                  type="text"
+                  value={customTagInput}
+                  onChange={(e) => setCustomTagInput(e.target.value)}
+                  placeholder="Custom tag..."
+                  className="w-24 rounded-full border border-slate-300 bg-white px-2.5 py-0.5 text-[11px] focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+                />
+                <button
+                  type="submit"
+                  className="rounded-full bg-amber-500 p-1 text-slate-950"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+              </form>
             </div>
+          )}
 
-            <div className="flex items-center gap-2">
-              {!isSignedIn && (
-                <button
-                  type="button"
-                  onClick={handleGoogleSignIn}
-                  className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                >
-                  Google Sign-In
-                </button>
-              )}
-              {isSyncing ? (
-                <button
-                  type="button"
-                  onClick={handleCancelSync}
-                  className="flex items-center gap-1.5 rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-bold text-white shadow-sm active:scale-95"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  Cancel
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleSyncNow}
-                  className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-sm active:scale-95"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Sync Now
-                </button>
-              )}
+          {syncToast && !syncError && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+              <span className="flex items-center gap-1.5">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                {syncToast}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSyncToast(null)}
+                className="text-emerald-500 hover:text-emerald-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
-          </div>
+          )}
 
           {syncError && (
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300">
               <span className="min-w-0 flex-1 break-words">{syncError}</span>
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
@@ -1398,10 +1983,10 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleSyncNow()}
+                  onClick={() => void (needsReauth ? handleGoogleSignIn() : handleSyncNow())}
                   className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
                 >
-                  Retry
+                  {needsReauth ? 'Reconnect' : 'Retry'}
                 </button>
                 <button
                   type="button"
@@ -1469,55 +2054,124 @@ export function App() {
         ) : (
           <div className="space-y-3">
             {activeSession.entries.map((entry, entryIdx) => {
+              const isDropTarget = dragOverEntryId === entry.id && draggedEntryId !== entry.id;
               return (
                 <article
                   key={entry.id}
+                  data-entry-id={entry.id}
                   draggable
-                  onDragStart={() => setDraggedEntryId(entry.id)}
+                  onDragStart={(e) => {
+                    e.dataTransfer.setData('text/plain', entry.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    setDraggedEntryId(entry.id);
+                  }}
                   onDragOver={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
                     setDragOverEntryId(entry.id);
+                    setDragOverPosition(pos);
                   }}
                   onDragLeave={() => {
                     if (dragOverEntryId === entry.id) setDragOverEntryId(null);
                   }}
                   onDrop={(e) => {
                     e.preventDefault();
-                    void handleDropEntry(entry.id);
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    const fromId = e.dataTransfer.getData('text/plain') || undefined;
+                    void handleDropEntry(entry.id, pos, fromId);
                   }}
                   onDragEnd={() => {
                     setDraggedEntryId(null);
                     setDragOverEntryId(null);
                   }}
                   className={`overflow-hidden rounded-2xl border bg-white shadow-sm transition dark:bg-slate-900 ${
-                    dragOverEntryId === entry.id
-                      ? 'border-amber-500 ring-2 ring-amber-400/40'
+                    draggedEntryId === entry.id
+                      ? 'opacity-50 border-amber-300'
+                      : isDropTarget && dragOverPosition === 'before'
+                      ? 'border-slate-200 border-t-4 border-t-amber-500 ring-1 ring-amber-400/30 dark:border-slate-800'
+                      : isDropTarget && dragOverPosition === 'after'
+                      ? 'border-slate-200 border-b-4 border-b-amber-500 ring-1 ring-amber-400/30 dark:border-slate-800'
                       : 'border-slate-200 dark:border-slate-800'
                   }`}
                 >
-                  <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 dark:border-slate-800/80">
+                  <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-3 py-2 dark:border-slate-800/80 dark:bg-slate-900">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-300 dark:text-slate-600" />
-                      <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400">
+                      <span
+                        title="Kéo để sắp xếp lại vị trí"
+                        onTouchStart={() => {
+                          setDraggedEntryId(entry.id);
+                          setDragOverEntryId(null);
+                        }}
+                        onTouchMove={(e) => {
+                          const t = e.touches[0];
+                          if (!t) return;
+                          const el = document
+                            .elementFromPoint(t.clientX, t.clientY)
+                            ?.closest('[data-entry-id]') as HTMLElement | null;
+                          const targetId = el?.dataset.entryId;
+                          if (!targetId || targetId === entry.id) {
+                            setDragOverEntryId(null);
+                            return;
+                          }
+                          const rect = el.getBoundingClientRect();
+                          const pos = t.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                          setDragOverEntryId(targetId);
+                          setDragOverPosition(pos);
+                        }}
+                        onTouchEnd={() => {
+                          if (draggedEntryId && dragOverEntryId && draggedEntryId !== dragOverEntryId) {
+                            void handleDropEntry(dragOverEntryId, dragOverPosition, draggedEntryId);
+                          } else {
+                            setDraggedEntryId(null);
+                            setDragOverEntryId(null);
+                          }
+                        }}
+                        onTouchCancel={() => {
+                          setDraggedEntryId(null);
+                          setDragOverEntryId(null);
+                        }}
+                        className="inline-flex shrink-0 touch-none cursor-grab items-center rounded p-1 text-slate-400 active:cursor-grabbing active:text-amber-600"
+                      >
+                        <GripVertical className="h-4 w-4" />
+                      </span>
+                      {entry.type === 'image_note' ? (
+                        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                      ) : entry.type === 'video_note' ? (
+                        <Video className="h-3.5 w-3.5 shrink-0 text-purple-600" />
+                      ) : entry.type === 'table_note' ? (
+                        <Table2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+                      )}
+                      <span
+                        title={entry.id}
+                        className="tabular-nums font-mono text-xs font-bold text-slate-700 dark:text-slate-200"
+                      >
                         {entry.timestamp}
                       </span>
-                      <span className="truncate rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                        {entry.id}
-                      </span>
                       {entry.author && (
-                        <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
+                        <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
                           {entry.author}
                         </span>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-0.5">
                       <span
-                        className={`mr-1 text-[11px] font-semibold ${
+                        className={`mr-1 inline-flex items-center gap-1 text-[11px] font-semibold ${
                           entry.sync_status === 'synced'
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-amber-600 dark:text-amber-400'
                         }`}
                       >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            entry.sync_status === 'synced' ? 'bg-emerald-500' : 'bg-amber-500'
+                          }`}
+                        />
                         {entry.sync_status === 'synced' ? 'Synced' : 'Pending'}
                       </span>
                       {activeSession.entries.length > 1 && (
@@ -1587,33 +2241,7 @@ export function App() {
                           className="max-h-80 w-full bg-slate-100 object-contain dark:bg-slate-950"
                         />
                       ) : entry.video_url ? (
-                        /\.(mp4|mov|webm|m4v)(\?|$)/i.test(entry.video_url) ? (
-                          <video
-                            src={entry.video_url}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            className="max-h-80 w-full bg-slate-100 object-contain dark:bg-slate-950"
-                          />
-                        ) : (
-                          <div className="flex items-center justify-between gap-2 bg-purple-50/70 px-3.5 py-3 dark:bg-purple-500/10">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <Video className="h-4 w-4 shrink-0 text-purple-600 dark:text-purple-400" />
-                              <span className="truncate text-xs font-medium text-purple-900 dark:text-purple-200">
-                                {entry.video_url}
-                              </span>
-                            </div>
-                            <a
-                              href={entry.video_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-purple-600 px-2.5 py-1.5 text-[11px] font-bold text-white"
-                            >
-                              <ExternalLink className="h-3 w-3" />
-                              Open
-                            </a>
-                          </div>
-                        )
+                        <EmbeddedVideoPlayer url={entry.video_url} />
                       ) : (
                         <div className="flex h-28 items-center justify-center bg-slate-100 text-xs text-slate-500 dark:bg-slate-950">
                           Loading {entry.video_file || 'video'}...
@@ -1651,86 +2279,160 @@ export function App() {
                       )}
                     </div>
                   ) : entry.type === 'table_note' ? (
-                    <div className="p-3">
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold">{entry.title}</span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const cols = entry.rows[0]?.length || 2;
-                              await updateTableNoteEntry(
-                                activeSession.session_id,
-                                entry.id,
-                                entry.title,
-                                [...entry.rows, Array(cols).fill('')]
-                              );
-                              await loadSessions();
-                            }}
-                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          >
-                            +Row
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await updateTableNoteEntry(
-                                activeSession.session_id,
-                                entry.id,
-                                entry.title,
-                                entry.rows.map((r, i) => [
-                                  ...r,
-                                  i === 0 ? `Col ${r.length + 1}` : '',
-                                ])
-                              );
-                              await loadSessions();
-                            }}
-                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          >
-                            +Col
-                          </button>
-                        </div>
-                      </div>
-                      <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
-                        <table className="w-full border-collapse text-xs">
-                          <tbody>
-                            {entry.rows.map((row, rIdx) => (
-                              <tr
-                                key={rIdx}
-                                className={
-                                  rIdx === 0 ? 'bg-amber-50 font-bold dark:bg-amber-500/15' : ''
-                                }
+                    (() => {
+                      const hasFormulas = Boolean(
+                        entry.formulas && Object.keys(entry.formulas).length > 0
+                      );
+                      const showGridCoords = gridCoordsMap[entry.id] ?? hasFormulas;
+                      return (
+                        <div className="p-3">
+                          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-slate-900">{entry.title}</span>
+                              {hasFormulas && (
+                                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                                  fx
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const cols = entry.rows[0]?.length || 2;
+                                  const next = recalculateTable(
+                                    [...entry.rows, Array(cols).fill('')],
+                                    entry.formulas
+                                  );
+                                  await updateTableNoteEntry(
+                                    activeSession.session_id,
+                                    entry.id,
+                                    entry.title,
+                                    next.rows,
+                                    next.formulas
+                                  );
+                                  await loadSessions();
+                                  scheduleDebouncedEditSync(activeSession.session_id);
+                                }}
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700"
                               >
-                                {row.map((cell, cIdx) => (
-                                  <td
-                                    key={cIdx}
-                                    className="min-w-[110px] max-w-[260px] border border-slate-200 p-0 align-top dark:border-slate-700"
-                                  >
-                                    <AutoGrowCell
-                                      value={cell}
-                                      onBlurCommit={async (nextVal) => {
-                                        const nextRows = entry.rows.map((r, ri) =>
-                                          ri === rIdx
-                                            ? r.map((c, ci) => (ci === cIdx ? nextVal : c))
-                                            : r
-                                        );
-                                        await updateTableNoteEntry(
-                                          activeSession.session_id,
-                                          entry.id,
-                                          entry.title,
-                                          nextRows
-                                        );
-                                        await loadSessions();
-                                      }}
-                                    />
-                                  </td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
+                                +Row
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const next = recalculateTable(
+                                    entry.rows.map((r, i) => [
+                                      ...r,
+                                      i === 0 ? `Col ${r.length + 1}` : '',
+                                    ]),
+                                    entry.formulas
+                                  );
+                                  await updateTableNoteEntry(
+                                    activeSession.session_id,
+                                    entry.id,
+                                    entry.title,
+                                    next.rows,
+                                    next.formulas
+                                  );
+                                  await loadSessions();
+                                  scheduleDebouncedEditSync(activeSession.session_id);
+                                }}
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700"
+                              >
+                                +Col
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const next = appendTotalColumn(entry.rows, entry.formulas, 'SUM');
+                                  setGridCoordsMap((prev) => ({ ...prev, [entry.id]: true }));
+                                  await updateTableNoteEntry(
+                                    activeSession.session_id,
+                                    entry.id,
+                                    entry.title,
+                                    next.rows,
+                                    next.formulas
+                                  );
+                                  await loadSessions();
+                                  scheduleDebouncedEditSync(activeSession.session_id);
+                                }}
+                                className="inline-flex items-center gap-0.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700"
+                              >
+                                <Sigma className="h-3 w-3" /> Col
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const next = appendTotalRow(entry.rows, entry.formulas, 'SUM');
+                                  setGridCoordsMap((prev) => ({ ...prev, [entry.id]: true }));
+                                  await updateTableNoteEntry(
+                                    activeSession.session_id,
+                                    entry.id,
+                                    entry.title,
+                                    next.rows,
+                                    next.formulas
+                                  );
+                                  await loadSessions();
+                                  scheduleDebouncedEditSync(activeSession.session_id);
+                                }}
+                                className="inline-flex items-center gap-0.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700"
+                              >
+                                <Sigma className="h-3 w-3" /> Row
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGridCoordsMap((prev) => ({
+                                    ...prev,
+                                    [entry.id]: !showGridCoords,
+                                  }))
+                                }
+                                className={`inline-flex items-center gap-0.5 rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                                  showGridCoords
+                                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                                }`}
+                              >
+                                <FunctionSquare className="h-3 w-3" /> fx
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  exportTableToXlsxMobile(entry.title, entry.rows, entry.formulas)
+                                }
+                                className="inline-flex items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700"
+                              >
+                                <Download className="h-3 w-3" /> .xlsx
+                              </button>
+                            </div>
+                          </div>
+                          <SpreadsheetTable
+                            rows={entry.rows}
+                            formulas={entry.formulas}
+                            showGridCoords={showGridCoords}
+                            onCommitCell={async (rIdx, cIdx, rawInput) => {
+                              const next = commitTableCell(
+                                entry.rows,
+                                entry.formulas,
+                                rIdx,
+                                cIdx,
+                                rawInput
+                              );
+                              await updateTableNoteEntry(
+                                activeSession.session_id,
+                                entry.id,
+                                entry.title,
+                                next.rows,
+                                next.formulas
+                              );
+                              await loadSessions();
+                              scheduleDebouncedEditSync(activeSession.session_id);
+                            }}
+                          />
+                        </div>
+                      );
+                    })()
                   ) : (
                     <p className="whitespace-pre-wrap px-3.5 py-3 text-sm leading-relaxed">
                       {entry.content}
@@ -1966,8 +2668,8 @@ export function App() {
       {showTableModal && activeSession && (
         <TableNoteModal
           onCancel={() => setShowTableModal(false)}
-          onSave={async (title, rows) => {
-            await addTableNote(activeSession.session_id, title, rows);
+          onSave={async (title, rows, formulas) => {
+            await addTableNote(activeSession.session_id, title, rows, formulas);
             setShowTableModal(false);
             await loadSessions();
             void triggerAutoSync(activeSession.session_id);
@@ -1980,6 +2682,16 @@ export function App() {
         <ShareNoteModal
           session={activeSession}
           onClose={() => setShowShareModal(false)}
+        />
+      )}
+
+      {/* AI & NotebookLM Intelligence Hub Modal */}
+      {showNotebookHub && (
+        <NotebookHubModal
+          sessions={sessions}
+          activeSession={activeSession}
+          isGoogleLinked={isSignedIn || hasStoredGoogleAuth()}
+          onClose={() => setShowNotebookHub(false)}
         />
       )}
 
@@ -2011,13 +2723,28 @@ export function App() {
         <SettingsModal
           darkMode={darkMode}
           isSignedIn={isSignedIn}
+          needsReauth={needsReauth}
+          accountEmail={accountEmail}
+          connectivityState={connectivityState}
+          pendingCount={globalPending.pendingSessions}
+          onSyncNow={() => void handleSyncNow()}
           onToggleDarkMode={() => setDarkMode((d) => !d)}
           onAuthChanged={(signedIn) => {
             setIsSignedIn(signedIn);
             if (signedIn) {
+              localStorage.removeItem(LOCAL_MODE_KEY);
+              setLocalMode(false);
+              setNeedsReauth(false);
+              setAccountEmail(getStoredGoogleEmail());
               setSyncError(null);
-              void loadSessions().then(() => triggerAutoSync());
+              void loadSessions(true).then(() =>
+                triggerAutoSync(undefined, { forceFullSync: true })
+              );
             } else {
+              setNeedsReauth(false);
+              setAccountEmail('');
+              localStorage.removeItem(LOCAL_MODE_KEY);
+              setLocalMode(false);
               setSessions([]);
               setActiveSessionId('');
               localStorage.removeItem(ACTIVE_SESSION_KEY);

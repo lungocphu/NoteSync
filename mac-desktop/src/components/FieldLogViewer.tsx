@@ -5,12 +5,14 @@ import {
   ArrowRight,
   ArrowUp,
   Check,
+  Columns2,
   Crop,
-  ExternalLink,
+  Download,
   FilePlus2,
   FileSpreadsheet,
   Film,
   Folder,
+  FunctionSquare,
   GripVertical,
   Image as ImageIcon,
   ImagePlus,
@@ -24,6 +26,7 @@ import {
   Printer,
   Send,
   Share2,
+  Sigma,
   Trash2,
   Upload,
   Users,
@@ -38,6 +41,14 @@ import { TableImportModal } from './TableImportModal';
 import { ResizableTable } from './ResizableTable';
 import { ShareNoteModal } from './ShareNoteModal';
 import { translateViToEn } from '../utils/translateViToEn';
+import { EmbeddedVideoPlayer } from './EmbeddedVideoPlayer';
+import {
+  appendTotalColumn,
+  appendTotalRow,
+  commitTableCell,
+  exportTableToXlsxDesktop,
+  recalculateTable,
+} from '../utils/formulaTable';
 
 const PRESET_TAGS = ['Work', 'Field', 'Idea', 'Urgent'];
 const IMAGE_SIZES = [
@@ -53,6 +64,8 @@ interface FieldLogViewerProps {
   onShowSidebar: () => void;
   showReport: boolean;
   onToggleReport: () => void;
+  isCompactSplit: boolean;
+  onToggleCompactSplit: () => void;
   onInsertEntry: (entry: ResolvedEntry) => Promise<void> | void;
   onInsertCroppedImage: (dataUrl: string, caption: string) => void;
   onInsertAll: () => Promise<void> | void;
@@ -65,6 +78,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   onShowSidebar,
   showReport,
   onToggleReport,
+  isCompactSplit,
+  onToggleCompactSplit,
   onInsertEntry,
   onInsertCroppedImage,
   onInsertAll,
@@ -119,8 +134,10 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     imagePath?: string | null;
     caption: string;
   } | null>(null);
+  const [armedEntryId, setArmedEntryId] = useState<string | null>(null);
   const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
+  const [dragOverPosition, setDragOverPosition] = useState<'before' | 'after'>('before');
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [videoMode, setVideoMode] = useState<'file' | 'link'>('file');
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -129,6 +146,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [savingVideo, setSavingVideo] = useState(false);
   const [videoUrls, setVideoUrls] = useState<Record<string, string>>({});
+  const [gridCoordsMap, setGridCoordsMap] = useState<Record<string, boolean>>({});
+  const viewerSectionRef = useRef<HTMLElement | null>(null);
+  const quickNoteRef = useRef<HTMLTextAreaElement | null>(null);
 
   const currentPendingBlob = pendingImageBlobs[pendingImageIndex] ?? null;
 
@@ -136,9 +156,18 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     setTitleDraft(activeSession?.title || '');
   }, [activeSession]);
 
-  // Load local video files as object URLs for playback
+  const videoEntries =
+    activeSession?.entries
+      .filter((e) => e.type === 'video_note' && Boolean(e.video_path))
+      .map((e) => ({
+        videoPath: e.video_path as string,
+        mimeType: e.mime_type || 'video/mp4',
+      })) || [];
+  const videoPathsKey = videoEntries.map((v) => `${v.videoPath}:${v.mimeType}`).join('|');
+
+  // Load local video files as object URLs for playback (only when video paths actually change)
   useEffect(() => {
-    if (!activeSession) {
+    if (!videoPathsKey) {
       setVideoUrls({});
       return;
     }
@@ -146,17 +175,15 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     const created: string[] = [];
     (async () => {
       const next: Record<string, string> = {};
-      for (const e of activeSession.entries) {
-        if (e.type === 'video_note' && e.video_path) {
-          try {
-            const bytes = await invoke<number[]>('read_file_bytes', { filePath: e.video_path });
-            const blob = new Blob([new Uint8Array(bytes)], { type: e.mime_type || 'video/mp4' });
-            const url = URL.createObjectURL(blob);
-            created.push(url);
-            next[e.video_path] = url;
-          } catch {
-            // Skip unreadable video
-          }
+      for (const item of videoEntries) {
+        try {
+          const buf = await invoke<ArrayBuffer>('read_file_bytes', { filePath: item.videoPath });
+          const blob = new Blob([buf], { type: item.mimeType });
+          const url = URL.createObjectURL(blob);
+          created.push(url);
+          next[item.videoPath] = url;
+        } catch {
+          // Skip unreadable video
         }
       }
       if (!cancelled) {
@@ -169,7 +196,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       cancelled = true;
       created.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [activeSession]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoPathsKey]);
 
   useEffect(() => {
     if (!currentPendingBlob) {
@@ -201,7 +229,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    if (!activeSession) return;
+    if (e.defaultPrevented || !activeSession) return;
     const files = Array.from(e.clipboardData.items)
       .filter((it) => it.type.startsWith('image/'))
       .map((it) => it.getAsFile())
@@ -212,10 +240,71 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     }
   };
 
+  useEffect(() => {
+    const el = quickNoteRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [quickNote]);
+
+  useEffect(() => {
+    const hasOpenModal =
+      showTableModal ||
+      Boolean(editingImage) ||
+      showVideoModal ||
+      showShareModal ||
+      Boolean(pendingImagePreview);
+    if (!activeSession || hasOpenModal) return;
+
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditableTarget = Boolean(
+        activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT' ||
+            activeEl.isContentEditable ||
+            activeEl.closest('[contenteditable="true"]'))
+      );
+      const inOtherPanelEditable = Boolean(
+        activeEl &&
+          viewerSectionRef.current &&
+          !viewerSectionRef.current.contains(activeEl) &&
+          isEditableTarget
+      );
+      if (inOtherPanelEditable) return;
+
+      const items = Array.from(e.clipboardData?.items || []);
+      const imageFiles = items
+        .filter((it) => it.type.startsWith('image/'))
+        .map((it) => it.getAsFile())
+        .filter((f): f is File => f !== null);
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        queueImagesForCaption(imageFiles);
+        return;
+      }
+
+      if (!isEditableTarget) {
+        const pastedText = e.clipboardData?.getData('text/plain') || '';
+        if (pastedText.trim()) {
+          e.preventDefault();
+          setQuickNote((prev) => (prev ? `${prev}\n${pastedText}` : pastedText));
+          setTimeout(() => quickNoteRef.current?.focus(), 0);
+        }
+      }
+    };
+
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  });
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingOver(false);
     if (!activeSession) return;
+    if (draggedEntryId || e.dataTransfer.types.includes('application/x-notesync-entry')) return;
     const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
     if (files.length > 0) {
       queueImagesForCaption(files);
@@ -373,11 +462,18 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
 
   return (
     <section
+      ref={viewerSectionRef}
       style={showReport ? { width } : undefined}
       onPaste={handlePaste}
       onDragOver={(e) => {
         e.preventDefault();
-        if (activeSession) setIsDraggingOver(true);
+        if (
+          activeSession &&
+          !draggedEntryId &&
+          !e.dataTransfer.types.includes('application/x-notesync-entry')
+        ) {
+          setIsDraggingOver(true);
+        }
       }}
       onDragLeave={() => setIsDraggingOver(false)}
       onDrop={handleDrop}
@@ -420,7 +516,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                 onClick={handleTogglePin}
                 className={`rounded-lg p-1.5 transition ${
                   activeSession.pinned
-                    ? 'bg-amber-500 text-white'
+                    ? 'bg-amber-500 text-slate-950'
                     : 'bg-slate-100 text-slate-500 hover:text-slate-900'
                 }`}
                 title={activeSession.pinned ? 'Unpin' : 'Pin'}
@@ -428,6 +524,20 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                 <Pin className="h-3.5 w-3.5" />
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={onToggleCompactSplit}
+              className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold transition ${
+                isCompactSplit
+                  ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+              title="Chế độ chia đôi màn hình (Ẩn/Hiện thanh bên · Cmd+\)"
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              {isCompactSplit ? 'Full' : 'Split'}
+            </button>
 
             {!showReport && (
               <button
@@ -467,7 +577,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             <button
               type="button"
               onClick={onInsertAll}
-              className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-white shadow-2xs hover:bg-amber-600"
+              className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 shadow-2xs transition hover:bg-amber-400 active:scale-95"
               title="Insert all entries into Report"
             >
               <FilePlus2 className="h-3 w-3" />
@@ -476,18 +586,18 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           </div>
         )}
 
-        {/* Category (from Sidebar list) + Tags Editor */}
+        {/* Topic (from Sidebar list) + Tags Editor */}
         {activeSession && (
           <div className="mt-2 flex flex-wrap items-center gap-1">
             <div
               className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-700"
-              title="Select category (manage categories in Notebooks sidebar)"
+              title="Select topic (manage topics in sidebar)"
             >
               <Folder className="h-3 w-3 text-amber-500" />
               <select
                 value={activeSession.topic || ''}
                 onChange={(e) => handleChangeTopic(e.target.value || null)}
-                aria-label="Note Category"
+                aria-label="Note Topic"
                 className="bg-transparent text-[10px] font-semibold focus:outline-none"
               >
                 <option value="">Uncategorized</option>
@@ -576,7 +686,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       {activeSession && (
         <form
           onSubmit={handleAddQuickNote}
-          className="flex items-center gap-1.5 border-b border-slate-200 bg-slate-50 px-3 py-2"
+          className="flex flex-wrap items-end gap-1.5 border-b border-slate-200 bg-slate-50 px-3 py-2"
         >
           <input
             ref={imageInputRef}
@@ -610,57 +720,72 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             }}
             className="hidden"
           />
-          <button
-            type="button"
-            onClick={() => imageInputRef.current?.click()}
-            className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
-            title="Add image note (or paste Cmd+V / drag & drop)"
-          >
-            <ImagePlus className="h-3.5 w-3.5" />
-            Image
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+              title="Add image note (or paste Cmd+V / drag & drop)"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
+              Image
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setVideoFile(null);
-              setVideoLinkInput('');
-              setVideoCaption('');
-              setVideoError(null);
-              setShowVideoModal(true);
-            }}
-            className="flex shrink-0 items-center gap-1 rounded-lg border border-purple-300 bg-purple-50 px-2 py-1.5 text-[11px] font-semibold text-purple-800 hover:bg-purple-100"
-            title="Add short video from file or Google Photos link"
-          >
-            <Video className="h-3.5 w-3.5" />
-            Video
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setVideoFile(null);
+                setVideoLinkInput('');
+                setVideoCaption('');
+                setVideoError(null);
+                setShowVideoModal(true);
+              }}
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-purple-300 bg-purple-50 px-2 py-1.5 text-[11px] font-semibold text-purple-800 hover:bg-purple-100"
+              title="Add short video from file or Google Photos link"
+            >
+              <Video className="h-3.5 w-3.5" />
+              Video
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setShowTableModal(true)}
-            className="flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
-            title="Import Excel / CSV or create editable table"
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            Table
-          </button>
+            <button
+              type="button"
+              onClick={() => setShowTableModal(true)}
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+              title="Import Excel / CSV or create editable table"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              Table
+            </button>
+          </div>
 
-          <input
-            type="text"
-            value={quickNote}
-            onChange={(e) => setQuickNote(e.target.value)}
-            placeholder="Quick note or Cmd+V image..."
-            className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={!quickNote.trim()}
-            className="shrink-0 rounded-lg bg-amber-500 p-1.5 text-white disabled:opacity-40"
-            title="Save text note"
-          >
-            <Send className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex min-w-[180px] flex-1 items-end gap-1.5">
+            <textarea
+              ref={quickNoteRef}
+              rows={1}
+              value={quickNote}
+              onChange={(e) => setQuickNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  if (quickNote.trim()) {
+                    void addTextNote(activeSession.session_path, quickNote).then(() =>
+                      setQuickNote('')
+                    );
+                  }
+                }
+              }}
+              placeholder="Quick note or Cmd+V text/image (Shift+Enter xuống dòng)..."
+              className="max-h-28 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs leading-snug text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!quickNote.trim()}
+              className="shrink-0 rounded-lg bg-amber-500 p-1.5 text-slate-950 transition hover:bg-amber-400 disabled:opacity-40"
+              title="Save text note (Enter)"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </form>
       )}
 
@@ -679,8 +804,11 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             Select or create a note from the sidebar.
           </div>
         ) : activeSession.entries.length === 0 ? (
-          <div className="mt-10 text-center text-xs text-slate-500">
-            No items yet. Type a quick note, click <strong>Image</strong>, or paste/drop an image.
+          <div className="mt-8 rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-center shadow-2xs">
+            <p className="text-sm font-bold text-slate-800">Empty Note</p>
+            <p className="mt-1 text-xs text-slate-500">
+              Type a quick note above, click <strong>Image</strong>, or paste/drop an image here.
+            </p>
           </div>
         ) : (
           activeSession.entries.map((entry, entryIdx) => {
@@ -696,53 +824,95 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
               next.splice(nextIdx, 0, moved);
               await reorderEntries(activeSession.session_path, next);
             };
-            const handleDropDesktopEntry = async () => {
-              if (!draggedEntryId || draggedEntryId === entry.id) {
-                setDraggedEntryId(null);
-                setDragOverEntryId(null);
-                return;
-              }
-              const ids = activeSession.entries.map((x) => x.id);
-              const fromIdx = ids.indexOf(draggedEntryId);
-              const toIdx = ids.indexOf(entry.id);
+            const handleDropDesktopEntry = async (
+              e: React.DragEvent,
+              pos: 'before' | 'after'
+            ) => {
+              const fromId =
+                draggedEntryId || e.dataTransfer.getData('application/x-notesync-entry');
+              setArmedEntryId(null);
               setDraggedEntryId(null);
               setDragOverEntryId(null);
-              if (fromIdx < 0 || toIdx < 0) return;
+              if (!fromId || fromId === entry.id) return;
+              const ids = activeSession.entries.map((x) => x.id);
+              const fromIdx = ids.indexOf(fromId);
+              if (fromIdx < 0 || !ids.includes(entry.id)) return;
               const next = [...ids];
               const [moved] = next.splice(fromIdx, 1);
-              next.splice(toIdx, 0, moved);
+              const targetIdx = next.indexOf(entry.id);
+              const insertIdx = pos === 'after' ? targetIdx + 1 : targetIdx;
+              next.splice(insertIdx, 0, moved);
               await reorderEntries(activeSession.session_path, next);
             };
+
+            const isDropTarget = dragOverEntryId === entry.id && draggedEntryId !== entry.id;
 
             return (
               <div
                 key={entry.id}
-                draggable
-                onDragStart={() => setDraggedEntryId(entry.id)}
+                draggable={armedEntryId === entry.id}
+                onDragStart={(e) => {
+                  e.dataTransfer.setData('application/x-notesync-entry', entry.id);
+                  e.dataTransfer.setData('text/plain', entry.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  setDraggedEntryId(entry.id);
+                }}
                 onDragOver={(e) => {
+                  if (!draggedEntryId && !e.dataTransfer.types.includes('application/x-notesync-entry')) {
+                    return;
+                  }
                   e.preventDefault();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
                   setDragOverEntryId(entry.id);
+                  setDragOverPosition(pos);
                 }}
                 onDragLeave={() => {
                   if (dragOverEntryId === entry.id) setDragOverEntryId(null);
                 }}
                 onDrop={(e) => {
+                  if (!draggedEntryId && !e.dataTransfer.types.includes('application/x-notesync-entry')) {
+                    return;
+                  }
                   e.preventDefault();
-                  void handleDropDesktopEntry();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                  void handleDropDesktopEntry(e, pos);
                 }}
                 onDragEnd={() => {
+                  setArmedEntryId(null);
                   setDraggedEntryId(null);
                   setDragOverEntryId(null);
                 }}
-                className={`overflow-hidden rounded-xl border bg-white shadow-2xs transition ${
-                  dragOverEntryId === entry.id
-                    ? 'border-amber-500 ring-2 ring-amber-400/40'
-                    : 'border-slate-200'
+                className={`overflow-hidden rounded-2xl border bg-white shadow-2xs transition ${
+                  draggedEntryId === entry.id
+                    ? 'opacity-50 border-amber-300'
+                    : isDropTarget && dragOverPosition === 'before'
+                    ? 'border-slate-200 border-t-4 border-t-amber-500 ring-1 ring-amber-400/30'
+                    : isDropTarget && dragOverPosition === 'after'
+                    ? 'border-slate-200 border-b-4 border-b-amber-500 ring-1 ring-amber-400/30'
+                    : 'border-slate-200/90'
                 }`}
               >
-                <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-3 py-1.5">
+                <div
+                  onMouseDown={(e) => {
+                    const target = e.target as HTMLElement;
+                    if (!target.closest('button, a, input, textarea, select')) {
+                      setArmedEntryId(entry.id);
+                    }
+                  }}
+                  onMouseUp={() => setArmedEntryId(null)}
+                  className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/70 px-3 py-1.5 select-none"
+                >
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-300" />
+                    <span
+                      title="Kéo để sắp xếp lại vị trí"
+                      className="inline-flex shrink-0 cursor-grab items-center rounded p-0.5 text-slate-400 hover:bg-amber-50 hover:text-amber-600 active:cursor-grabbing"
+                    >
+                      <GripVertical className="h-3.5 w-3.5" />
+                    </span>
                     {entry.type === 'image_note' ? (
                       <ImageIcon className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                     ) : entry.type === 'video_note' ? (
@@ -750,12 +920,14 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                     ) : entry.type === 'table_note' ? (
                       <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
                     ) : (
-                      <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+                      <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-blue-600" />
                     )}
-                    <span className="font-mono text-xs font-bold text-slate-700">
+                    <span
+                      title={entry.id}
+                      className="tabular-nums font-mono text-xs font-bold text-slate-700"
+                    >
                       {entry.timestamp}
                     </span>
-                    <span className="truncate font-mono text-[10px] text-slate-400">{entry.id}</span>
                     {entry.author && (
                       <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
                         {entry.author}
@@ -763,7 +935,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                     )}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1">
                     {activeSession.entries.length > 1 && (
                       <>
                         <button
@@ -864,41 +1036,14 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                         className="max-h-64 w-full bg-slate-100 object-contain"
                       />
                     ) : entry.video_url ? (
-                      /\.(mp4|mov|webm|m4v)(\?|$)/i.test(entry.video_url) ? (
-                        <video
-                          src={entry.video_url}
-                          controls
-                          playsInline
-                          preload="metadata"
-                          className="max-h-64 w-full bg-slate-100 object-contain"
-                        />
-                      ) : (
-                        <div className="flex items-center justify-between gap-2 bg-purple-50/70 px-3 py-2.5">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <Video className="h-4 w-4 shrink-0 text-purple-600" />
-                            <span className="truncate text-xs font-medium text-purple-900">
-                              {entry.video_url}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void invoke('open_external_url', { url: entry.video_url })
-                            }
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-purple-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-purple-700"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            Open Video
-                          </button>
-                        </div>
-                      )
+                      <EmbeddedVideoPlayer url={entry.video_url} />
                     ) : (
                       <div className="flex h-24 items-center justify-center bg-slate-100 text-xs text-slate-400">
                         Loading {entry.video_file || 'video'}...
                       </div>
                     )}
                     {entry.caption && (
-                      <p className="px-3 py-2 text-xs leading-relaxed text-slate-700">
+                      <p className="break-words px-3 py-2 text-xs leading-relaxed text-slate-700">
                         {entry.caption}
                       </p>
                     )}
@@ -924,69 +1069,173 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                       </div>
                     )}
                     {entry.caption && (
-                      <p className="px-3 py-2 text-xs leading-relaxed text-slate-700">
+                      <p className="break-words px-3 py-2 text-xs leading-relaxed text-slate-700">
                         {entry.caption}
                       </p>
                     )}
                   </div>
                 ) : entry.type === 'table_note' ? (
-                  <div className="p-2.5">
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-800">
-                        {entry.title || 'Standard Table'}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const current = entry.rows || [['Col 1', 'Col 2']];
-                            const cols = current[0]?.length || 2;
+                  (() => {
+                    const hasFormulas = Boolean(
+                      entry.formulas && Object.keys(entry.formulas).length > 0
+                    );
+                    const showGridCoords = gridCoordsMap[entry.id] ?? hasFormulas;
+                    return (
+                      <div className="p-2.5">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold text-slate-800">
+                              {entry.title || 'Standard Table'}
+                            </span>
+                            {hasFormulas && (
+                              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                                fx
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const current = entry.rows || [['Col 1', 'Col 2']];
+                                const cols = current[0]?.length || 2;
+                                const next = recalculateTable(
+                                  [...current, Array(cols).fill('')],
+                                  entry.formulas
+                                );
+                                void updateTableNote(
+                                  activeSession.session_path,
+                                  entry.id,
+                                  entry.title || 'Standard Table',
+                                  next.rows,
+                                  next.formulas
+                                );
+                              }}
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
+                            >
+                              +Row
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const current = entry.rows || [['Col 1']];
+                                const next = recalculateTable(
+                                  current.map((r, i) => [
+                                    ...r,
+                                    i === 0 ? `Col ${r.length + 1}` : '',
+                                  ]),
+                                  entry.formulas
+                                );
+                                void updateTableNote(
+                                  activeSession.session_path,
+                                  entry.id,
+                                  entry.title || 'Standard Table',
+                                  next.rows,
+                                  next.formulas
+                                );
+                              }}
+                              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
+                            >
+                              +Col
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const current = entry.rows || [['Col 1', 'Col 2']];
+                                const next = appendTotalColumn(current, entry.formulas, 'SUM');
+                                setGridCoordsMap((prev) => ({ ...prev, [entry.id]: true }));
+                                void updateTableNote(
+                                  activeSession.session_path,
+                                  entry.id,
+                                  entry.title || 'Standard Table',
+                                  next.rows,
+                                  next.formulas
+                                );
+                              }}
+                              title="Thêm cột Tổng (SUM theo từng hàng)"
+                              className="inline-flex items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100"
+                            >
+                              <Sigma className="h-2.5 w-2.5" /> Col
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const current = entry.rows || [['Col 1', 'Col 2']];
+                                const next = appendTotalRow(current, entry.formulas, 'SUM');
+                                setGridCoordsMap((prev) => ({ ...prev, [entry.id]: true }));
+                                void updateTableNote(
+                                  activeSession.session_path,
+                                  entry.id,
+                                  entry.title || 'Standard Table',
+                                  next.rows,
+                                  next.formulas
+                                );
+                              }}
+                              title="Thêm dòng Tổng (SUM theo từng cột)"
+                              className="inline-flex items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100"
+                            >
+                              <Sigma className="h-2.5 w-2.5" /> Row
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGridCoordsMap((prev) => ({
+                                  ...prev,
+                                  [entry.id]: !showGridCoords,
+                                }))
+                              }
+                              title="Hiện/Ẩn tọa độ A, B, C & thanh công thức fx"
+                              className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                showGridCoords
+                                  ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              <FunctionSquare className="h-2.5 w-2.5" /> fx
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void exportTableToXlsxDesktop(
+                                  entry.title || 'NoteSync-Table',
+                                  entry.rows || [],
+                                  entry.formulas
+                                );
+                              }}
+                              title="Xuất file Excel (.xlsx) giữ nguyên công thức"
+                              className="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
+                            >
+                              <Download className="h-2.5 w-2.5" /> .xlsx
+                            </button>
+                          </div>
+                        </div>
+                        <ResizableTable
+                          tableId={entry.id}
+                          rows={entry.rows || []}
+                          formulas={entry.formulas}
+                          showGridCoords={showGridCoords}
+                          onCommitCell={(rIdx, cIdx, nextInput) => {
+                            const next = commitTableCell(
+                              entry.rows || [],
+                              entry.formulas,
+                              rIdx,
+                              cIdx,
+                              nextInput
+                            );
                             void updateTableNote(
                               activeSession.session_path,
                               entry.id,
                               entry.title || 'Standard Table',
-                              [...current, Array(cols).fill('')]
+                              next.rows,
+                              next.formulas
                             );
                           }}
-                          className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
-                        >
-                          +Row
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const current = entry.rows || [['Col 1']];
-                            void updateTableNote(
-                              activeSession.session_path,
-                              entry.id,
-                              entry.title || 'Standard Table',
-                              current.map((r, i) => [...r, i === 0 ? `Col ${r.length + 1}` : ''])
-                            );
-                          }}
-                          className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
-                        >
-                          +Col
-                        </button>
+                        />
                       </div>
-                    </div>
-                    <ResizableTable
-                      tableId={entry.id}
-                      rows={entry.rows || []}
-                      onCommitCell={(rIdx, cIdx, next) => {
-                        const nextRows = (entry.rows || []).map((r, ri) =>
-                          ri === rIdx ? r.map((c, ci) => (ci === cIdx ? next : c)) : r
-                        );
-                        void updateTableNote(
-                          activeSession.session_path,
-                          entry.id,
-                          entry.title || 'Standard Table',
-                          nextRows
-                        );
-                      }}
-                    />
-                  </div>
+                    );
+                  })()
                 ) : (
-                  <p className="whitespace-pre-wrap px-3 py-2.5 text-xs leading-relaxed text-slate-800">
+                  <p className="whitespace-pre-wrap break-words px-3 py-2.5 text-xs leading-relaxed text-slate-800">
                     {entry.content}
                   </p>
                 )}
@@ -1047,7 +1296,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
           <form
             onSubmit={handleSaveImageNote}
-            className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
               <div className="flex items-center gap-2">
@@ -1074,9 +1323,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
               />
             </div>
             <div className="space-y-3 p-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-600">Image Size:</span>
-                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
                   {IMAGE_SIZES.map((s) => (
                     <button
                       key={s.label}
@@ -1101,7 +1350,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                 placeholder="Enter caption / note for this image..."
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
               />
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-wrap justify-end gap-2">
                 <button
                   type="button"
                   onClick={clearPendingImages}
@@ -1141,8 +1390,8 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       {showTableModal && activeSession && (
         <TableImportModal
           onCancel={() => setShowTableModal(false)}
-          onSave={async (title, rows) => {
-            await addTableNote(activeSession.session_path, title, rows);
+          onSave={async (title, rows, formulas) => {
+            await addTableNote(activeSession.session_path, title, rows, formulas);
             setShowTableModal(false);
           }}
         />
@@ -1264,7 +1513,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                 }`}
               >
                 <Link2 className="h-3.5 w-3.5" />
-                Photos / Link
+                Drive / Photos / Link
               </button>
             </div>
 
@@ -1293,13 +1542,18 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
                 />
               </label>
             ) : (
-              <input
-                type="url"
-                value={videoLinkInput}
-                onChange={(e) => setVideoLinkInput(e.target.value)}
-                placeholder="https://photos.app.goo.gl/... or https://.../video.mp4"
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-              />
+              <div className="space-y-2">
+                <input
+                  type="url"
+                  value={videoLinkInput}
+                  onChange={(e) => setVideoLinkInput(e.target.value)}
+                  placeholder="https://drive.google.com/file/d/... hoặc https://photos.app.goo.gl/..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+                {videoLinkInput.trim().startsWith('http') && (
+                  <EmbeddedVideoPlayer url={videoLinkInput.trim()} compact />
+                )}
+              </div>
             )}
 
             <textarea

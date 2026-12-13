@@ -2,9 +2,78 @@ import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import type { SessionDetail, SessionSummary } from '../types';
 import {
+  AuthRequiredError,
+  clearDesktopAuth,
+  getDesktopAccountEmail,
   getDesktopAuthorName,
   getDesktopTeamDisplayName,
+  hasEverLinkedDesktopAuth,
+  hasStoredDesktopToken,
+  OfflineError,
+  SyncCancelledError,
+  syncDesktopWithGoogleDrive,
 } from '../services/driveSyncDesktop';
+import {
+  probeDesktopConnectivity,
+  type DesktopConnectivityState,
+} from '../services/networkMonitorDesktop';
+import { uint8ArrayToBase64 } from '../utils/base64';
+
+const MAX_IMAGE_CACHE_ENTRIES = 80;
+const DIRTY_SESSIONS_KEY = 'notesync_desktop_dirty_sessions_v1';
+const AUTO_SYNC_KEY = 'notesync_desktop_autosync';
+const RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 25_000, 45_000];
+
+let refreshInFlight = false;
+let refreshQueued = false;
+let refreshQueuedForceDetail = false;
+let selectRequestSeq = 0;
+const inFlightImageLoads = new Map<string, Promise<string | null>>();
+
+let activeSyncAbortController: AbortController | null = null;
+let editSyncDebounceTimer: number | null = null;
+let retryTimer: number | null = null;
+let toastTimer: number | null = null;
+let retryAttempt = 0;
+let queuedFollowUpSync: {
+  interactive?: boolean;
+  skipPull?: boolean;
+  preferredSessionId?: string;
+} | null = null;
+
+function loadDirtySessionIds(): string[] {
+  try {
+    const raw = localStorage.getItem(DIRTY_SESSIONS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDirtySessionIds(ids: string[]): string[] {
+  const unique = Array.from(new Set(ids));
+  try {
+    localStorage.setItem(DIRTY_SESSIONS_KEY, JSON.stringify(unique));
+  } catch {
+    // Ignore storage error
+  }
+  return unique;
+}
+
+function loadAutoSyncEnabled(): boolean {
+  const raw = localStorage.getItem(AUTO_SYNC_KEY);
+  return raw === null ? true : raw === '1';
+}
+
+function sameTags(a: string[] = [], b: string[] = []): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -88,6 +157,14 @@ function saveCategories(list: string[]): string[] {
   return cleaned;
 }
 
+export type DesktopSyncPhase =
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'pending'
+  | 'reauth'
+  | 'error';
+
 interface AppState {
   watchFolder: string | null;
   sessions: SessionSummary[];
@@ -98,8 +175,39 @@ interface AppState {
   selectedSessionPath: string | null;
   activeSession: SessionDetail | null;
   imageCache: Record<string, string>;
+  isLoadingSessions: boolean;
+  isLoadingSessionDetail: boolean;
+  isDriveSyncing: boolean;
   lastUpdatedAt: string | null;
   error: string | null;
+
+  // Connectivity & Auto-sync state
+  dirtySessionIds: string[];
+  autoSyncEnabled: boolean;
+  connectivityState: DesktopConnectivityState;
+  syncPhase: DesktopSyncPhase;
+  syncProgress: string | null;
+  syncToast: string | null;
+  syncError: string | null;
+  lastSyncedAt: string | null;
+  lastSyncCompletedEpoch: number;
+  desktopAccountEmail: string;
+  isGoogleLinked: boolean;
+
+  setDriveSyncing: (val: boolean) => void;
+  setConnectivityState: (state: DesktopConnectivityState) => void;
+  setAutoSyncEnabled: (enabled: boolean) => void;
+  markSessionDirty: (sessionId: string) => void;
+  clearSessionDirty: (sessionId: string) => void;
+  clearSyncToast: () => void;
+  clearSyncError: () => void;
+  triggerDesktopSync: (opts?: {
+    interactive?: boolean;
+    skipPull?: boolean;
+    preferredSessionId?: string;
+  }) => Promise<void>;
+  cancelDesktopSync: () => void;
+  disconnectDesktopGoogle: () => void;
 
   addCategory: (name: string) => void;
   removeCategory: (name: string) => void;
@@ -108,7 +216,7 @@ interface AppState {
   setSelectedTag: (tag: string | null) => void;
   initWatchFolder: () => Promise<void>;
   pickWatchFolder: () => Promise<void>;
-  refreshSessions: () => Promise<void>;
+  refreshSessions: (opts?: { forceReloadDetail?: boolean }) => Promise<void>;
   selectSession: (sessionPath: string) => Promise<void>;
   createNoteSession: (
     title: string,
@@ -125,12 +233,18 @@ interface AppState {
   ) => Promise<void>;
   setSessionSharedTeam: (sessionPath: string, sharedTeam: string | null) => Promise<void>;
   addTextNote: (sessionPath: string, content: string) => Promise<void>;
-  addTableNote: (sessionPath: string, title: string, rows: string[][]) => Promise<void>;
+  addTableNote: (
+    sessionPath: string,
+    title: string,
+    rows: string[][],
+    formulas?: Record<string, string> | null
+  ) => Promise<void>;
   updateTableNote: (
     sessionPath: string,
     entryId: string,
     title: string,
-    rows: string[][]
+    rows: string[][],
+    formulas?: Record<string, string> | null
   ) => Promise<void>;
   addImageNote: (
     sessionPath: string,
@@ -167,331 +281,685 @@ interface AppState {
   getImageBase64: (imagePath: string) => Promise<string | null>;
 }
 
-export const useAppStore = create<AppState>((set, get) => ({
-  watchFolder: null,
-  sessions: [],
-  categories: loadSavedCategories(),
-  searchQuery: '',
-  filterMode: 'all',
-  selectedTag: null,
-  selectedSessionPath: null,
-  activeSession: null,
-  imageCache: {},
-  lastUpdatedAt: null,
-  error: null,
+const initialDirty = loadDirtySessionIds();
 
-  addCategory: (name) => {
-    const next = saveCategories([...get().categories, name]);
-    set({ categories: next });
-  },
-  removeCategory: (name) => {
-    const lower = name.trim().toLowerCase();
-    const next = saveCategories(get().categories.filter((c) => c.toLowerCase() !== lower));
-    set({ categories: next });
-  },
-  setSearchQuery: (q) => set({ searchQuery: q }),
-  setFilterMode: (filterMode) => set({ filterMode }),
-  setSelectedTag: (selectedTag) => set({ selectedTag }),
-
-  initWatchFolder: async () => {
-    try {
-      const folder = await invoke<string | null>('get_watch_folder');
-      set({ watchFolder: folder, error: null });
-      if (folder) {
-        await get().refreshSessions();
-      }
-    } catch (err) {
-      set({ error: String(err) });
+export const useAppStore = create<AppState>((set, get) => {
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
     }
-  },
+  };
 
-  pickWatchFolder: async () => {
-    try {
-      const folder = await invoke<string | null>('select_watch_folder');
-      if (folder) {
-        set({ watchFolder: folder, error: null });
-        await get().refreshSessions();
+  const scheduleRetry = () => {
+    if (!get().autoSyncEnabled || !hasStoredDesktopToken()) return;
+    clearRetryTimer();
+    const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)];
+    retryAttempt += 1;
+    retryTimer = window.setTimeout(async () => {
+      retryTimer = null;
+      const reachable = await probeDesktopConnectivity(undefined, 2500);
+      if (!reachable) {
+        set({ connectivityState: 'offline' });
+        scheduleRetry();
+        return;
       }
-    } catch (err) {
-      set({ error: String(err) });
-    }
-  },
+      set({ connectivityState: 'online' });
+      void get().triggerDesktopSync({ interactive: false, skipPull: false });
+    }, delay);
+  };
 
-  refreshSessions: async () => {
-    const { watchFolder, selectedSessionPath } = get();
-    if (!watchFolder) return;
-    try {
-      const list = await invoke<SessionSummary[]>('list_sessions', {
-        rootPath: watchFolder,
+  const queueAutoPush = (sessionPath: string, explicitSessionId?: string) => {
+    const state = get();
+    const sessionId =
+      explicitSessionId ||
+      (state.activeSession?.session_path === sessionPath
+        ? state.activeSession.session_id
+        : state.sessions.find((s) => s.session_path === sessionPath)?.session_id);
+
+    if (sessionId) {
+      state.markSessionDirty(sessionId);
+    }
+
+    if (!state.autoSyncEnabled) return;
+    if (!hasStoredDesktopToken() && !hasEverLinkedDesktopAuth()) return;
+
+    if (editSyncDebounceTimer !== null) {
+      window.clearTimeout(editSyncDebounceTimer);
+    }
+    editSyncDebounceTimer = window.setTimeout(() => {
+      editSyncDebounceTimer = null;
+      void get().triggerDesktopSync({
+        interactive: false,
+        skipPull: true,
+        preferredSessionId: sessionId,
       });
-      if (localStorage.getItem(CATEGORIES_KEY) === null) {
-        const discovered = list
-          .map((s) => s.topic?.trim())
-          .filter(Boolean) as string[];
-        if (discovered.length > 0) {
-          set({ categories: saveCategories(discovered) });
+    }, 1500);
+  };
+
+  const showToast = (msg: string) => {
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+    }
+    set({ syncToast: msg });
+    toastTimer = window.setTimeout(() => {
+      toastTimer = null;
+      set({ syncToast: null });
+    }, 3500);
+  };
+
+  return {
+    watchFolder: null,
+    sessions: [],
+    categories: loadSavedCategories(),
+    searchQuery: '',
+    filterMode: 'all',
+    selectedTag: null,
+    selectedSessionPath: null,
+    activeSession: null,
+    imageCache: {},
+    isLoadingSessions: false,
+    isLoadingSessionDetail: false,
+    isDriveSyncing: false,
+    lastUpdatedAt: null,
+    error: null,
+
+    dirtySessionIds: initialDirty,
+    autoSyncEnabled: loadAutoSyncEnabled(),
+    connectivityState: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online',
+    syncPhase: initialDirty.length > 0 ? 'pending' : 'idle',
+    syncProgress: null,
+    syncToast: null,
+    syncError: null,
+    lastSyncedAt: null,
+    lastSyncCompletedEpoch: 0,
+    desktopAccountEmail: getDesktopAccountEmail(),
+    isGoogleLinked: hasEverLinkedDesktopAuth(),
+
+    setDriveSyncing: (isDriveSyncing) => set({ isDriveSyncing }),
+    setConnectivityState: (connectivityState) => set({ connectivityState }),
+    setAutoSyncEnabled: (autoSyncEnabled) => {
+      localStorage.setItem(AUTO_SYNC_KEY, autoSyncEnabled ? '1' : '0');
+      set({ autoSyncEnabled });
+    },
+    markSessionDirty: (sessionId) => {
+      const next = saveDirtySessionIds([...get().dirtySessionIds, sessionId]);
+      set((state) => ({
+        dirtySessionIds: next,
+        syncPhase: state.isDriveSyncing ? state.syncPhase : 'pending',
+      }));
+    },
+    clearSessionDirty: (sessionId) => {
+      const next = saveDirtySessionIds(get().dirtySessionIds.filter((id) => id !== sessionId));
+      set((state) => ({
+        dirtySessionIds: next,
+        syncPhase:
+          state.isDriveSyncing || state.syncPhase === 'reauth'
+            ? state.syncPhase
+            : next.length > 0
+              ? 'pending'
+              : 'synced',
+      }));
+    },
+    clearSyncToast: () => set({ syncToast: null }),
+    clearSyncError: () => set({ syncError: null }),
+
+    cancelDesktopSync: () => {
+      activeSyncAbortController?.abort();
+    },
+
+    disconnectDesktopGoogle: () => {
+      activeSyncAbortController?.abort();
+      clearRetryTimer();
+      clearDesktopAuth(true);
+      set({
+        desktopAccountEmail: '',
+        isGoogleLinked: false,
+        syncError: null,
+        syncProgress: null,
+        syncPhase: get().dirtySessionIds.length > 0 ? 'pending' : 'idle',
+      });
+    },
+
+    triggerDesktopSync: async (opts) => {
+      const { watchFolder, isDriveSyncing, connectivityState } = get();
+      if (!watchFolder) return;
+
+      if (!opts?.interactive && connectivityState === 'offline') {
+        set((state) => ({
+          syncPhase: state.dirtySessionIds.length > 0 ? 'pending' : 'idle',
+        }));
+        return;
+      }
+
+      if (isDriveSyncing) {
+        queuedFollowUpSync = {
+          interactive: Boolean(queuedFollowUpSync?.interactive || opts?.interactive),
+          skipPull: Boolean(
+            (queuedFollowUpSync ? queuedFollowUpSync.skipPull : true) && opts?.skipPull
+          ),
+          preferredSessionId:
+            opts?.preferredSessionId || queuedFollowUpSync?.preferredSessionId,
+        };
+        return;
+      }
+
+      clearRetryTimer();
+      const controller = new AbortController();
+      activeSyncAbortController = controller;
+
+      set({
+        isDriveSyncing: true,
+        syncPhase: 'syncing',
+        syncProgress: 'Connecting to Drive...',
+        syncError: null,
+      });
+
+      try {
+        const latestSessions = get().sessions;
+        const res = await syncDesktopWithGoogleDrive(
+          watchFolder,
+          latestSessions,
+          (msg) => set({ syncProgress: msg }),
+          {
+            signal: controller.signal,
+            interactiveAuth: opts?.interactive ?? false,
+            skipPull: opts?.skipPull,
+            dirtySessionIds: get().dirtySessionIds,
+            activeSessionId: opts?.preferredSessionId || get().activeSession?.session_id,
+            onSessionPushed: (sid) => get().clearSessionDirty(sid),
+          }
+        );
+
+        retryAttempt = 0;
+        set({
+          isDriveSyncing: false,
+          connectivityState: 'online',
+          desktopAccountEmail: getDesktopAccountEmail(),
+          isGoogleLinked: hasEverLinkedDesktopAuth(),
+          lastSyncedAt: new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          lastSyncCompletedEpoch: Date.now(),
+          syncProgress: null,
+          syncError: null,
+          syncPhase: get().dirtySessionIds.length > 0 ? 'pending' : 'synced',
+        });
+
+        await get().refreshSessions({ forceReloadDetail: true });
+
+        if (res.pushed > 0 || res.pulled > 0) {
+          const parts: string[] = [];
+          if (res.pushed > 0) parts.push(`${res.pushed}↑`);
+          if (res.pulled > 0) parts.push(`${res.pulled}↓`);
+          const sec = (res.durationMs / 1000).toFixed(1);
+          showToast(`Synced ${parts.join(' · ')} in ${sec}s`);
+        }
+      } catch (err) {
+        set({ isDriveSyncing: false, syncProgress: null });
+        if (err instanceof SyncCancelledError) {
+          set((state) => ({
+            syncError: null,
+            syncPhase: state.dirtySessionIds.length > 0 ? 'pending' : 'idle',
+          }));
+        } else if (err instanceof AuthRequiredError) {
+          set({
+            syncPhase: 'reauth',
+            syncError: err.message,
+            isGoogleLinked: hasEverLinkedDesktopAuth(),
+          });
+        } else if (err instanceof OfflineError) {
+          const reachable = await probeDesktopConnectivity(undefined, 2000);
+          set({
+            connectivityState: reachable ? 'online' : 'offline',
+            syncPhase: get().dirtySessionIds.length > 0 ? 'pending' : 'idle',
+            syncError: opts?.interactive ? err.message : null,
+          });
+          scheduleRetry();
+        } else {
+          set({
+            syncPhase: 'error',
+            syncError: err instanceof Error ? err.message : String(err),
+          });
+          if (!opts?.interactive) {
+            scheduleRetry();
+          }
+        }
+      } finally {
+        if (activeSyncAbortController === controller) {
+          activeSyncAbortController = null;
+        }
+        if (queuedFollowUpSync) {
+          const next = queuedFollowUpSync;
+          queuedFollowUpSync = null;
+          window.setTimeout(() => {
+            void get().triggerDesktopSync(next);
+          }, 150);
         }
       }
-      set({
-        sessions: list,
-        lastUpdatedAt: new Date().toLocaleTimeString(),
-        error: null,
+    },
+
+    addCategory: (name) => {
+      const next = saveCategories([...get().categories, name]);
+      set({ categories: next });
+    },
+    removeCategory: (name) => {
+      const lower = name.trim().toLowerCase();
+      const next = saveCategories(get().categories.filter((c) => c.toLowerCase() !== lower));
+      set({ categories: next });
+    },
+    setSearchQuery: (q) => set({ searchQuery: q }),
+    setFilterMode: (filterMode) => set({ filterMode }),
+    setSelectedTag: (selectedTag) => set({ selectedTag }),
+
+    initWatchFolder: async () => {
+      try {
+        const folder = await invoke<string | null>('get_watch_folder');
+        set({ watchFolder: folder, error: null });
+        if (folder) {
+          await get().refreshSessions();
+        }
+      } catch (err) {
+        set({ error: String(err) });
+      }
+    },
+
+    pickWatchFolder: async () => {
+      try {
+        const folder = await invoke<string | null>('select_watch_folder');
+        if (folder) {
+          set({ watchFolder: folder, error: null });
+          await get().refreshSessions();
+        }
+      } catch (err) {
+        set({ error: String(err) });
+      }
+    },
+
+    refreshSessions: async (opts) => {
+      const { watchFolder } = get();
+      if (!watchFolder) return;
+      if (refreshInFlight) {
+        refreshQueued = true;
+        if (opts?.forceReloadDetail) {
+          refreshQueuedForceDetail = true;
+        }
+        return;
+      }
+
+      refreshInFlight = true;
+      set({ isLoadingSessions: true });
+      try {
+        const list = await invoke<SessionSummary[]>('list_sessions', {
+          rootPath: watchFolder,
+        });
+        if (localStorage.getItem(CATEGORIES_KEY) === null) {
+          const discovered = list
+            .map((s) => s.topic?.trim())
+            .filter(Boolean) as string[];
+          if (discovered.length > 0) {
+            set({ categories: saveCategories(discovered) });
+          }
+        }
+        set({
+          sessions: list,
+          lastUpdatedAt: new Date().toLocaleTimeString(),
+          error: null,
+        });
+
+        const { selectedSessionPath, activeSession } = get();
+        const targetSummary =
+          (selectedSessionPath && list.find((s) => s.session_path === selectedSessionPath)) ||
+          list[0] ||
+          null;
+
+        if (targetSummary) {
+          const isUnchangedActive =
+            !opts?.forceReloadDetail &&
+            activeSession &&
+            activeSession.session_path === targetSummary.session_path &&
+            activeSession.updated_at === targetSummary.updated_at &&
+            activeSession.entries.length === targetSummary.entry_count &&
+            activeSession.title === targetSummary.title &&
+            Boolean(activeSession.pinned) === Boolean(targetSummary.pinned) &&
+            (activeSession.topic || null) === (targetSummary.topic || null) &&
+            (activeSession.shared_team || null) === (targetSummary.shared_team || null) &&
+            sameTags(activeSession.tags, targetSummary.tags);
+
+          if (!isUnchangedActive) {
+            await get().selectSession(targetSummary.session_path);
+          }
+        } else {
+          set({ selectedSessionPath: null, activeSession: null });
+        }
+      } catch (err) {
+        set({ error: String(err) });
+      } finally {
+        refreshInFlight = false;
+        set({ isLoadingSessions: false });
+        if (refreshQueued) {
+          const queuedForce = refreshQueuedForceDetail;
+          refreshQueued = false;
+          refreshQueuedForceDetail = false;
+          void get().refreshSessions({ forceReloadDetail: queuedForce });
+        }
+      }
+    },
+
+    selectSession: async (sessionPath) => {
+      const seq = ++selectRequestSeq;
+      set({ isLoadingSessionDetail: true });
+      try {
+        const detail = await invoke<SessionDetail>('load_session_detail', {
+          sessionPath,
+        });
+        if (seq !== selectRequestSeq) return;
+
+        set({
+          selectedSessionPath: sessionPath,
+          activeSession: detail,
+          error: null,
+        });
+
+        const imagePaths = detail.entries
+          .filter((e) => e.type === 'image_note' && Boolean(e.image_path))
+          .map((e) => e.image_path as string);
+
+        if (imagePaths.length > 0) {
+          const CONCURRENCY = 3;
+          let idx = 0;
+          const worker = async () => {
+            while (idx < imagePaths.length && seq === selectRequestSeq) {
+              const nextPath = imagePaths[idx++];
+              await get().getImageBase64(nextPath);
+            }
+          };
+          const workers = Array.from(
+            { length: Math.min(CONCURRENCY, imagePaths.length) },
+            () => worker()
+          );
+          void Promise.all(workers);
+        }
+      } catch (err) {
+        if (seq === selectRequestSeq) {
+          set({ error: String(err) });
+        }
+      } finally {
+        if (seq === selectRequestSeq) {
+          set({ isLoadingSessionDetail: false });
+        }
+      }
+    },
+
+    createNoteSession: async (title, tags = [], topic = null, shareToTeam = true) => {
+      const { watchFolder } = get();
+      if (!watchFolder) return;
+      const now = new Date();
+      const sessionId = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(
+        now.getDate()
+      )}_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+      const folderName = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(
+        now.getDate()
+      )}_${pad2(now.getHours())}${pad2(now.getMinutes())}_${slugify(title)}`;
+
+      const activeTeam = shareToTeam ? getDesktopTeamDisplayName() || null : null;
+      const createdPath = await invoke<string>('create_note_session', {
+        rootPath: watchFolder,
+        sessionId,
+        folderName,
+        title: title.trim() || 'Untitled Note',
+        isoNow: formatLocalIso(now),
+        tags,
+        topic: topic?.trim() || null,
+        sharedTeam: activeTeam,
       });
+      set({ selectedSessionPath: createdPath });
+      await get().refreshSessions();
+      queueAutoPush(createdPath, sessionId);
+    },
 
-      const targetPath =
-        selectedSessionPath && list.some((s) => s.session_path === selectedSessionPath)
-          ? selectedSessionPath
-          : list[0]?.session_path ?? null;
+    setSessionSharedTeam: async (sessionPath, sharedTeam) => {
+      await invoke('set_session_shared_team', {
+        sessionPath,
+        sharedTeam: sharedTeam?.trim() || null,
+        isoNow: formatLocalIso(new Date()),
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
 
-      if (targetPath) {
-        await get().selectSession(targetPath);
-      } else {
+    updateNoteMeta: async (sessionPath, title, tags, pinned, topic) => {
+      await invoke('update_note_meta', {
+        sessionPath,
+        title: title.trim() || 'Untitled Note',
+        tags,
+        pinned,
+        isoNow: formatLocalIso(new Date()),
+        topic: topic?.trim() || null,
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    addTextNote: async (sessionPath, content) => {
+      const now = new Date();
+      const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+      await invoke('add_text_entry_desktop', {
+        sessionPath,
+        content: content.trim(),
+        timestampHms: hms,
+        isoNow: formatLocalIso(now),
+        author: getDesktopAuthorName() || null,
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    addTableNote: async (sessionPath, title, rows, formulas) => {
+      const now = new Date();
+      const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+      const cleanFormulas = formulas && Object.keys(formulas).length > 0 ? formulas : null;
+      await invoke('add_table_entry_desktop', {
+        sessionPath,
+        title: title.trim() || 'Standard Table',
+        rows,
+        formulas: cleanFormulas,
+        timestampHms: hms,
+        isoNow: formatLocalIso(now),
+        author: getDesktopAuthorName() || null,
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    updateTableNote: async (sessionPath, entryId, title, rows, formulas) => {
+      const cleanFormulas = formulas && Object.keys(formulas).length > 0 ? formulas : null;
+      await invoke('update_table_entry_desktop', {
+        sessionPath,
+        entryId,
+        title: title.trim() || 'Standard Table',
+        rows,
+        formulas: cleanFormulas,
+        isoNow: formatLocalIso(new Date()),
+        author: getDesktopAuthorName() || null,
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    addImageNote: async (sessionPath, imageBlob, caption, maxWidth = 1600) => {
+      const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
+      const now = new Date();
+      const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+      const imagePath = await invoke<string>('add_image_entry_desktop', {
+        sessionPath,
+        imageBase64: uint8ArrayToBase64(pngBytes),
+        caption: caption.trim(),
+        timestampHms: hms,
+        isoNow: formatLocalIso(now),
+        author: getDesktopAuthorName() || null,
+      });
+      if (imagePath) {
+        set((state) => {
+          if (!(imagePath in state.imageCache)) return state;
+          const nextCache = { ...state.imageCache };
+          delete nextCache[imagePath];
+          return { imageCache: nextCache };
+        });
+      }
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    overwriteImageNote: async (sessionPath, entryId, imagePath, pngBytes, caption) => {
+      await invoke('overwrite_image_entry_desktop', {
+        sessionPath,
+        entryId,
+        imageBase64: uint8ArrayToBase64(pngBytes),
+        caption: caption.trim(),
+        isoNow: formatLocalIso(new Date()),
+        author: getDesktopAuthorName() || null,
+      });
+      if (imagePath) {
+        set((state) => {
+          const nextCache = { ...state.imageCache };
+          delete nextCache[imagePath];
+          return { imageCache: nextCache };
+        });
+      }
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    replaceImageNote: async (
+      sessionPath,
+      entryId,
+      imagePath,
+      imageBlob,
+      caption,
+      maxWidth = 1600
+    ) => {
+      const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
+      await get().overwriteImageNote(sessionPath, entryId, imagePath, pngBytes, caption);
+    },
+
+    addVideoNote: async (sessionPath, opts) => {
+      const now = new Date();
+      const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+      let videoBase64: string | null = null;
+      let fileExt: string | null = null;
+      let mimeType: string | null = null;
+      if (opts.videoFile) {
+        const buf = await opts.videoFile.arrayBuffer();
+        videoBase64 = uint8ArrayToBase64(new Uint8Array(buf));
+        const dotIdx = opts.videoFile.name.lastIndexOf('.');
+        fileExt = dotIdx >= 0 ? opts.videoFile.name.slice(dotIdx + 1) : 'mp4';
+        mimeType = opts.videoFile.type || 'video/mp4';
+      }
+      await invoke('add_video_entry_desktop', {
+        sessionPath,
+        videoBase64,
+        fileExt,
+        videoUrl: opts.videoUrl?.trim() || null,
+        mimeType,
+        caption: opts.caption.trim(),
+        timestampHms: hms,
+        isoNow: formatLocalIso(now),
+        author: getDesktopAuthorName() || null,
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    reorderEntries: async (sessionPath, orderedIds) => {
+      await invoke('reorder_entries_desktop', {
+        sessionPath,
+        entryIds: orderedIds,
+        isoNow: formatLocalIso(new Date()),
+      });
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    deleteEntry: async (sessionPath, entryId) => {
+      const targetEntry =
+        get().activeSession?.session_path === sessionPath
+          ? get().activeSession?.entries.find((e) => e.id === entryId)
+          : undefined;
+      const imagePath = targetEntry?.image_path;
+
+      await invoke('delete_entry_desktop', {
+        sessionPath,
+        entryId,
+        isoNow: formatLocalIso(new Date()),
+      });
+      if (imagePath) {
+        set((state) => {
+          if (!(imagePath in state.imageCache)) return state;
+          const nextCache = { ...state.imageCache };
+          delete nextCache[imagePath];
+          return { imageCache: nextCache };
+        });
+      }
+      await get().refreshSessions();
+      queueAutoPush(sessionPath);
+    },
+
+    deleteNoteSession: async (sessionPath) => {
+      const match = get().sessions.find((s) => s.session_path === sessionPath);
+      await invoke('delete_note_session', { sessionPath });
+      if (match) {
+        get().clearSessionDirty(match.session_id);
+      }
+      if (get().selectedSessionPath === sessionPath) {
         set({ selectedSessionPath: null, activeSession: null });
       }
-    } catch (err) {
-      set({ error: String(err) });
-    }
-  },
+      await get().refreshSessions();
+    },
 
-  selectSession: async (sessionPath) => {
-    try {
-      const detail = await invoke<SessionDetail>('load_session_detail', {
-        sessionPath,
-      });
-      set({
-        selectedSessionPath: sessionPath,
-        activeSession: detail,
-        error: null,
-      });
+    getImageBase64: async (imagePath) => {
+      const cached = get().imageCache[imagePath];
+      if (cached) return cached;
 
-      for (const entry of detail.entries) {
-        if (entry.type === 'image_note' && entry.image_path) {
-          void get().getImageBase64(entry.image_path);
+      const existingPromise = inFlightImageLoads.get(imagePath);
+      if (existingPromise) return existingPromise;
+
+      const promise = (async () => {
+        try {
+          const dataUrl = await invoke<string>('read_image_base64', { imagePath });
+          set((state) => {
+            const nextCache: Record<string, string> = {
+              ...state.imageCache,
+              [imagePath]: dataUrl,
+            };
+            const keys = Object.keys(nextCache);
+            if (keys.length > MAX_IMAGE_CACHE_ENTRIES) {
+              const activePaths = new Set(
+                (state.activeSession?.entries || [])
+                  .map((e) => e.image_path)
+                  .filter((p): p is string => Boolean(p))
+              );
+              let toRemove = keys.length - MAX_IMAGE_CACHE_ENTRIES;
+              for (const k of keys) {
+                if (toRemove <= 0) break;
+                if (k === imagePath || activePaths.has(k)) continue;
+                delete nextCache[k];
+                toRemove--;
+              }
+            }
+            return { imageCache: nextCache };
+          });
+          return dataUrl;
+        } catch {
+          return null;
+        } finally {
+          inFlightImageLoads.delete(imagePath);
         }
-      }
-    } catch (err) {
-      set({ error: String(err) });
-    }
-  },
+      })();
 
-  createNoteSession: async (title, tags = [], topic = null, shareToTeam = true) => {
-    const { watchFolder } = get();
-    if (!watchFolder) return;
-    const now = new Date();
-    const sessionId = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(
-      now.getDate()
-    )}_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
-    const folderName = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(
-      now.getDate()
-    )}_${pad2(now.getHours())}${pad2(now.getMinutes())}_${slugify(title)}`;
-
-    const activeTeam = shareToTeam ? getDesktopTeamDisplayName() || null : null;
-    const createdPath = await invoke<string>('create_note_session', {
-      rootPath: watchFolder,
-      sessionId,
-      folderName,
-      title: title.trim() || 'Untitled Note',
-      isoNow: formatLocalIso(now),
-      tags,
-      topic: topic?.trim() || null,
-      sharedTeam: activeTeam,
-    });
-    set({ selectedSessionPath: createdPath });
-    await get().refreshSessions();
-  },
-
-  setSessionSharedTeam: async (sessionPath, sharedTeam) => {
-    await invoke('set_session_shared_team', {
-      sessionPath,
-      sharedTeam: sharedTeam?.trim() || null,
-      isoNow: formatLocalIso(new Date()),
-    });
-    await get().refreshSessions();
-  },
-
-  updateNoteMeta: async (sessionPath, title, tags, pinned, topic) => {
-    await invoke('update_note_meta', {
-      sessionPath,
-      title: title.trim() || 'Untitled Note',
-      tags,
-      pinned,
-      isoNow: formatLocalIso(new Date()),
-      topic: topic?.trim() || null,
-    });
-    await get().refreshSessions();
-  },
-
-  addTextNote: async (sessionPath, content) => {
-    const now = new Date();
-    const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-    await invoke('add_text_entry_desktop', {
-      sessionPath,
-      content: content.trim(),
-      timestampHms: hms,
-      isoNow: formatLocalIso(now),
-      author: getDesktopAuthorName() || null,
-    });
-    await get().refreshSessions();
-  },
-
-  addTableNote: async (sessionPath, title, rows) => {
-    const now = new Date();
-    const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-    await invoke('add_table_entry_desktop', {
-      sessionPath,
-      title: title.trim() || 'Standard Table',
-      rows,
-      timestampHms: hms,
-      isoNow: formatLocalIso(now),
-      author: getDesktopAuthorName() || null,
-    });
-    await get().refreshSessions();
-  },
-
-  updateTableNote: async (sessionPath, entryId, title, rows) => {
-    await invoke('update_table_entry_desktop', {
-      sessionPath,
-      entryId,
-      title: title.trim() || 'Standard Table',
-      rows,
-      isoNow: formatLocalIso(new Date()),
-      author: getDesktopAuthorName() || null,
-    });
-    await get().refreshSessions();
-  },
-
-  addImageNote: async (sessionPath, imageBlob, caption, maxWidth = 1600) => {
-    const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
-    const now = new Date();
-    const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-    const imagePath = await invoke<string>('add_image_entry_desktop', {
-      sessionPath,
-      imageBytes: Array.from(pngBytes),
-      caption: caption.trim(),
-      timestampHms: hms,
-      isoNow: formatLocalIso(now),
-      author: getDesktopAuthorName() || null,
-    });
-    if (imagePath) {
-      set((state) => {
-        if (!(imagePath in state.imageCache)) return state;
-        const nextCache = { ...state.imageCache };
-        delete nextCache[imagePath];
-        return { imageCache: nextCache };
-      });
-    }
-    await get().refreshSessions();
-  },
-
-  overwriteImageNote: async (sessionPath, entryId, imagePath, pngBytes, caption) => {
-    await invoke('overwrite_image_entry_desktop', {
-      sessionPath,
-      entryId,
-      imageBytes: Array.from(pngBytes),
-      caption: caption.trim(),
-      isoNow: formatLocalIso(new Date()),
-      author: getDesktopAuthorName() || null,
-    });
-    if (imagePath) {
-      set((state) => {
-        const nextCache = { ...state.imageCache };
-        delete nextCache[imagePath];
-        return { imageCache: nextCache };
-      });
-    }
-    await get().refreshSessions();
-  },
-
-  replaceImageNote: async (
-    sessionPath,
-    entryId,
-    imagePath,
-    imageBlob,
-    caption,
-    maxWidth = 1600
-  ) => {
-    const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
-    await get().overwriteImageNote(sessionPath, entryId, imagePath, pngBytes, caption);
-  },
-
-  addVideoNote: async (sessionPath, opts) => {
-    const now = new Date();
-    const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-    let videoBytes: number[] | null = null;
-    let fileExt: string | null = null;
-    let mimeType: string | null = null;
-    if (opts.videoFile) {
-      const buf = await opts.videoFile.arrayBuffer();
-      videoBytes = Array.from(new Uint8Array(buf));
-      const dotIdx = opts.videoFile.name.lastIndexOf('.');
-      fileExt = dotIdx >= 0 ? opts.videoFile.name.slice(dotIdx + 1) : 'mp4';
-      mimeType = opts.videoFile.type || 'video/mp4';
-    }
-    await invoke('add_video_entry_desktop', {
-      sessionPath,
-      videoBytes,
-      fileExt,
-      videoUrl: opts.videoUrl?.trim() || null,
-      mimeType,
-      caption: opts.caption.trim(),
-      timestampHms: hms,
-      isoNow: formatLocalIso(now),
-      author: getDesktopAuthorName() || null,
-    });
-    await get().refreshSessions();
-  },
-
-  reorderEntries: async (sessionPath, orderedIds) => {
-    await invoke('reorder_entries_desktop', {
-      sessionPath,
-      entryIds: orderedIds,
-      isoNow: formatLocalIso(new Date()),
-    });
-    await get().refreshSessions();
-  },
-
-  deleteEntry: async (sessionPath, entryId) => {
-    const targetEntry =
-      get().activeSession?.session_path === sessionPath
-        ? get().activeSession?.entries.find((e) => e.id === entryId)
-        : undefined;
-    const imagePath = targetEntry?.image_path;
-
-    await invoke('delete_entry_desktop', {
-      sessionPath,
-      entryId,
-      isoNow: formatLocalIso(new Date()),
-    });
-    if (imagePath) {
-      set((state) => {
-        if (!(imagePath in state.imageCache)) return state;
-        const nextCache = { ...state.imageCache };
-        delete nextCache[imagePath];
-        return { imageCache: nextCache };
-      });
-    }
-    await get().refreshSessions();
-  },
-
-  deleteNoteSession: async (sessionPath) => {
-    await invoke('delete_note_session', { sessionPath });
-    if (get().selectedSessionPath === sessionPath) {
-      set({ selectedSessionPath: null, activeSession: null });
-    }
-    await get().refreshSessions();
-  },
-
-  getImageBase64: async (imagePath) => {
-    const cached = get().imageCache[imagePath];
-    if (cached) return cached;
-    try {
-      const dataUrl = await invoke<string>('read_image_base64', { imagePath });
-      set((state) => ({
-        imageCache: { ...state.imageCache, [imagePath]: dataUrl },
-      }));
-      return dataUrl;
-    } catch {
-      return null;
-    }
-  },
-}));
+      inFlightImageLoads.set(imagePath, promise);
+      return promise;
+    },
+  };
+});

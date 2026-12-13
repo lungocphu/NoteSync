@@ -27,6 +27,7 @@ export interface TableNoteEntry {
   type: 'table_note';
   title: string;
   rows: string[][];
+  formulas?: Record<string, string>;
   sync_status: SyncStatus;
   author?: string;
   updated_at?: string;
@@ -64,6 +65,8 @@ export interface LocalSession extends SessionJson {
   folder_name: string;
   drive_folder_id?: string;
   drive_json_file_id?: string;
+  drive_json_modified_time?: string;
+  local_dirty?: boolean;
 }
 
 export interface LocalImageBlob {
@@ -80,4 +83,21 @@ export interface LocalTag {
   created_at: string;
 }
 
-export type GlobalSyncState = 'offline' | 'pending' | 'syncing' | 'synced' | 'error';
+export type ConnectivityState = 'online' | 'reconnecting' | 'offline';
+
+export type GlobalSyncState =
+  | 'offline'
+  | 'reconnecting'
+  | 'pending'
+  | 'syncing'
+  | 'synced'
+  | 'reauth'
+  | 'local'
+  | 'error';
+
+export interface SyncResultStats {
+  session: LocalSession;
+  pushedSessions: number;
+  pulledSessions: number;
+  durationMs: number;
+}

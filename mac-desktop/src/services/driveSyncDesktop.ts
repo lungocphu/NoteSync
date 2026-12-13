@@ -1,6 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { SessionDetail, SessionSummary } from '../types';
+import {
+  DeepAnalysesStoreSchema,
+  TopicNotebooksStoreSchema,
+} from '../types/report';
+import { uint8ArrayToBase64 } from '../utils/base64';
+import {
+  mergeDeepAnalysesStores,
+  mergeTopicNotebooksStores,
+} from './reportStorage';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -9,9 +18,127 @@ const DEFAULT_CLIENT_ID =
 
 const TOKEN_STORAGE_KEY = 'notesync_desktop_drive_token';
 const TOKEN_EXP_STORAGE_KEY = 'notesync_desktop_drive_token_exp';
+const ACCOUNT_EMAIL_KEY = 'notesync_desktop_account_email';
+const AUTH_LINKED_KEY = 'notesync_desktop_auth_linked';
+const CACHED_ROOT_FOLDER_KEY = 'notesync_desktop_cached_root_v1';
 const AUTHOR_STORAGE_KEY = 'notesync_author_name';
 const TEAM_FOLDER_STORAGE_KEY = 'notesync_team_folder';
 const TEAM_FOLDER_NAME_STORAGE_KEY = 'notesync_team_folder_name';
+const DESKTOP_DRIVE_MTIME_CACHE_KEY = 'notesync_desktop_drive_mtimes_v1';
+
+const DRIVE_JSON_TIMEOUT_MS = 12_000;
+const DRIVE_UPLOAD_TIMEOUT_MS = 45_000;
+const DRIVE_RESUMABLE_UPLOAD_TIMEOUT_MS = 120_000;
+const RESUMABLE_THRESHOLD_BYTES = 4 * 1024 * 1024;
+
+export class SyncCancelledError extends Error {
+  constructor(message = 'Sync cancelled') {
+    super(message);
+    this.name = 'SyncCancelledError';
+  }
+}
+
+export class OfflineError extends Error {
+  constructor(message = 'Offline — changes saved locally, will sync when online') {
+    super(message);
+    this.name = 'OfflineError';
+  }
+}
+
+export class AuthRequiredError extends Error {
+  constructor(message = 'Google session expired — click Reconnect to sync.') {
+    super(message);
+    this.name = 'AuthRequiredError';
+  }
+}
+
+interface CachedRemoteMeta {
+  mtime: string;
+  updatedAt: string;
+  sessionId: string;
+}
+
+function loadDesktopMtimeCache(): Record<string, CachedRemoteMeta> {
+  try {
+    const raw = localStorage.getItem(DESKTOP_DRIVE_MTIME_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, CachedRemoteMeta>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDesktopMtimeCache(cache: Record<string, CachedRemoteMeta>): void {
+  try {
+    localStorage.setItem(DESKTOP_DRIVE_MTIME_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function inferImageMimeType(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/png';
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw new SyncCancelledError();
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(new SyncCancelledError());
+  };
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('TIMEOUT'));
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (externalSignal?.aborted || err instanceof SyncCancelledError) {
+      throw new SyncCancelledError();
+    }
+    if (timedOut) {
+      throw new OfflineError('Sync timed out — will retry automatically');
+    }
+    if (err instanceof TypeError) {
+      throw new OfflineError('Network unreachable — changes saved locally');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
 
 export function getDesktopAuthorName(): string {
   return (localStorage.getItem(AUTHOR_STORAGE_KEY) || '').trim();
@@ -39,7 +166,15 @@ export function getDesktopTeamDisplayName(): string {
   return setting;
 }
 
+let cachedRootFolder: { setting: string; id: string } | null = null;
+
+function clearCachedDesktopRootFolder(): void {
+  cachedRootFolder = null;
+  localStorage.removeItem(CACHED_ROOT_FOLDER_KEY);
+}
+
 export function setDesktopTeamFolderSetting(val: string, displayName?: string): void {
+  clearCachedDesktopRootFolder();
   const trimmed = val.trim();
   if (trimmed) {
     localStorage.setItem(TEAM_FOLDER_STORAGE_KEY, trimmed);
@@ -63,25 +198,66 @@ function extractDriveFolderId(raw: string): string | null {
   return null;
 }
 
-export async function resolveDesktopSyncRootFolder(token: string): Promise<string> {
+export async function resolveDesktopSyncRootFolder(
+  token: string,
+  signal?: AbortSignal,
+  forceRefresh = false
+): Promise<string> {
   const setting = getDesktopTeamFolderSetting();
+  if (!forceRefresh) {
+    if (cachedRootFolder && cachedRootFolder.setting === setting) {
+      return cachedRootFolder.id;
+    }
+    try {
+      const raw = localStorage.getItem(CACHED_ROOT_FOLDER_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as typeof cachedRootFolder;
+        if (parsed && parsed.setting === setting && parsed.id) {
+          cachedRootFolder = parsed;
+          return parsed.id;
+        }
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+  }
+
+  let resolvedId: string;
   if (!setting) {
-    return ensureFolder(token, 'NoteSync');
+    resolvedId = await ensureFolder(token, 'NoteSync', undefined, signal);
+  } else {
+    const directId = extractDriveFolderId(setting);
+    resolvedId = directId || (await ensureFolder(token, setting, undefined, signal));
   }
-  const directId = extractDriveFolderId(setting);
-  if (directId) {
-    return directId;
+
+  cachedRootFolder = { setting, id: resolvedId };
+  try {
+    localStorage.setItem(CACHED_ROOT_FOLDER_KEY, JSON.stringify(cachedRootFolder));
+  } catch {
+    // Ignore storage error
   }
-  return ensureFolder(token, setting);
+  return resolvedId;
 }
 
 export function getStoredDesktopToken(): string | null {
   const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   const exp = Number(localStorage.getItem(TOKEN_EXP_STORAGE_KEY) || '0');
-  if (token && Date.now() < exp - 30_000) {
+  if (token && Number.isFinite(exp) && Date.now() < exp - 30_000) {
     return token;
   }
   return null;
+}
+
+export function hasStoredDesktopToken(): boolean {
+  return Boolean(getStoredDesktopToken());
+}
+
+export function hasEverLinkedDesktopAuth(): boolean {
+  return hasStoredDesktopToken() || localStorage.getItem(AUTH_LINKED_KEY) === '1';
+}
+
+export function getDesktopAccountEmail(): string {
+  return (localStorage.getItem(ACCOUNT_EMAIL_KEY) || '').trim();
 }
 
 export function clearDesktopToken(): void {
@@ -89,40 +265,114 @@ export function clearDesktopToken(): void {
   localStorage.removeItem(TOKEN_EXP_STORAGE_KEY);
 }
 
-export async function authorizeDesktopDrive(): Promise<string> {
+export function clearDesktopAuth(fullDisconnect = false): void {
+  clearDesktopToken();
+  if (fullDisconnect) {
+    localStorage.removeItem(ACCOUNT_EMAIL_KEY);
+    localStorage.removeItem(AUTH_LINKED_KEY);
+    clearCachedDesktopRootFolder();
+  }
+}
+
+export async function fetchAndCacheDesktopEmail(
+  token: string,
+  signal?: AbortSignal
+): Promise<string> {
+  try {
+    const res = await fetchWithTimeout(
+      `${DRIVE_API}/about?fields=user(emailAddress,displayName)`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      DRIVE_JSON_TIMEOUT_MS,
+      signal
+    );
+    if (!res.ok) return getDesktopAccountEmail();
+    const data = (await res.json()) as {
+      user?: { emailAddress?: string; displayName?: string };
+    };
+    const email = data.user?.emailAddress?.trim() || '';
+    if (email) {
+      localStorage.setItem(ACCOUNT_EMAIL_KEY, email);
+    }
+    return email || getDesktopAccountEmail();
+  } catch {
+    return getDesktopAccountEmail();
+  }
+}
+
+export async function authorizeDesktopDrive(
+  interactive = true,
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) {
+    throw new SyncCancelledError();
+  }
   const existing = getStoredDesktopToken();
   if (existing) return existing;
+
+  if (!interactive) {
+    throw new AuthRequiredError('Google session expired — click Reconnect to sync.');
+  }
+
+  const savedEmail = getDesktopAccountEmail();
 
   return new Promise<string>((resolve, reject) => {
     let settled = false;
     let unlisten: (() => void) | undefined;
 
-    const timeout = setTimeout(() => {
+    const onAbort = () => {
       if (!settled) {
         settled = true;
+        window.clearTimeout(timeout);
+        unlisten?.();
+        reject(new SyncCancelledError());
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timeout = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
         unlisten?.();
         reject(new Error('Google sign-in timed out. Please try again.'));
       }
     }, 120_000);
 
-    listen<string>('google-auth-token', (event) => {
+    listen<string | { access_token?: string; expires_in?: number }>('google-auth-token', (event) => {
       if (settled) return;
+      const payload = event.payload;
+      const token =
+        typeof payload === 'string' ? payload : payload?.access_token || '';
+      const expiresIn =
+        typeof payload === 'object' && payload?.expires_in ? Number(payload.expires_in) : 3500;
+      if (!token) return;
+
       settled = true;
-      clearTimeout(timeout);
+      window.clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
       unlisten?.();
-      const token = event.payload;
       localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      localStorage.setItem(TOKEN_EXP_STORAGE_KEY, String(Date.now() + 3500_000));
+      localStorage.setItem(
+        TOKEN_EXP_STORAGE_KEY,
+        String(Date.now() + Math.max(60, expiresIn - 60) * 1000)
+      );
+      localStorage.setItem(AUTH_LINKED_KEY, '1');
+      void fetchAndCacheDesktopEmail(token);
       resolve(token);
     })
       .then((fn) => {
         unlisten = fn;
-        return invoke('start_google_oauth_desktop', { clientId: DEFAULT_CLIENT_ID });
+        return invoke('start_google_oauth_desktop', {
+          clientId: DEFAULT_CLIENT_ID,
+          loginHint: savedEmail || null,
+          prompt: savedEmail ? '' : 'consent',
+        });
       })
       .catch((err) => {
         if (!settled) {
           settled = true;
-          clearTimeout(timeout);
+          window.clearTimeout(timeout);
+          signal?.removeEventListener('abort', onAbort);
           unlisten?.();
           reject(err);
         }
@@ -130,12 +380,19 @@ export async function authorizeDesktopDrive(): Promise<string> {
   });
 }
 
-async function driveFetch(url: string, token: string, init: RequestInit = {}): Promise<Response> {
+async function driveFetch(
+  url: string,
+  token: string,
+  init: RequestInit = {},
+  timeoutMs = DRIVE_JSON_TIMEOUT_MS,
+  signal?: AbortSignal
+): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetchWithTimeout(url, { ...init, headers }, timeoutMs, signal);
   if (res.status === 401) {
     clearDesktopToken();
+    throw new AuthRequiredError('Google session expired — click Reconnect to continue syncing.');
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -148,68 +405,244 @@ function esc(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-async function findFolder(token: string, name: string, parentId?: string): Promise<string | null> {
+async function findFolder(
+  token: string,
+  name: string,
+  parentId?: string,
+  signal?: AbortSignal
+): Promise<string | null> {
   const parent = parentId ? ` and '${esc(parentId)}' in parents` : ` and 'root' in parents`;
   const q = `name = '${esc(
     name
   )}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false${parent}`;
   const res = await driveFetch(
-    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`,
-    token
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+    token,
+    {},
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
   );
   const data = (await res.json()) as { files?: Array<{ id: string }> };
   return data.files?.[0]?.id ?? null;
 }
 
-async function ensureFolder(token: string, name: string, parentId?: string): Promise<string> {
-  const existing = await findFolder(token, name, parentId);
+async function ensureFolder(
+  token: string,
+  name: string,
+  parentId?: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const existing = await findFolder(token, name, parentId, signal);
   if (existing) return existing;
   const meta: Record<string, unknown> = {
     name,
     mimeType: 'application/vnd.google-apps.folder',
   };
   if (parentId) meta.parents = [parentId];
-  const res = await driveFetch(`${DRIVE_API}/files?fields=id`, token, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(meta),
-  });
+  const res = await driveFetch(
+    `${DRIVE_API}/files?fields=id&supportsAllDrives=true`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(meta),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
   const created = (await res.json()) as { id: string };
   return created.id;
 }
 
 async function listChildFolders(
   token: string,
-  parentId: string
-): Promise<Array<{ id: string; name: string }>> {
+  parentId: string,
+  signal?: AbortSignal
+): Promise<Array<{ id: string; name: string; modifiedTime?: string }>> {
   const q = `'${esc(
     parentId
   )}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
   const res = await driveFetch(
-    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`,
-    token
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+    token,
+    {},
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
   );
-  const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
+  const data = (await res.json()) as {
+    files?: Array<{ id: string; name: string; modifiedTime?: string }>;
+  };
   return data.files ?? [];
 }
 
 async function listFilesInFolder(
   token: string,
-  folderId: string
-): Promise<Array<{ id: string; name: string }>> {
+  folderId: string,
+  signal?: AbortSignal
+): Promise<Array<{ id: string; name: string; modifiedTime?: string }>> {
   const q = `'${esc(folderId)}' in parents and trashed = false`;
   const res = await driveFetch(
-    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`,
-    token
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+    token,
+    {},
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
   );
-  const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
+  const data = (await res.json()) as {
+    files?: Array<{ id: string; name: string; modifiedTime?: string }>;
+  };
   return data.files ?? [];
 }
 
-async function downloadFileBytes(token: string, fileId: string): Promise<Uint8Array> {
-  const res = await driveFetch(`${DRIVE_API}/files/${fileId}?alt=media`, token);
+async function listRemoteSessionJsonFiles(
+  token: string,
+  signal?: AbortSignal
+): Promise<Array<{ id: string; parents?: string[]; modifiedTime?: string }>> {
+  const q = `name = 'session.json' and trashed = false`;
+  const results: Array<{ id: string; parents?: string[]; modifiedTime?: string }> = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 3; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,parents,modifiedTime),nextPageToken&orderBy=modifiedTime%20desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true${tokenParam}`;
+    const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
+    const data = (await res.json()) as {
+      files?: Array<{ id: string; parents?: string[]; modifiedTime?: string }>;
+      nextPageToken?: string;
+    };
+    if (data.files) results.push(...data.files);
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return results;
+}
+
+async function downloadFileBytes(
+  token: string,
+  fileId: string,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
+  const res = await driveFetch(
+    `${DRIVE_API}/files/${fileId}?alt=media&supportsAllDrives=true`,
+    token,
+    {},
+    DRIVE_UPLOAD_TIMEOUT_MS,
+    signal
+  );
   const buf = await res.arrayBuffer();
   return new Uint8Array(buf);
+}
+
+async function uploadResumableFile(
+  token: string,
+  opts: {
+    name: string;
+    mimeType: string;
+    bytes: Uint8Array;
+    folderId: string;
+    existingFileId?: string;
+  },
+  signal?: AbortSignal
+): Promise<{ id: string; modifiedTime?: string }> {
+  const meta: Record<string, unknown> = { name: opts.name, mimeType: opts.mimeType };
+  if (!opts.existingFileId) meta.parents = [opts.folderId];
+
+  const initUrl = opts.existingFileId
+    ? `${DRIVE_UPLOAD_API}/files/${opts.existingFileId}?uploadType=resumable&supportsAllDrives=true&fields=id,modifiedTime`
+    : `${DRIVE_UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true&fields=id,modifiedTime`;
+
+  const initRes = await driveFetch(
+    initUrl,
+    token,
+    {
+      method: opts.existingFileId ? 'PATCH' : 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': opts.mimeType,
+        'X-Upload-Content-Length': String(opts.bytes.byteLength),
+      },
+      body: JSON.stringify(meta),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
+
+  const uploadLocation = initRes.headers.get('Location');
+  if (!uploadLocation) {
+    throw new Error('Drive resumable upload did not return Location header');
+  }
+
+  const putRes = await fetchWithTimeout(
+    uploadLocation,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': opts.mimeType },
+      body: new Blob([new Uint8Array(opts.bytes)], { type: opts.mimeType }),
+    },
+    DRIVE_RESUMABLE_UPLOAD_TIMEOUT_MS,
+    signal
+  );
+  if (!putRes.ok) {
+    const body = await putRes.text().catch(() => '');
+    throw new Error(`Drive API ${putRes.status}: ${body || putRes.statusText}`);
+  }
+  return (await putRes.json()) as { id: string; modifiedTime?: string };
+}
+
+async function uploadMultipartWithMeta(
+  token: string,
+  opts: {
+    name: string;
+    mimeType: string;
+    bytes: Uint8Array;
+    folderId: string;
+    existingFileId?: string;
+  },
+  signal?: AbortSignal
+): Promise<{ id: string; modifiedTime?: string }> {
+  const doUpload = async (existingFileId?: string) => {
+    if (opts.bytes.byteLength > RESUMABLE_THRESHOLD_BYTES) {
+      return uploadResumableFile(token, { ...opts, existingFileId }, signal);
+    }
+
+    const boundary = `-------notesync_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const meta: Record<string, unknown> = { name: opts.name, mimeType: opts.mimeType };
+    if (!existingFileId) meta.parents = [opts.folderId];
+
+    const preamble =
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${opts.mimeType}\r\n\r\n`;
+    const epilogue = `\r\n--${boundary}--`;
+
+    const body = new Blob([preamble, new Uint8Array(opts.bytes), epilogue], {
+      type: `multipart/related; boundary=${boundary}`,
+    });
+
+    const url = existingFileId
+      ? `${DRIVE_UPLOAD_API}/files/${existingFileId}?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime`
+      : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime`;
+
+    const res = await driveFetch(
+      url,
+      token,
+      {
+        method: existingFileId ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+        body,
+      },
+      DRIVE_UPLOAD_TIMEOUT_MS,
+      signal
+    );
+    return (await res.json()) as { id: string; modifiedTime?: string };
+  };
+
+  try {
+    return await doUpload(opts.existingFileId);
+  } catch (err) {
+    if (opts.existingFileId && err instanceof Error && err.message.includes('Drive API 404')) {
+      return doUpload(undefined);
+    }
+    throw err;
+  }
 }
 
 async function uploadMultipart(
@@ -220,30 +653,10 @@ async function uploadMultipart(
     bytes: Uint8Array;
     folderId: string;
     existingFileId?: string;
-  }
+  },
+  signal?: AbortSignal
 ): Promise<string> {
-  const boundary = `-------notesync_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const meta: Record<string, unknown> = { name: opts.name, mimeType: opts.mimeType };
-  if (!opts.existingFileId) meta.parents = [opts.folderId];
-
-  const preamble =
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${opts.mimeType}\r\n\r\n`;
-  const epilogue = `\r\n--${boundary}--`;
-
-  const body = new Blob([preamble, new Uint8Array(opts.bytes), epilogue], {
-    type: `multipart/related; boundary=${boundary}`,
-  });
-
-  const url = opts.existingFileId
-    ? `${DRIVE_UPLOAD_API}/files/${opts.existingFileId}?uploadType=multipart&fields=id`
-    : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`;
-
-  const res = await driveFetch(url, token, {
-    method: opts.existingFileId ? 'PATCH' : 'POST',
-    body,
-  });
-  const data = (await res.json()) as { id: string };
+  const data = await uploadMultipartWithMeta(token, opts, signal);
   return data.id;
 }
 
@@ -259,6 +672,7 @@ interface RawSessionEntry {
   content?: string | null;
   title?: string | null;
   rows?: string[][] | null;
+  formulas?: Record<string, string> | null;
   sync_status?: string | null;
   author?: string | null;
   updated_at?: string | null;
@@ -313,7 +727,7 @@ function mergeDesktopSessionJson(
 
   const meta = remoteIsNewer ? remote : local;
   const effectiveTeam = local.shared_team || remote.shared_team || teamLabel;
-  const result: RawSessionJson = {
+  return {
     session_id: local.session_id || remote.session_id,
     title: meta.title,
     created_at: local.created_at || remote.created_at,
@@ -325,258 +739,743 @@ function mergeDesktopSessionJson(
     ...(deletedIds.length > 0 ? { deleted_ids: deletedIds } : {}),
     entries: mergedEntries,
   };
-  return result;
+}
+
+async function pushLocalSessionToDrive(opts: {
+  token: string;
+  watchFolder: string;
+  noteSyncRootId: string;
+  ls: SessionSummary;
+  remoteFolderId?: string;
+  activeTeamLabel?: string;
+  mtimeCache: Record<string, CachedRemoteMeta>;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}): Promise<string> {
+  const { token, watchFolder, noteSyncRootId, ls, activeTeamLabel, mtimeCache, signal, onProgress } =
+    opts;
+  if (signal?.aborted) throw new SyncCancelledError();
+  onProgress?.(`Uploading ${ls.title}...`);
+
+  const remoteFolderId =
+    opts.remoteFolderId || (await ensureFolder(token, ls.folder_name, noteSyncRootId, signal));
+  const remoteFiles = await listFilesInFolder(token, remoteFolderId, signal);
+  const remoteFileMap = new Map(
+    remoteFiles.map((f) => [f.name, { id: f.id, modifiedTime: f.modifiedTime }])
+  );
+
+  const detail = await invoke<SessionDetail>('load_session_detail', {
+    sessionPath: ls.session_path,
+  });
+
+  const mediaEntries = detail.entries.filter(
+    (entry) =>
+      (entry.type === 'image_note' && entry.image_file && entry.image_path) ||
+      (entry.type === 'video_note' && entry.video_file && entry.video_path)
+  );
+
+  await runWithConcurrency(mediaEntries, 3, async (entry) => {
+    if (signal?.aborted) throw new SyncCancelledError();
+    if (entry.type === 'image_note' && entry.image_file && entry.image_path) {
+      const existingRemote = remoteFileMap.get(entry.image_file);
+      if (existingRemote) {
+        const entryEpoch = entry.updated_at ? Date.parse(entry.updated_at) : 0;
+        const remoteEpoch = existingRemote.modifiedTime
+          ? Date.parse(existingRemote.modifiedTime)
+          : Number.MAX_SAFE_INTEGER;
+        if (!entryEpoch || remoteEpoch >= entryEpoch) {
+          return;
+        }
+      }
+      const buf = await invoke<ArrayBuffer>('read_file_bytes', {
+        filePath: entry.image_path,
+      });
+      await uploadMultipart(
+        token,
+        {
+          name: entry.image_file,
+          mimeType: inferImageMimeType(entry.image_file),
+          bytes: new Uint8Array(buf),
+          folderId: remoteFolderId,
+          existingFileId: existingRemote?.id,
+        },
+        signal
+      );
+    } else if (entry.type === 'video_note' && entry.video_file && entry.video_path) {
+      const existingRemote = remoteFileMap.get(entry.video_file);
+      if (existingRemote) {
+        const entryEpoch = entry.updated_at ? Date.parse(entry.updated_at) : 0;
+        const remoteEpoch = existingRemote.modifiedTime
+          ? Date.parse(existingRemote.modifiedTime)
+          : Number.MAX_SAFE_INTEGER;
+        if (!entryEpoch || remoteEpoch >= entryEpoch) {
+          return;
+        }
+      }
+      const buf = await invoke<ArrayBuffer>('read_file_bytes', {
+        filePath: entry.video_path,
+      });
+      await uploadMultipart(
+        token,
+        {
+          name: entry.video_file,
+          mimeType: entry.mime_type || 'video/mp4',
+          bytes: new Uint8Array(buf),
+          folderId: remoteFolderId,
+          existingFileId: existingRemote?.id,
+        },
+        signal
+      );
+    }
+  });
+
+  let localText = await invoke<string>('read_text_file', {
+    filePath: `${ls.session_path}/session.json`,
+  });
+  const existingRemoteJson = remoteFileMap.get('session.json');
+  if (existingRemoteJson) {
+    try {
+      const remoteBytes = await downloadFileBytes(token, existingRemoteJson.id, signal);
+      const remoteJson = JSON.parse(new TextDecoder().decode(remoteBytes)) as RawSessionJson;
+      const localJson = JSON.parse(localText) as RawSessionJson;
+      const merged = mergeDesktopSessionJson(localJson, remoteJson, activeTeamLabel);
+      localText = JSON.stringify(merged, null, 2);
+      await invoke('write_session_text_file', {
+        rootPath: watchFolder,
+        folderName: ls.folder_name,
+        fileName: 'session.json',
+        content: localText,
+      });
+    } catch (err) {
+      if (err instanceof SyncCancelledError || err instanceof AuthRequiredError) throw err;
+      // Fallback to local text if remote parse fails
+    }
+  }
+
+  const uploadedJson = await uploadMultipartWithMeta(
+    token,
+    {
+      name: 'session.json',
+      mimeType: 'application/json',
+      bytes: new TextEncoder().encode(localText),
+      folderId: remoteFolderId,
+      existingFileId: existingRemoteJson?.id,
+    },
+    signal
+  );
+  if (uploadedJson.modifiedTime) {
+    mtimeCache[`${noteSyncRootId}:${remoteFolderId}`] = {
+      mtime: uploadedJson.modifiedTime,
+      updatedAt: ls.updated_at || '',
+      sessionId: ls.session_id,
+    };
+  }
+  return remoteFolderId;
+}
+
+export interface DesktopSyncOptions {
+  signal?: AbortSignal;
+  interactiveAuth?: boolean;
+  skipPull?: boolean;
+  dirtySessionIds?: string[];
+  activeSessionId?: string | null;
+  onSessionPushed?: (sessionId: string) => void;
 }
 
 export async function syncDesktopWithGoogleDrive(
   watchFolder: string,
   localSessions: SessionSummary[],
-  onProgress?: (msg: string) => void
-): Promise<{ pulled: number; pushed: number }> {
-  const token = await authorizeDesktopDrive();
-
-  onProgress?.('Locating Google Drive sync folder...');
-  const noteSyncRootId = await resolveDesktopSyncRootFolder(token);
-  const activeTeamLabel = getDesktopTeamDisplayName() || undefined;
-
-  const remoteFolders = await listChildFolders(token, noteSyncRootId);
-  const localByFolder = new Map(localSessions.map((s) => [s.folder_name, s]));
-  const localById = new Map(localSessions.map((s) => [s.session_id, s]));
-  const remoteUpdatedMap = new Map<string, string>();
-  const remoteFolderById = new Map<string, { id: string; folderName: string }>();
-
-  let pulled = 0;
-  let pushed = 0;
-
-  // 1. Pull remote sessions & missing/newer images from Drive to Mac (dedup by session_id)
-  for (const rf of remoteFolders) {
-    if (rf.name.startsWith('_')) continue;
-    onProgress?.(`Checking ${rf.name}...`);
-    const remoteFiles = await listFilesInFolder(token, rf.id);
-    const jsonFile = remoteFiles.find((f) => f.name === 'session.json');
-    if (!jsonFile) continue;
-
-    const remoteJsonBytes = await downloadFileBytes(token, jsonFile.id);
-    const remoteText = new TextDecoder().decode(remoteJsonBytes);
-    const remoteJson = JSON.parse(remoteText) as RawSessionJson;
-    const remoteId = remoteJson.session_id || rf.name;
-    const remoteUpdated = remoteJson.updated_at || '';
-
-    const prevRemoteUpdated = remoteUpdatedMap.get(remoteId) || '';
-    if (prevRemoteUpdated && prevRemoteUpdated >= remoteUpdated) {
-      continue;
-    }
-    remoteUpdatedMap.set(remoteId, remoteUpdated);
-    remoteFolderById.set(remoteId, { id: rf.id, folderName: rf.name });
-
-    const localMatch = localById.get(remoteId) || localByFolder.get(rf.name);
-    const targetFolderName = localMatch?.folder_name || rf.name;
-
-    if (!localMatch) {
-      const deletedSet = new Set(remoteJson.deleted_ids || []);
-      const cleanedRemote: RawSessionJson = {
-        ...remoteJson,
-        ...(activeTeamLabel ? { shared_team: remoteJson.shared_team || activeTeamLabel } : {}),
-        entries: (remoteJson.entries || []).filter((e) => !deletedSet.has(e.id)),
-      };
-      const outBytes = new TextEncoder().encode(JSON.stringify(cleanedRemote, null, 2));
-      await invoke('write_session_file_bytes', {
-        rootPath: watchFolder,
-        folderName: targetFolderName,
-        fileName: 'session.json',
-        bytes: Array.from(outBytes),
-      });
-      pulled++;
-
-      for (const f of remoteFiles) {
-        if (
-          f.name.endsWith('.png') ||
-          f.name.endsWith('.jpg') ||
-          f.name.endsWith('.jpeg') ||
-          f.name.endsWith('.mp4') ||
-          f.name.endsWith('.mov') ||
-          f.name.endsWith('.webm') ||
-          f.name.endsWith('.m4v')
-        ) {
-          const imgBytes = await downloadFileBytes(token, f.id);
-          await invoke('write_session_file_bytes', {
-            rootPath: watchFolder,
-            folderName: targetFolderName,
-            fileName: f.name,
-            bytes: Array.from(imgBytes),
-          });
-        }
-      }
-    } else if (remoteUpdated !== (localMatch.updated_at || '')) {
-      const localBytes = await invoke<number[]>('read_file_bytes', {
-        filePath: `${localMatch.session_path}/session.json`,
-      });
-      const localJson = JSON.parse(new TextDecoder().decode(new Uint8Array(localBytes))) as RawSessionJson;
-      const merged = mergeDesktopSessionJson(localJson, remoteJson, activeTeamLabel);
-      const mergedBytes = new TextEncoder().encode(JSON.stringify(merged, null, 2));
-      await invoke('write_session_file_bytes', {
-        rootPath: watchFolder,
-        folderName: targetFolderName,
-        fileName: 'session.json',
-        bytes: Array.from(mergedBytes),
-      });
-      pulled++;
-
-      const neededMedia = new Set<string>();
-      for (const e of merged.entries) {
-        if (e.type === 'image_note' && e.image_file) neededMedia.add(e.image_file);
-        if (e.type === 'video_note' && e.video_file) neededMedia.add(e.video_file);
-      }
-      for (const f of remoteFiles) {
-        if (neededMedia.has(f.name)) {
-          const imgBytes = await downloadFileBytes(token, f.id);
-          await invoke('write_session_file_bytes', {
-            rootPath: watchFolder,
-            folderName: targetFolderName,
-            fileName: f.name,
-            bytes: Array.from(imgBytes),
-          });
-        }
-      }
-    }
+  onProgress?: (msg: string) => void,
+  options?: DesktopSyncOptions
+): Promise<{ pulled: number; pushed: number; durationMs: number }> {
+  const startedAt = Date.now();
+  const signal = options?.signal;
+  const token = await authorizeDesktopDrive(options?.interactiveAuth ?? true, signal);
+  if (!getDesktopAccountEmail()) {
+    void fetchAndCacheDesktopEmail(token, signal);
   }
 
-  // 2. Push local sessions created/updated on Mac to Drive (including overwritten images)
-  const remoteByFolder = new Map(remoteFolders.map((f) => [f.name, f.id]));
-  for (const ls of localSessions) {
-    if (activeTeamLabel && !ls.shared_team) {
-      continue; // In Team mode, do not push personal notes unless explicitly shared
-    }
-    const remoteUpdated = remoteUpdatedMap.get(ls.session_id) || '';
-    if (remoteUpdated && remoteUpdated >= (ls.updated_at || '')) {
-      continue; // Remote is already up-to-date or newer
-    }
+  const runWithRoot = async (
+    forceRootRefresh: boolean
+  ): Promise<{ pulled: number; pushed: number; durationMs: number }> => {
+    const batchAbort = new AbortController();
+    const onExternalAbort = () => batchAbort.abort();
+    if (signal?.aborted) throw new SyncCancelledError();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-    onProgress?.(`Uploading ${ls.title}...`);
-    const remoteFolderId =
-      remoteFolderById.get(ls.session_id)?.id ||
-      remoteByFolder.get(ls.folder_name) ||
-      (await ensureFolder(token, ls.folder_name, noteSyncRootId));
-    const remoteFiles = await listFilesInFolder(token, remoteFolderId);
-    const remoteFileMap = new Map(remoteFiles.map((f) => [f.name, f.id]));
-
-    const detail = await invoke<SessionDetail>('load_session_detail', {
-      sessionPath: ls.session_path,
-    });
-
-    for (const entry of detail.entries) {
-      if (entry.type === 'image_note' && entry.image_file && entry.image_path) {
-        const bytes = await invoke<number[]>('read_file_bytes', {
-          filePath: entry.image_path,
-        });
-        await uploadMultipart(token, {
-          name: entry.image_file,
-          mimeType: 'image/png',
-          bytes: new Uint8Array(bytes),
-          folderId: remoteFolderId,
-          existingFileId: remoteFileMap.get(entry.image_file),
-        });
-      } else if (entry.type === 'video_note' && entry.video_file && entry.video_path) {
-        const bytes = await invoke<number[]>('read_file_bytes', {
-          filePath: entry.video_path,
-        });
-        await uploadMultipart(token, {
-          name: entry.video_file,
-          mimeType: entry.mime_type || 'video/mp4',
-          bytes: new Uint8Array(bytes),
-          folderId: remoteFolderId,
-          existingFileId: remoteFileMap.get(entry.video_file),
-        });
-      }
-    }
-
-    let sessionJsonBytes = new Uint8Array(
-      await invoke<number[]>('read_file_bytes', {
-        filePath: `${ls.session_path}/session.json`,
-      })
-    );
-    const existingRemoteJsonId = remoteFileMap.get('session.json');
-    if (existingRemoteJsonId) {
-      try {
-        const remoteBytes = await downloadFileBytes(token, existingRemoteJsonId);
-        const remoteJson = JSON.parse(new TextDecoder().decode(remoteBytes)) as RawSessionJson;
-        const localJson = JSON.parse(new TextDecoder().decode(sessionJsonBytes)) as RawSessionJson;
-        const merged = mergeDesktopSessionJson(localJson, remoteJson, activeTeamLabel);
-        sessionJsonBytes = new TextEncoder().encode(JSON.stringify(merged, null, 2));
-        await invoke('write_session_file_bytes', {
-          rootPath: watchFolder,
-          folderName: ls.folder_name,
-          fileName: 'session.json',
-          bytes: Array.from(sessionJsonBytes),
-        });
-      } catch {
-        // Fallback to local sessionJsonBytes if remote parse fails
-      }
-    }
-
-    await uploadMultipart(token, {
-      name: 'session.json',
-      mimeType: 'application/json',
-      bytes: sessionJsonBytes,
-      folderId: remoteFolderId,
-      existingFileId: existingRemoteJsonId,
-    });
-    pushed++;
-  }
-
-  // 3. Sync SlideDeck (_reports/current.deck.json) 2-way with Drive
-  try {
-    const reportsFolderId =
-      remoteFolders.find((f) => f.name === '_reports')?.id ||
-      (await ensureFolder(token, '_reports', noteSyncRootId));
-    const reportFiles = await listFilesInFolder(token, reportsFolderId);
-    const remoteDeckFile = reportFiles.find((f) => f.name === 'current.deck.json');
-
-    let localDeck: { updatedAt?: string } | null = null;
-    let localDeckBytes: Uint8Array | null = null;
     try {
-      const raw = await invoke<number[]>('read_file_bytes', {
-        filePath: `${watchFolder}/_reports/current.deck.json`,
-      });
-      localDeckBytes = new Uint8Array(raw);
-      localDeck = JSON.parse(new TextDecoder().decode(localDeckBytes)) as { updatedAt?: string };
-    } catch {
-      // Local deck file does not exist yet
-    }
+      const batchSignal = batchAbort.signal;
+      onProgress?.('Locating Google Drive sync folder...');
+      const noteSyncRootId = await resolveDesktopSyncRootFolder(
+        token,
+        batchSignal,
+        forceRootRefresh
+      );
+      const activeTeamLabel = getDesktopTeamDisplayName() || undefined;
+      const mtimeCache = loadDesktopMtimeCache();
 
-    let remoteDeck: { updatedAt?: string } | null = null;
-    let remoteDeckBytes: Uint8Array | null = null;
-    if (remoteDeckFile) {
-      remoteDeckBytes = await downloadFileBytes(token, remoteDeckFile.id);
-      remoteDeck = JSON.parse(new TextDecoder().decode(remoteDeckBytes)) as { updatedAt?: string };
-    }
+      let pulled = 0;
+      let pushed = 0;
+      const pushedIds = new Set<string>();
+      const dirtySet = new Set(options?.dirtySessionIds || []);
 
-    const localTs = localDeck?.updatedAt || '';
-    const remoteTs = remoteDeck?.updatedAt || '';
+      const sortPushPriority = (list: SessionSummary[]) => {
+        return [...list].sort((a, b) => {
+          if (options?.activeSessionId) {
+            const aActive = a.session_id === options.activeSessionId;
+            const bActive = b.session_id === options.activeSessionId;
+            if (aActive !== bActive) return aActive ? -1 : 1;
+          }
+          return (b.updated_at || '').localeCompare(a.updated_at || '');
+        });
+      };
 
-    if (remoteDeckBytes && (!localDeck || remoteTs > localTs)) {
-      await invoke('write_session_file_bytes', {
-        rootPath: watchFolder,
-        folderName: '_reports',
-        fileName: 'current.deck.json',
-        bytes: Array.from(remoteDeckBytes),
+      // Fast push-only path (used immediately after local edits when skipPull=true)
+      if (options?.skipPull && dirtySet.size > 0) {
+        const dirtyTargets = sortPushPriority(
+          localSessions.filter(
+            (s) =>
+              dirtySet.has(s.session_id) && (!activeTeamLabel || Boolean(s.shared_team))
+          )
+        );
+        if (dirtyTargets.length > 0) {
+          const [first, ...rest] = dirtyTargets;
+          await pushLocalSessionToDrive({
+            token,
+            watchFolder,
+            noteSyncRootId,
+            ls: first,
+            activeTeamLabel,
+            mtimeCache,
+            signal: batchSignal,
+            onProgress,
+          });
+          pushed++;
+          pushedIds.add(first.session_id);
+          options?.onSessionPushed?.(first.session_id);
+
+          try {
+            await runWithConcurrency(rest, 3, async (ls) => {
+              await pushLocalSessionToDrive({
+                token,
+                watchFolder,
+                noteSyncRootId,
+                ls,
+                activeTeamLabel,
+                mtimeCache,
+                signal: batchSignal,
+                onProgress,
+              });
+              pushed++;
+              pushedIds.add(ls.session_id);
+              options?.onSessionPushed?.(ls.session_id);
+            });
+          } catch (err) {
+            batchAbort.abort();
+            throw err;
+          }
+        }
+        saveDesktopMtimeCache(mtimeCache);
+        return { pulled, pushed, durationMs: Date.now() - startedAt };
+      }
+
+      // Full 2-way burst sync: fetch folder & session.json index once in parallel
+      const [remoteFolders, remoteJsonFiles] = await Promise.all([
+        listChildFolders(token, noteSyncRootId, batchSignal),
+        listRemoteSessionJsonFiles(token, batchSignal),
+      ]);
+
+      const folderById = new Map<string, { id: string; name: string; modifiedTime?: string }>();
+      const remoteByFolder = new Map<string, string>();
+      for (const rf of remoteFolders) {
+        if (!rf.name.startsWith('_')) {
+          folderById.set(rf.id, rf);
+          remoteByFolder.set(rf.name, rf.id);
+        }
+      }
+
+      // Phase 1: Push explicitly dirty local sessions FIRST (active note first, rest concurrency = 3)
+      if (dirtySet.size > 0) {
+        const dirtyTargets = sortPushPriority(
+          localSessions.filter(
+            (s) =>
+              dirtySet.has(s.session_id) && (!activeTeamLabel || Boolean(s.shared_team))
+          )
+        );
+        if (dirtyTargets.length > 0) {
+          const [first, ...rest] = dirtyTargets;
+          await pushLocalSessionToDrive({
+            token,
+            watchFolder,
+            noteSyncRootId,
+            ls: first,
+            remoteFolderId: remoteByFolder.get(first.folder_name),
+            activeTeamLabel,
+            mtimeCache,
+            signal: batchSignal,
+            onProgress,
+          });
+          pushed++;
+          pushedIds.add(first.session_id);
+          options?.onSessionPushed?.(first.session_id);
+
+          try {
+            await runWithConcurrency(rest, 3, async (ls) => {
+              await pushLocalSessionToDrive({
+                token,
+                watchFolder,
+                noteSyncRootId,
+                ls,
+                remoteFolderId: remoteByFolder.get(ls.folder_name),
+                activeTeamLabel,
+                mtimeCache,
+                signal: batchSignal,
+                onProgress,
+              });
+              pushed++;
+              pushedIds.add(ls.session_id);
+              options?.onSessionPushed?.(ls.session_id);
+            });
+          } catch (err) {
+            batchAbort.abort();
+            throw err;
+          }
+        }
+      }
+
+      // Phase 2: Fast incremental pull (mtime cache skip + concurrency = 3)
+      const matchedRemotes: Array<{
+        folder: { id: string; name: string; modifiedTime?: string };
+        jsonFile: { id: string; modifiedTime?: string };
+      }> = [];
+      const seenFolderIds = new Set<string>();
+      for (const jf of remoteJsonFiles) {
+        const parentId = jf.parents?.find((p) => folderById.has(p));
+        if (!parentId || seenFolderIds.has(parentId)) continue;
+        seenFolderIds.add(parentId);
+        matchedRemotes.push({
+          folder: folderById.get(parentId)!,
+          jsonFile: { id: jf.id, modifiedTime: jf.modifiedTime },
+        });
+      }
+
+      const localByFolder = new Map(localSessions.map((s) => [s.folder_name, s]));
+      const localById = new Map(localSessions.map((s) => [s.session_id, s]));
+      const remoteUpdatedMap = new Map<string, string>();
+      const remoteFolderById = new Map<string, { id: string; folderName: string }>();
+
+      try {
+        await runWithConcurrency(matchedRemotes, 3, async ({ folder: rf, jsonFile }) => {
+          if (batchSignal.aborted) throw new SyncCancelledError();
+          const cacheKey = `${noteSyncRootId}:${rf.id}`;
+          const cached = mtimeCache[cacheKey];
+          const localCandidate =
+            (cached ? localById.get(cached.sessionId) : undefined) || localByFolder.get(rf.name);
+
+          if (localCandidate && pushedIds.has(localCandidate.session_id)) {
+            remoteUpdatedMap.set(localCandidate.session_id, localCandidate.updated_at || '');
+            remoteFolderById.set(localCandidate.session_id, { id: rf.id, folderName: rf.name });
+            return;
+          }
+
+          if (
+            cached &&
+            jsonFile.modifiedTime &&
+            cached.mtime === jsonFile.modifiedTime &&
+            localCandidate
+          ) {
+            try {
+              const [localText, localFilesList] = await Promise.all([
+                invoke<string>('read_text_file', {
+                  filePath: `${localCandidate.session_path}/session.json`,
+                }),
+                invoke<string[]>('list_folder_files', {
+                  folderPath: localCandidate.session_path,
+                }),
+              ]);
+              const localParsed = JSON.parse(localText) as RawSessionJson;
+              const localFileSet = new Set(localFilesList);
+              const allMediaPresent = (localParsed.entries || []).every((e) => {
+                if (e.type === 'image_note' && e.image_file) return localFileSet.has(e.image_file);
+                if (e.type === 'video_note' && e.video_file) return localFileSet.has(e.video_file);
+                return true;
+              });
+              if (allMediaPresent) {
+                const prevRemoteUpdated = remoteUpdatedMap.get(localCandidate.session_id) || '';
+                if (!prevRemoteUpdated || prevRemoteUpdated < cached.updatedAt) {
+                  remoteUpdatedMap.set(localCandidate.session_id, cached.updatedAt);
+                  remoteFolderById.set(localCandidate.session_id, {
+                    id: rf.id,
+                    folderName: rf.name,
+                  });
+                }
+                return;
+              }
+            } catch {
+              // Fall through to full check if local file read fails
+            }
+          }
+
+          onProgress?.(`Checking ${rf.name}...`);
+          const remoteJsonBytes = await downloadFileBytes(token, jsonFile.id, batchSignal);
+          const remoteText = new TextDecoder().decode(remoteJsonBytes);
+          const remoteJson = JSON.parse(remoteText) as RawSessionJson;
+          const remoteId = remoteJson.session_id || rf.name;
+          const remoteUpdated = remoteJson.updated_at || '';
+
+          const prevRemoteUpdated = remoteUpdatedMap.get(remoteId) || '';
+          if (prevRemoteUpdated && prevRemoteUpdated >= remoteUpdated) {
+            return;
+          }
+          remoteUpdatedMap.set(remoteId, remoteUpdated);
+          remoteFolderById.set(remoteId, { id: rf.id, folderName: rf.name });
+
+          const localMatch = localById.get(remoteId) || localByFolder.get(rf.name);
+          const targetFolderName = localMatch?.folder_name || rf.name;
+
+          if (!localMatch) {
+            const deletedSet = new Set(remoteJson.deleted_ids || []);
+            const cleanedRemote: RawSessionJson = {
+              ...remoteJson,
+              ...(activeTeamLabel
+                ? { shared_team: remoteJson.shared_team || activeTeamLabel }
+                : {}),
+              entries: (remoteJson.entries || []).filter((e) => !deletedSet.has(e.id)),
+            };
+            const outText = JSON.stringify(cleanedRemote, null, 2);
+            await invoke('write_session_text_file', {
+              rootPath: watchFolder,
+              folderName: targetFolderName,
+              fileName: 'session.json',
+              content: outText,
+            });
+            pulled++;
+
+            const hasMedia = cleanedRemote.entries.some(
+              (e) =>
+                (e.type === 'image_note' && Boolean(e.image_file)) ||
+                (e.type === 'video_note' && Boolean(e.video_file))
+            );
+            if (hasMedia) {
+              const remoteFiles = await listFilesInFolder(token, rf.id, batchSignal);
+              const mediaFiles = remoteFiles.filter((f) => {
+                const lower = f.name.toLowerCase();
+                return (
+                  lower.endsWith('.png') ||
+                  lower.endsWith('.jpg') ||
+                  lower.endsWith('.jpeg') ||
+                  lower.endsWith('.webp') ||
+                  lower.endsWith('.mp4') ||
+                  lower.endsWith('.mov') ||
+                  lower.endsWith('.webm') ||
+                  lower.endsWith('.m4v')
+                );
+              });
+              await runWithConcurrency(mediaFiles, 3, async (f) => {
+                const imgBytes = await downloadFileBytes(token, f.id, batchSignal);
+                await invoke('write_session_file_base64', {
+                  rootPath: watchFolder,
+                  folderName: targetFolderName,
+                  fileName: f.name,
+                  contentBase64: uint8ArrayToBase64(imgBytes),
+                });
+              });
+            }
+
+            if (jsonFile.modifiedTime) {
+              mtimeCache[cacheKey] = {
+                mtime: jsonFile.modifiedTime,
+                updatedAt: remoteUpdated,
+                sessionId: remoteId,
+              };
+            }
+          } else {
+            const localFilesList = await invoke<string[]>('list_folder_files', {
+              folderPath: localMatch.session_path,
+            });
+            const localFileSet = new Set(localFilesList);
+
+            let entriesForMediaCheck = remoteJson.entries || [];
+            if (remoteUpdated !== (localMatch.updated_at || '')) {
+              const localText = await invoke<string>('read_text_file', {
+                filePath: `${localMatch.session_path}/session.json`,
+              });
+              const localJson = JSON.parse(localText) as RawSessionJson;
+              const merged = mergeDesktopSessionJson(localJson, remoteJson, activeTeamLabel);
+              entriesForMediaCheck = merged.entries;
+              await invoke('write_session_text_file', {
+                rootPath: watchFolder,
+                folderName: targetFolderName,
+                fileName: 'session.json',
+                content: JSON.stringify(merged, null, 2),
+              });
+              pulled++;
+            }
+
+            const missingMedia = new Set<string>();
+            for (const e of entriesForMediaCheck) {
+              if (e.type === 'image_note' && e.image_file && !localFileSet.has(e.image_file)) {
+                missingMedia.add(e.image_file);
+              }
+              if (e.type === 'video_note' && e.video_file && !localFileSet.has(e.video_file)) {
+                missingMedia.add(e.video_file);
+              }
+            }
+            if (missingMedia.size > 0) {
+              const remoteFiles = await listFilesInFolder(token, rf.id, batchSignal);
+              const toDownload = remoteFiles.filter((f) => missingMedia.has(f.name));
+              await runWithConcurrency(toDownload, 3, async (f) => {
+                const imgBytes = await downloadFileBytes(token, f.id, batchSignal);
+                await invoke('write_session_file_base64', {
+                  rootPath: watchFolder,
+                  folderName: targetFolderName,
+                  fileName: f.name,
+                  contentBase64: uint8ArrayToBase64(imgBytes),
+                });
+                pulled++;
+              });
+            }
+
+            if (jsonFile.modifiedTime && remoteUpdated >= (localMatch.updated_at || '')) {
+              mtimeCache[cacheKey] = {
+                mtime: jsonFile.modifiedTime,
+                updatedAt: remoteUpdated,
+                sessionId: remoteId,
+              };
+            }
+          }
+        });
+      } catch (err) {
+        batchAbort.abort();
+        throw err;
+      }
+
+      // Push any remaining local sessions that are newer than remote (concurrency = 3)
+      const remainingToPush = localSessions.filter((ls) => {
+        if (pushedIds.has(ls.session_id)) return false;
+        if (activeTeamLabel && !ls.shared_team) return false;
+        const remoteUpdated = remoteUpdatedMap.get(ls.session_id) || '';
+        return !remoteUpdated || remoteUpdated < (ls.updated_at || '');
       });
-      pulled++;
-    } else if (localDeckBytes && (!remoteDeck || localTs > remoteTs)) {
-      await uploadMultipart(token, {
-        name: 'current.deck.json',
-        mimeType: 'application/json',
-        bytes: localDeckBytes,
-        folderId: reportsFolderId,
-        existingFileId: remoteDeckFile?.id,
-      });
-      pushed++;
+
+      if (remainingToPush.length > 0) {
+        try {
+          await runWithConcurrency(remainingToPush, 3, async (ls) => {
+            await pushLocalSessionToDrive({
+              token,
+              watchFolder,
+              noteSyncRootId,
+              ls,
+              remoteFolderId:
+                remoteFolderById.get(ls.session_id)?.id || remoteByFolder.get(ls.folder_name),
+              activeTeamLabel,
+              mtimeCache,
+              signal: batchSignal,
+              onProgress,
+            });
+            pushed++;
+            options?.onSessionPushed?.(ls.session_id);
+          });
+        } catch (err) {
+          batchAbort.abort();
+          throw err;
+        }
+      }
+
+      saveDesktopMtimeCache(mtimeCache);
+
+      // Phase 3: Sync _reports/ files 2-way with Drive
+      try {
+        const reportsFolderId =
+          remoteFolders.find((f) => f.name === '_reports')?.id ||
+          (await ensureFolder(token, '_reports', noteSyncRootId, batchSignal));
+        const reportFiles = await listFilesInFolder(token, reportsFolderId, batchSignal);
+
+        const syncReportJsonFile = async (fileName: string) => {
+          const remoteFile = reportFiles.find((f) => f.name === fileName);
+          let localObj: { updatedAt?: string } | null = null;
+          let localText: string | null = null;
+          try {
+            localText = await invoke<string>('read_text_file', {
+              filePath: `${watchFolder}/_reports/${fileName}`,
+            });
+            localObj = JSON.parse(localText) as { updatedAt?: string };
+          } catch {
+            // Local file does not exist yet
+          }
+
+          let remoteObj: { updatedAt?: string } | null = null;
+          let remoteText: string | null = null;
+          if (remoteFile) {
+            const remoteBytes = await downloadFileBytes(token, remoteFile.id, batchSignal);
+            remoteText = new TextDecoder().decode(remoteBytes);
+            remoteObj = JSON.parse(remoteText) as { updatedAt?: string };
+          }
+
+          const localTs = localObj?.updatedAt || '';
+          const remoteTs = remoteObj?.updatedAt || '';
+
+          if (remoteText !== null && (!localObj || remoteTs > localTs)) {
+            await invoke('write_session_text_file', {
+              rootPath: watchFolder,
+              folderName: '_reports',
+              fileName,
+              content: remoteText,
+            });
+            pulled++;
+          } else if (localText !== null && (!remoteObj || localTs > remoteTs)) {
+            await uploadMultipart(
+              token,
+              {
+                name: fileName,
+                mimeType: 'application/json',
+                bytes: new TextEncoder().encode(localText),
+                folderId: reportsFolderId,
+                existingFileId: remoteFile?.id,
+              },
+              batchSignal
+            );
+            pushed++;
+          }
+        };
+
+        await syncReportJsonFile('current.deck.json');
+        await syncReportJsonFile('templates.json');
+        await syncReportJsonFile('panel-guides.json');
+
+        const syncMergedReportFile = async <T extends { updatedAt: string }>(
+          fileName: string,
+          lsKey: string,
+          parseFn: (raw: unknown) => T | null,
+          mergeFn: (local: T, remote: T) => T
+        ) => {
+          const remoteFile = reportFiles.find((f) => f.name === fileName);
+          let localObj: T | null = null;
+          let localText: string | null = null;
+          try {
+            localText = await invoke<string>('read_text_file', {
+              filePath: `${watchFolder}/_reports/${fileName}`,
+            });
+            localObj = parseFn(JSON.parse(localText));
+          } catch {
+            // Try localStorage fallback
+            try {
+              const lsRaw = localStorage.getItem(lsKey);
+              if (lsRaw) {
+                localObj = parseFn(JSON.parse(lsRaw));
+                localText = lsRaw;
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          let remoteObj: T | null = null;
+          let remoteText: string | null = null;
+          if (remoteFile) {
+            const remoteBytes = await downloadFileBytes(token, remoteFile.id, batchSignal);
+            remoteText = new TextDecoder().decode(remoteBytes);
+            remoteObj = parseFn(JSON.parse(remoteText));
+          }
+
+          if (localObj && remoteObj) {
+            const merged = mergeFn(localObj, remoteObj);
+            const mergedText = JSON.stringify(merged, null, 2);
+            if (mergedText !== localText) {
+              await invoke('write_session_text_file', {
+                rootPath: watchFolder,
+                folderName: '_reports',
+                fileName,
+                content: mergedText,
+              });
+              try {
+                localStorage.setItem(lsKey, mergedText);
+              } catch {
+                // ignore
+              }
+              pulled++;
+            }
+            if (mergedText !== remoteText) {
+              await uploadMultipart(
+                token,
+                {
+                  name: fileName,
+                  mimeType: 'application/json',
+                  bytes: new TextEncoder().encode(mergedText),
+                  folderId: reportsFolderId,
+                  existingFileId: remoteFile?.id,
+                },
+                batchSignal
+              );
+              pushed++;
+            }
+          } else if (remoteObj && remoteText) {
+            await invoke('write_session_text_file', {
+              rootPath: watchFolder,
+              folderName: '_reports',
+              fileName,
+              content: remoteText,
+            });
+            try {
+              localStorage.setItem(lsKey, remoteText);
+            } catch {
+              // ignore
+            }
+            pulled++;
+          } else if (localObj && localText) {
+            await uploadMultipart(
+              token,
+              {
+                name: fileName,
+                mimeType: 'application/json',
+                bytes: new TextEncoder().encode(localText),
+                folderId: reportsFolderId,
+                existingFileId: remoteFile?.id,
+              },
+              batchSignal
+            );
+            pushed++;
+          }
+        };
+
+        await syncMergedReportFile(
+          'topic-notebooks.json',
+          'notesync_topic_notebooks_v1',
+          (raw) => {
+            const res = TopicNotebooksStoreSchema.safeParse(raw);
+            return res.success ? res.data : null;
+          },
+          mergeTopicNotebooksStores
+        );
+        await syncMergedReportFile(
+          'deep-analyses.json',
+          'notesync_deep_analyses_v1',
+          (raw) => {
+            const res = DeepAnalysesStoreSchema.safeParse(raw);
+            return res.success ? res.data : null;
+          },
+          mergeDeepAnalysesStores
+        );
+      } catch (err) {
+        if (err instanceof SyncCancelledError || err instanceof AuthRequiredError) throw err;
+        // Non-fatal if _reports sync fails
+      }
+
+      return { pulled, pushed, durationMs: Date.now() - startedAt };
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
     }
-  } catch {
-    // Non-fatal if deck sync fails
+  };
+
+  try {
+    return await runWithRoot(false);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Drive API 404')) {
+      clearCachedDesktopRootFolder();
+      return await runWithRoot(true);
+    }
+    throw err;
   }
-
-  return { pulled, pushed };
 }
 
 export async function exportReportToGoogleDocs(
@@ -606,12 +1505,14 @@ export async function exportReportToGoogleDocs(
   });
 
   const res = await driveFetch(
-    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,webViewLink`,
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`,
     token,
     {
       method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body,
-    }
+    },
+    DRIVE_UPLOAD_TIMEOUT_MS
   );
   const data = (await res.json()) as { id: string; webViewLink?: string };
   const webViewLink = data.webViewLink || `https://docs.google.com/document/d/${data.id}/edit`;
@@ -619,6 +1520,110 @@ export async function exportReportToGoogleDocs(
     await invoke('open_external_url', { url: webViewLink });
   }
   return { id: data.id, webViewLink };
+}
+
+async function upsertGoogleWorkspaceImportFile(opts: {
+  existingFileId?: string;
+  title: string;
+  sourceMimeType: string;
+  targetWorkspaceMimeType: string;
+  fallbackUrlPrefix: string;
+  content: string;
+  openInExternalBrowser?: boolean;
+}): Promise<{ id: string; webViewLink: string }> {
+  const token = await authorizeDesktopDrive();
+  const noteSyncRootId = await resolveDesktopSyncRootFolder(token);
+  const notebookFolderId = await ensureFolder(token, '_NotebookLM', noteSyncRootId);
+  const cleanTitle = opts.title.trim() || 'NoteSync Living Document';
+
+  const doRequest = async (existingFileId?: string): Promise<{ id: string; webViewLink: string }> => {
+    const boundary = `-------notesync_living_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const meta: Record<string, unknown> = existingFileId
+      ? { name: cleanTitle }
+      : {
+          name: cleanTitle,
+          mimeType: opts.targetWorkspaceMimeType,
+          parents: [notebookFolderId],
+        };
+
+    const preamble =
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${opts.sourceMimeType}\r\n\r\n`;
+    const epilogue = `\r\n--${boundary}--`;
+    const body = new Blob([preamble, opts.content, epilogue], {
+      type: `multipart/related; boundary=${boundary}`,
+    });
+
+    const url = existingFileId
+      ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingFileId)}?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`
+      : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`;
+
+    const res = await driveFetch(
+      url,
+      token,
+      {
+        method: existingFileId ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+        body,
+      },
+      DRIVE_UPLOAD_TIMEOUT_MS
+    );
+    const data = (await res.json()) as { id: string; webViewLink?: string };
+    return {
+      id: data.id,
+      webViewLink: data.webViewLink || `${opts.fallbackUrlPrefix}${data.id}/edit`,
+    };
+  };
+
+  let result: { id: string; webViewLink: string };
+  try {
+    result = await doRequest(opts.existingFileId);
+  } catch (err) {
+    if (opts.existingFileId && err instanceof Error && err.message.includes('Drive API 404')) {
+      result = await doRequest(undefined);
+    } else {
+      throw err;
+    }
+  }
+
+  if (opts.openInExternalBrowser) {
+    await invoke('open_external_url', { url: result.webViewLink });
+  }
+  return result;
+}
+
+export async function upsertLivingGoogleDoc(opts: {
+  existingFileId?: string;
+  title: string;
+  htmlContent: string;
+  openInExternalBrowser?: boolean;
+}): Promise<{ id: string; webViewLink: string }> {
+  return upsertGoogleWorkspaceImportFile({
+    existingFileId: opts.existingFileId,
+    title: opts.title,
+    sourceMimeType: 'text/html; charset=UTF-8',
+    targetWorkspaceMimeType: 'application/vnd.google-apps.document',
+    fallbackUrlPrefix: 'https://docs.google.com/document/d/',
+    content: opts.htmlContent,
+    openInExternalBrowser: opts.openInExternalBrowser,
+  });
+}
+
+export async function upsertLivingGoogleSheet(opts: {
+  existingFileId?: string;
+  title: string;
+  csvContent: string;
+  openInExternalBrowser?: boolean;
+}): Promise<{ id: string; webViewLink: string }> {
+  return upsertGoogleWorkspaceImportFile({
+    existingFileId: opts.existingFileId,
+    title: opts.title,
+    sourceMimeType: 'text/csv; charset=UTF-8',
+    targetWorkspaceMimeType: 'application/vnd.google-apps.spreadsheet',
+    fallbackUrlPrefix: 'https://docs.google.com/spreadsheets/d/',
+    content: opts.csvContent,
+    openInExternalBrowser: opts.openInExternalBrowser,
+  });
 }
 
 export async function exportPptxToGoogleSlides(
@@ -648,12 +1653,14 @@ export async function exportPptxToGoogleSlides(
   });
 
   const res = await driveFetch(
-    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,webViewLink`,
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`,
     token,
     {
       method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body,
-    }
+    },
+    DRIVE_UPLOAD_TIMEOUT_MS
   );
   const data = (await res.json()) as { id: string; webViewLink?: string };
   const webViewLink =

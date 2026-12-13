@@ -26,6 +26,7 @@ export interface ResolvedEntry {
   content?: string | null;
   title?: string | null;
   rows?: string[][] | null;
+  formulas?: Record<string, string> | null;
   sync_status?: string | null;
   author?: string | null;
   updated_at?: string | null;

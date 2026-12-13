@@ -1,23 +1,33 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Check, FileSpreadsheet, Link2, Plus, Table as TableIcon, Trash2, Upload, X } from 'lucide-react';
-import { AutoGrowCell } from './AutoGrowCell';
-import { fetchGoogleSheetRows } from '../utils/googleSheetImport';
+import {
+  Check,
+  FileSpreadsheet,
+  Link2,
+  Plus,
+  Sigma,
+  Table as TableIcon,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { fetchGoogleSheetTable } from '../utils/googleSheetImport';
+import {
+  appendTotalColumn,
+  appendTotalRow,
+  cellKey,
+  colIndexToLabel,
+  commitTableCell,
+  extractTableFromWorksheet,
+  FormulaMap,
+  normalizeTableRows,
+  recalculateTable,
+  shiftFormulasOnDeleteCol,
+  shiftFormulasOnDeleteRow,
+} from '../utils/formulaTable';
 
 export function normalizeRows(raw: string[][]): string[][] {
-  if (raw.length === 0) {
-    return [
-      ['Parameter', 'Standard', 'Actual'],
-      ['', '', ''],
-      ['', '', ''],
-    ];
-  }
-  const maxCols = Math.max(1, ...raw.map((r) => r.length));
-  return raw.map((r) => {
-    const row = [...r];
-    while (row.length < maxCols) row.push('');
-    return row.map((cell) => String(cell ?? ''));
-  });
+  return normalizeTableRows(raw);
 }
 
 export function parsePastedExcelText(text: string): string[][] {
@@ -31,9 +41,90 @@ export function parsePastedExcelText(text: string): string[][] {
   return normalizeRows(parsed);
 }
 
+interface ModalGridCellProps {
+  displayValue: string;
+  formula?: string;
+  isHeader: boolean;
+  onCommit: (rawInput: string) => void;
+}
+
+const ModalGridCell: React.FC<ModalGridCellProps> = ({
+  displayValue,
+  formula,
+  isHeader,
+  onCommit,
+}) => {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  const cancelRef = useRef(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(displayValue);
+
+  const shownText = editing ? draft : displayValue;
+  const isError =
+    displayValue === '#ERR!' ||
+    displayValue === '#DIV/0!' ||
+    displayValue === '#CYCLE!' ||
+    displayValue === '#REF!';
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [shownText]);
+
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      value={shownText}
+      title={formula ? `${formula} → ${displayValue}` : undefined}
+      onFocus={() => {
+        cancelRef.current = false;
+        setDraft(formula ?? displayValue);
+        setEditing(true);
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelRef.current = true;
+          setDraft(formula ?? displayValue);
+          setEditing(false);
+          e.currentTarget.blur();
+        }
+      }}
+      onBlur={() => {
+        if (cancelRef.current) {
+          cancelRef.current = false;
+          setEditing(false);
+          return;
+        }
+        const initial = formula ?? displayValue;
+        setEditing(false);
+        if (draft !== initial) {
+          onCommit(draft);
+        }
+      }}
+      className={`block w-full min-w-[96px] resize-none overflow-hidden whitespace-pre-wrap break-words bg-transparent px-2 py-1 text-xs leading-snug focus:bg-blue-50/60 focus:outline-none ${
+        isHeader ? 'font-bold text-slate-900' : ''
+      } ${
+        !editing && isError
+          ? 'bg-rose-50/70 font-semibold text-rose-600'
+          : !editing && formula
+          ? 'bg-emerald-50/50 font-semibold text-emerald-900'
+          : 'text-slate-800'
+      }`}
+    />
+  );
+};
+
 interface TableImportModalProps {
   onCancel: () => void;
-  onSave: (title: string, rows: string[][]) => Promise<void> | void;
+  onSave: (title: string, rows: string[][], formulas?: FormulaMap) => Promise<void> | void;
 }
 
 export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, onSave }) => {
@@ -45,6 +136,10 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
       ['Pressure (bar)', '1.8', ''],
     ])
   );
+  const [formulas, setFormulas] = useState<FormulaMap>({});
+  const [workbook, setWorkbook] = useState<XLSX.WorkBook | null>(null);
+  const [sheetNames, setSheetNames] = useState<string[]>([]);
+  const [selectedSheet, setSelectedSheet] = useState<string>('');
   const [pasteBox, setPasteBox] = useState('');
   const [sheetUrl, setSheetUrl] = useState('');
   const [loadingSheet, setLoadingSheet] = useState(false);
@@ -55,7 +150,7 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
   const dragRef = useRef<{ colIdx: number; startX: number; startWidth: number } | null>(null);
 
   useEffect(() => {
-    const colCount = Math.max(1, ...(rows.map((r) => r.length)));
+    const colCount = Math.max(1, ...rows.map((r) => r.length));
     setColWidths((prev) => {
       if (prev.length === colCount) return prev;
       return Array.from({ length: colCount }, (_, i) => {
@@ -86,13 +181,36 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
     };
   }, []);
 
+  const applyWorkbookSheet = (wb: XLSX.WorkBook, sheetName: string) => {
+    const sheet = wb.Sheets[sheetName];
+    if (!sheet) return;
+    const extracted = extractTableFromWorksheet(sheet);
+    setRows(extracted.rows);
+    setFormulas(extracted.formulas);
+    setSelectedSheet(sheetName);
+  };
+
   const handleImportGoogleSheet = async () => {
     if (!sheetUrl.trim() || loadingSheet) return;
     setLoadingSheet(true);
     setSheetError(null);
     try {
-      const parsed = await fetchGoogleSheetRows(sheetUrl);
-      setRows(normalizeRows(parsed));
+      const imported = await fetchGoogleSheetTable(sheetUrl);
+      const calc = recalculateTable(imported.rows, imported.formulas);
+      setRows(calc.rows);
+      setFormulas(calc.formulas);
+      if (imported.workbook && imported.sheetNames && imported.sheetNames.length > 0) {
+        setWorkbook(imported.workbook);
+        setSheetNames(imported.sheetNames);
+        setSelectedSheet(imported.sheetNames[0]);
+      } else {
+        setWorkbook(null);
+        setSheetNames([]);
+        setSelectedSheet('');
+      }
+      if (imported.title && title === 'Standard Table') {
+        setTitle(imported.title);
+      }
     } catch (err) {
       setSheetError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -108,14 +226,11 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
       const wb = XLSX.read(buf, { type: 'array' });
       const firstSheet = wb.SheetNames[0];
       if (!firstSheet) return;
-      const sheet = wb.Sheets[firstSheet];
-      const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-      const stringRows = aoa.map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? '')) : []));
-      if (stringRows.length > 0) {
-        setRows(normalizeRows(stringRows));
-        if (title === 'Standard Table') {
-          setTitle(file.name.replace(/\.(xlsx|xls|csv)$/i, ''));
-        }
+      setWorkbook(wb);
+      setSheetNames(wb.SheetNames);
+      applyWorkbookSheet(wb, firstSheet);
+      if (title === 'Standard Table') {
+        setTitle(file.name.replace(/\.(xlsx|xls|csv)$/i, ''));
       }
     } finally {
       e.target.value = '';
@@ -126,14 +241,19 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
     setPasteBox(text);
     const parsed = parsePastedExcelText(text);
     if (parsed.length > 0) {
-      setRows(parsed);
+      const calc = recalculateTable(parsed, {});
+      setRows(calc.rows);
+      setFormulas(calc.formulas);
+      setWorkbook(null);
+      setSheetNames([]);
+      setSelectedSheet('');
     }
   };
 
-  const updateCell = (rIdx: number, cIdx: number, val: string) => {
-    setRows((prev) =>
-      prev.map((row, ri) => (ri === rIdx ? row.map((c, ci) => (ci === cIdx ? val : c)) : row))
-    );
+  const updateCell = (rIdx: number, cIdx: number, rawInput: string) => {
+    const next = commitTableCell(rows, formulas, rIdx, cIdx, rawInput);
+    setRows(next.rows);
+    setFormulas(next.formulas);
   };
 
   const addRow = () => {
@@ -147,12 +267,20 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
 
   const removeRow = (rIdx: number) => {
     if (rows.length <= 1) return;
-    setRows((prev) => prev.filter((_, i) => i !== rIdx));
+    const nextRows = rows.filter((_, i) => i !== rIdx);
+    const shifted = shiftFormulasOnDeleteRow(formulas, rIdx);
+    const calc = recalculateTable(nextRows, shifted);
+    setRows(calc.rows);
+    setFormulas(calc.formulas);
   };
 
   const removeCol = (cIdx: number) => {
     if ((rows[0]?.length || 0) <= 1) return;
-    setRows((prev) => prev.map((r) => r.filter((_, i) => i !== cIdx)));
+    const nextRows = rows.map((r) => r.filter((_, i) => i !== cIdx));
+    const shifted = shiftFormulasOnDeleteCol(formulas, cIdx);
+    const calc = recalculateTable(nextRows, shifted);
+    setRows(calc.rows);
+    setFormulas(calc.formulas);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -160,11 +288,18 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
     if (saving) return;
     setSaving(true);
     try {
-      await onSave(title, rows);
+      const calc = recalculateTable(rows, formulas);
+      await onSave(
+        title,
+        calc.rows,
+        Object.keys(calc.formulas).length > 0 ? calc.formulas : undefined
+      );
     } finally {
       setSaving(false);
     }
   };
+
+  const formulaCount = Object.keys(formulas).length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-6 backdrop-blur-xs">
@@ -175,7 +310,12 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
         <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-3">
           <div className="flex items-center gap-2">
             <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-            <h3 className="text-sm font-bold">Add Excel / Standard Table</h3>
+            <h3 className="text-sm font-bold">Add Excel / Formula Table</h3>
+            {formulaCount > 0 && (
+              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                {formulaCount} fx
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -193,8 +333,22 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Table title..."
-              className="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-amber-500 focus:outline-none"
+              className="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-900 focus:border-amber-500 focus:outline-none"
             />
+            {workbook && sheetNames.length > 1 && (
+              <select
+                value={selectedSheet}
+                onChange={(e) => applyWorkbookSheet(workbook, e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-emerald-500 focus:outline-none"
+                title="Chọn tab (sheet)"
+              >
+                {sheetNames.map((name) => (
+                  <option key={name} value={name}>
+                    Sheet: {name}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               ref={fileRef}
               type="file"
@@ -224,6 +378,30 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
             >
               <Plus className="h-3.5 w-3.5" /> Col
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = appendTotalColumn(rows, formulas, 'SUM');
+                setRows(next.rows);
+                setFormulas(next.formulas);
+              }}
+              title="Thêm cột Tổng (SUM)"
+              className="flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+            >
+              <Sigma className="h-3.5 w-3.5" /> Col
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = appendTotalRow(rows, formulas, 'SUM');
+                setRows(next.rows);
+                setFormulas(next.formulas);
+              }}
+              title="Thêm dòng Tổng (SUM)"
+              className="flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+            >
+              <Sigma className="h-3.5 w-3.5" /> Row
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -242,7 +420,7 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
                     void handleImportGoogleSheet();
                   }
                 }}
-                placeholder="Paste Google Sheets link (Anyone with the link)..."
+                placeholder="Paste Google Sheets link (hỗ trợ cả Sheet riêng tư nếu đã đăng nhập Drive)..."
                 className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
               />
             </div>
@@ -270,20 +448,20 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
         <div className="min-h-0 flex-1 overflow-auto p-4">
           <table
             style={{
-              width: `${32 + colWidths.reduce((s, w) => s + w, 0)}px`,
+              width: `${34 + colWidths.reduce((s, w) => s + w, 0)}px`,
               tableLayout: 'fixed',
             }}
             className="border-collapse text-xs"
           >
             <colgroup>
-              <col style={{ width: '32px' }} />
+              <col style={{ width: '34px' }} />
               {colWidths.map((w, idx) => (
                 <col key={idx} style={{ width: `${w}px` }} />
               ))}
             </colgroup>
             <thead>
               <tr>
-                <th className="w-8 border border-slate-200 bg-slate-100 p-1 text-center text-[10px] text-slate-400">
+                <th className="w-8 border border-slate-200 bg-slate-100 p-1 text-center font-mono text-[10px] text-slate-400">
                   #
                 </th>
                 {(rows[0] || []).map((_, cIdx) => (
@@ -291,10 +469,10 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
                     <button
                       type="button"
                       onClick={() => removeCol(cIdx)}
-                      className="inline-flex items-center gap-0.5 text-[10px] text-slate-400 hover:text-rose-600"
+                      className="inline-flex items-center gap-0.5 font-mono text-[10px] font-bold text-slate-500 hover:text-rose-600"
                       title="Remove column"
                     >
-                      C{cIdx + 1} <Trash2 className="h-2.5 w-2.5" />
+                      {colIndexToLabel(cIdx)} <Trash2 className="h-2.5 w-2.5" />
                     </button>
                     <div
                       onMouseDown={(e) => {
@@ -316,21 +494,23 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
             <tbody>
               {rows.map((row, rIdx) => (
                 <tr key={rIdx} className={rIdx === 0 ? 'bg-amber-50/70 font-bold' : 'bg-white'}>
-                  <td className="border border-slate-200 bg-slate-50 p-1 text-center">
+                  <td className="border border-slate-200 bg-slate-50 p-1 text-center font-mono">
                     <button
                       type="button"
                       onClick={() => removeRow(rIdx)}
-                      className="text-[10px] text-slate-400 hover:text-rose-600"
+                      className="text-[10px] text-slate-500 hover:text-rose-600"
                       title="Remove row"
                     >
-                      {rIdx === 0 ? 'H' : rIdx}
+                      {rIdx + 1}
                     </button>
                   </td>
                   {row.map((cell, cIdx) => (
-                    <td key={cIdx} className="min-w-[100px] max-w-[260px] border border-slate-300 p-0 align-top">
-                      <AutoGrowCell
-                        value={cell}
-                        onChange={(val) => updateCell(rIdx, cIdx, val)}
+                    <td key={cIdx} className="min-w-[96px] max-w-[260px] border border-slate-300 p-0 align-top">
+                      <ModalGridCell
+                        displayValue={cell}
+                        formula={formulas[cellKey(rIdx, cIdx)]}
+                        isHeader={rIdx === 0}
+                        onCommit={(val) => updateCell(rIdx, cIdx, val)}
                       />
                     </td>
                   ))}
@@ -343,7 +523,7 @@ export const TableImportModal: React.FC<TableImportModalProps> = ({ onCancel, on
         <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-4 py-3">
           <span className="flex items-center gap-1.5 text-xs text-slate-500">
             <TableIcon className="h-3.5 w-3.5" />
-            Row 1 is treated as the Table Header. You can edit any cell anytime.
+            Hỗ trợ công thức trực tiếp: =SUM(D3:L3), =AVERAGE(...), =IF(...), +, -, *, /
           </span>
           <div className="flex gap-2">
             <button

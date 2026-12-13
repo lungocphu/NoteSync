@@ -1,5 +1,35 @@
 @import "tailwindcss";
 
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: #f8fafc;
+    color: #0f172a;
+    font-family: 'Inter', 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.65);
+}
+
 /* TipTap Editor Styling */
 .tiptap {
   outline: none;
@@ -132,7 +162,11 @@
 
 @media print {
   @page {
-    margin: 16mm;
+    margin: 12mm;
+  }
+  @page a4landscape {
+    size: A4 landscape;
+    margin: 10mm;
   }
   html,
   body,
@@ -140,14 +174,56 @@
     height: auto !important;
     overflow: visible !important;
     background: #ffffff !important;
+    font-family: 'Inter', 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   }
-  aside,
-  section,
-  .cursor-col-resize {
+  .no-print-shell {
     display: none !important;
   }
-  .tiptap {
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+  .print-a4-landscape {
+    page: a4landscape;
+    width: 100% !important;
+    background: #ffffff !important;
   }
+  .a4-sheet-page {
+    width: 100% !important;
+    min-height: 185mm !important;
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    break-after: page;
+    page-break-after: always;
+  }
+  .a4-sheet-page:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+}
+
+.font-report {
+  font-family: 'Inter', 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Light-First Cropper.js overrides */
+.cropper-modal {
+  background-color: rgba(248, 250, 252, 0.58) !important;
+  opacity: 1 !important;
+}
+.cropper-view-box {
+  outline: 2px solid #2563eb !important;
+  outline-color: #2563eb !important;
+}
+.cropper-point {
+  background-color: #2563eb !important;
+}
+.cropper-line {
+  background-color: #2563eb !important;
 }

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Film, Link2, Upload, Video, X } from 'lucide-react';
+import { EmbeddedVideoPlayer } from './EmbeddedVideoPlayer';
 import { VoiceInputButton } from './VoiceInputButton';
 
 interface VideoNoteModalProps {
@@ -138,7 +139,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
             }`}
           >
             <Link2 className="h-3.5 w-3.5" />
-            Photos / Link
+            Drive / Photos
           </button>
         </div>
 
@@ -160,18 +161,23 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({ onClose, onSave 
             </label>
           </div>
         ) : (
-          <label className="block">
-            <span className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-              Google Photos / Video Link
-            </span>
-            <input
-              type="url"
-              value={videoUrl}
-              onChange={(e) => setVideoUrl(e.target.value)}
-              placeholder="https://photos.app.goo.gl/... or https://.../video.mp4"
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </label>
+          <div className="space-y-2">
+            <label className="block">
+              <span className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Google Drive / Google Photos / Video Link
+              </span>
+              <input
+                type="url"
+                value={videoUrl}
+                onChange={(e) => setVideoUrl(e.target.value)}
+                placeholder="https://drive.google.com/file/d/... hoặc https://photos.app.goo.gl/..."
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+            {videoUrl.trim().startsWith('http') && !captionFocused && (
+              <EmbeddedVideoPlayer url={videoUrl.trim()} compact />
+            )}
+          </div>
         )}
 
         <div>

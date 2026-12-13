@@ -1,5 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -8,6 +13,7 @@ import {
   FolderOpen,
   FolderPlus,
   Lock,
+  LogOut,
   PanelLeftClose,
   Pin,
   Plus,
@@ -19,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { SyncStatusPill } from './SyncStatusPill';
 import {
   createDesktopTeamFolder,
   type DriveTeamMember,
@@ -32,12 +39,27 @@ import {
   setDesktopAuthorName,
   setDesktopTeamFolderSetting,
   type SharedTeamFolder,
-  syncDesktopWithGoogleDrive,
 } from '../services/driveSyncDesktop';
 
 interface SessionsSidebarProps {
   width: number;
   onHide?: () => void;
+}
+
+type NoteSortMode = 'date_desc' | 'date_asc' | 'updated_desc' | 'custom';
+
+const NOTE_SORT_MODE_KEY = 'notesync_note_sort_mode';
+const NOTE_CUSTOM_ORDER_KEY = 'notesync_custom_note_order';
+
+function loadCustomNoteOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(NOTE_CUSTOM_ORDER_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide }) => {
@@ -50,6 +72,21 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     selectedTag,
     selectedSessionPath,
     lastUpdatedAt,
+    isDriveSyncing,
+    dirtySessionIds,
+    autoSyncEnabled,
+    connectivityState,
+    syncPhase,
+    syncProgress,
+    syncError,
+    lastSyncedAt,
+    desktopAccountEmail,
+    isGoogleLinked,
+    setAutoSyncEnabled,
+    triggerDesktopSync,
+    cancelDesktopSync,
+    disconnectDesktopGoogle,
+    clearSyncError,
     addCategory,
     removeCategory,
     setSearchQuery,
@@ -63,8 +100,6 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     deleteNoteSession,
   } = useAppStore();
 
-  const [driveSyncing, setDriveSyncing] = useState(false);
-  const [driveStatus, setDriveStatus] = useState<string | null>(null);
   const [showTeamConfig, setShowTeamConfig] = useState(false);
   const [authorInput, setAuthorInput] = useState(() => getDesktopAuthorName());
   const [teamFolderInput, setTeamFolderInput] = useState(() => getDesktopTeamFolderSetting());
@@ -88,23 +123,29 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   const [newCategoryInput, setNewCategoryInput] = useState('');
   const [draggedNotePath, setDraggedNotePath] = useState<string | null>(null);
   const [dragOverCat, setDragOverCat] = useState<string | null>(null);
+  const [dragOverNoteId, setDragOverNoteId] = useState<string | null>(null);
+  const [dragOverNotePos, setDragOverNotePos] = useState<'before' | 'after'>('before');
+  const [sortMode, setSortMode] = useState<NoteSortMode>(() => {
+    const saved = localStorage.getItem(NOTE_SORT_MODE_KEY);
+    return saved === 'date_asc' || saved === 'updated_desc' || saved === 'custom'
+      ? saved
+      : 'date_desc';
+  });
+  const [customNoteOrder, setCustomNoteOrder] = useState<string[]>(() => loadCustomNoteOrder());
 
-  const handleDriveSync = async () => {
-    if (!watchFolder || driveSyncing) return;
-    setDriveSyncing(true);
-    setDriveStatus('Syncing...');
-    try {
-      const res = await syncDesktopWithGoogleDrive(watchFolder, sessions, (msg) =>
-        setDriveStatus(msg)
-      );
-      await refreshSessions();
-      setDriveStatus(`Synced (${res.pulled}↓ / ${res.pushed}↑)`);
-      setTimeout(() => setDriveStatus(null), 4000);
-    } catch (err) {
-      setDriveStatus(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDriveSyncing(false);
-    }
+  const updateSortMode = (mode: NoteSortMode) => {
+    setSortMode(mode);
+    localStorage.setItem(NOTE_SORT_MODE_KEY, mode);
+  };
+
+  const saveCustomNoteOrder = (order: string[]) => {
+    setCustomNoteOrder(order);
+    localStorage.setItem(NOTE_CUSTOM_ORDER_KEY, JSON.stringify(order));
+  };
+
+  const handleDriveSync = () => {
+    if (!watchFolder || isDriveSyncing) return;
+    void triggerDesktopSync({ interactive: true, skipPull: false });
   };
 
   const allTags = useMemo(() => {
@@ -136,10 +177,72 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     const path = e.dataTransfer.getData('text/plain') || draggedNotePath;
     setDraggedNotePath(null);
     setDragOverCat(null);
+    setDragOverNoteId(null);
     if (!path) return;
     const target = sessions.find((s) => s.session_path === path);
     if (!target) return;
     await updateNoteMeta(target.session_path, target.title, target.tags, target.pinned, targetCat);
+  };
+
+  const handleDropOnNote = async (
+    e: React.DragEvent,
+    targetSession: (typeof sessions)[number],
+    pos: 'before' | 'after'
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const path = e.dataTransfer.getData('text/plain') || draggedNotePath;
+    setDraggedNotePath(null);
+    setDragOverCat(null);
+    setDragOverNoteId(null);
+    if (!path) return;
+    const dragged = sessions.find((s) => s.session_path === path);
+    if (!dragged || dragged.session_id === targetSession.session_id) return;
+
+    const targetTopic = targetSession.topic?.trim() || null;
+    const draggedTopic = dragged.topic?.trim() || null;
+    if (draggedTopic !== targetTopic) {
+      await updateNoteMeta(
+        dragged.session_path,
+        dragged.title,
+        dragged.tags,
+        dragged.pinned,
+        targetTopic
+      );
+    }
+
+    const currentVisibleIds = grouped.flatMap((g) => g.items.map((x) => x.session_id));
+    const seed = Array.from(new Set([...customNoteOrder, ...currentVisibleIds, ...sessions.map((s) => s.session_id)]));
+    const filteredSeed = seed.filter((id) => id !== dragged.session_id);
+    const targetIdx = filteredSeed.indexOf(targetSession.session_id);
+    if (targetIdx >= 0) {
+      const insertIdx = pos === 'after' ? targetIdx + 1 : targetIdx;
+      filteredSeed.splice(insertIdx, 0, dragged.session_id);
+    } else {
+      filteredSeed.unshift(dragged.session_id);
+    }
+    saveCustomNoteOrder(filteredSeed);
+    updateSortMode('custom');
+  };
+
+  const handleNudgeCustomNote = (
+    groupItems: (typeof sessions)[number][],
+    sessionId: string,
+    delta: -1 | 1
+  ) => {
+    const idx = groupItems.findIndex((x) => x.session_id === sessionId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= groupItems.length) return;
+    const targetId = groupItems[nextIdx].session_id;
+    const currentVisibleIds = grouped.flatMap((g) => g.items.map((x) => x.session_id));
+    const seed = Array.from(new Set([...customNoteOrder, ...currentVisibleIds, ...sessions.map((s) => s.session_id)]));
+    const nextOrder = seed.filter((id) => id !== sessionId);
+    const tIdx = nextOrder.indexOf(targetId);
+    if (tIdx >= 0) {
+      nextOrder.splice(delta > 0 ? tIdx + 1 : tIdx, 0, sessionId);
+      saveCustomNoteOrder(nextOrder);
+      updateSortMode('custom');
+    }
   };
 
   const filtered = sessions.filter((s) => {
@@ -166,6 +269,38 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   });
 
   const grouped = useMemo(() => {
+    const orderIndex = new Map<string, number>();
+    customNoteOrder.forEach((id, idx) => orderIndex.set(id, idx));
+
+    const sortList = (items: typeof filtered) =>
+      [...items].sort((a, b) => {
+        if (sortMode === 'custom') {
+          const ia = orderIndex.get(a.session_id);
+          const ib = orderIndex.get(b.session_id);
+          if (ia !== undefined && ib !== undefined) return ia - ib;
+          if (ia !== undefined) return 1;
+          if (ib !== undefined) return -1;
+          return b.created_at.localeCompare(a.created_at);
+        }
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (sortMode === 'date_asc') {
+          return (
+            a.created_at.localeCompare(b.created_at) ||
+            a.updated_at.localeCompare(b.updated_at)
+          );
+        }
+        if (sortMode === 'updated_desc') {
+          return (
+            b.updated_at.localeCompare(a.updated_at) ||
+            b.created_at.localeCompare(a.created_at)
+          );
+        }
+        return (
+          b.created_at.localeCompare(a.created_at) ||
+          b.updated_at.localeCompare(a.updated_at)
+        );
+      });
+
     const map = new Map<string, typeof filtered>();
     const uncategorized: typeof filtered = [];
     for (const s of filtered) {
@@ -180,16 +315,16 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     }
     const result = Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([topic, items]) => ({ key: topic, label: topic, items }));
+      .map(([topic, items]) => ({ key: topic, label: topic, items: sortList(items) }));
     if (uncategorized.length > 0) {
       result.push({
         key: '__uncategorized__',
         label: 'Uncategorized',
-        items: uncategorized,
+        items: sortList(uncategorized),
       });
     }
     return result;
-  }, [filtered]);
+  }, [filtered, sortMode, customNoteOrder]);
 
   const handleNewNote = () => {
     const num = sessions.length + 1;
@@ -223,20 +358,25 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   return (
     <aside
       style={{ width }}
-      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 text-slate-800"
+      className="flex shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-slate-50 text-slate-800"
     >
       {/* Watch Folder & New Note Header */}
       <div className="border-b border-slate-200 bg-white p-3">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Notebooks
-          </span>
+        <div className="mb-2.5 flex items-center justify-between">
+          <div className="flex items-center gap-1.5">
+            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-amber-100 text-amber-600">
+              <BookOpen className="h-3.5 w-3.5" />
+            </span>
+            <span className="text-xs font-extrabold tracking-tight text-slate-900">
+              NoteSync
+            </span>
+          </div>
           <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={handleNewNote}
               disabled={!watchFolder}
-              className="flex items-center gap-1 rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-white shadow-2xs hover:bg-amber-600 disabled:opacity-40"
+              className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 shadow-2xs transition hover:bg-amber-400 active:scale-95 disabled:opacity-40"
               title="Create new note"
             >
               <Plus className="h-3 w-3" />
@@ -246,7 +386,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               type="button"
               onClick={() => refreshSessions()}
               disabled={!watchFolder}
-              className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
+              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
               title="Refresh notes"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -255,7 +395,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               <button
                 type="button"
                 onClick={onHide}
-                className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
                 title="Hide Notebooks sidebar"
               >
                 <PanelLeftClose className="h-3.5 w-3.5" />
@@ -267,7 +407,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
         <button
           type="button"
           onClick={() => pickWatchFolder()}
-          className="flex w-full items-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:border-amber-500 hover:bg-white"
+          className="flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 transition hover:border-amber-500 hover:bg-white"
         >
           <FolderOpen className="h-4 w-4 shrink-0 text-amber-500" />
           <span className="truncate">
@@ -275,49 +415,86 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
           </span>
         </button>
 
-        <div className="mt-2 flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={handleDriveSync}
-            disabled={!watchFolder || driveSyncing}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-700 hover:bg-sky-100 disabled:opacity-40"
-            title="Sync 2-way with Google Drive"
-          >
-            <Cloud className={`h-3.5 w-3.5 ${driveSyncing ? 'animate-pulse' : ''}`} />
-            {driveSyncing ? 'Syncing...' : 'Sync Google Drive'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowTeamConfig(true)}
-            className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-            title="Author & Team Folder Settings"
-          >
-            <Users className="h-3.5 w-3.5 text-amber-500" />
-            Team
-          </button>
-        </div>
-
-        {driveStatus ? (
-          <div className="mt-1.5 truncate text-[10px] font-medium text-sky-600" title={driveStatus}>
-            {driveStatus}
-          </div>
-        ) : (
-          watchFolder && (
-            <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px] text-emerald-600">
-              <div className="flex items-center gap-1.5 truncate">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                <span>Local{lastUpdatedAt ? ` · ${lastUpdatedAt}` : ''}</span>
-              </div>
-              {teamFolderInput ? (
-                <span className="truncate rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">
-                  Team: {getDesktopTeamDisplayName() || 'Shared'}
-                </span>
+        {/* Unified Sync Control Card */}
+        <div className="mt-2 space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/80 p-2">
+          <div className="flex items-center justify-between gap-1.5">
+            <SyncStatusPill
+              connectivityState={connectivityState}
+              syncPhase={syncPhase}
+              isGoogleLinked={isGoogleLinked}
+              pendingCount={dirtySessionIds.length}
+              syncProgress={syncProgress}
+              lastSyncedAt={lastSyncedAt}
+              onSyncNow={handleDriveSync}
+              onCancelSync={cancelDesktopSync}
+              onReconnect={handleDriveSync}
+            />
+            <div className="flex shrink-0 items-center gap-1">
+              {isDriveSyncing ? (
+                <button
+                  type="button"
+                  onClick={cancelDesktopSync}
+                  className="rounded-lg bg-rose-500 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-600"
+                >
+                  Cancel
+                </button>
               ) : (
-                <span className="text-[9px] text-slate-400">Personal</span>
+                <button
+                  type="button"
+                  onClick={handleDriveSync}
+                  disabled={!watchFolder}
+                  className="rounded-lg bg-blue-600 px-2 py-1 text-[10px] font-bold text-white shadow-2xs transition hover:bg-blue-700 disabled:opacity-40"
+                  title="Sync 2-way with Google Drive"
+                >
+                  Sync
+                </button>
               )}
+              <button
+                type="button"
+                onClick={() => setShowTeamConfig(true)}
+                className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                title="Google Account, Author & Team Settings"
+              >
+                <Users className="h-3 w-3 text-amber-500" />
+                Team
+              </button>
             </div>
-          )
-        )}
+          </div>
+
+          <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500">
+            <span className="truncate">
+              {desktopAccountEmail
+                ? desktopAccountEmail
+                : watchFolder
+                  ? `Local${lastUpdatedAt ? ` · ${lastUpdatedAt}` : ''}`
+                  : 'No folder selected'}
+            </span>
+            {teamFolderInput ? (
+              <span className="shrink-0 truncate rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">
+                Team: {getDesktopTeamDisplayName() || 'Shared'}
+              </span>
+            ) : (
+              <span className="shrink-0 text-[9px] font-medium text-slate-400">
+                {autoSyncEnabled ? 'Auto-sync ON' : 'Manual'}
+              </span>
+            )}
+          </div>
+
+          {syncError && (
+            <div className="flex items-center justify-between gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[10px] text-rose-700">
+              <span className="min-w-0 flex-1 truncate" title={syncError}>
+                {syncError}
+              </span>
+              <button
+                type="button"
+                onClick={clearSyncError}
+                className="shrink-0 text-rose-400 hover:text-rose-600"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Collapsible Search & Filter */}
@@ -376,6 +553,24 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               </button>
             </div>
 
+            <div className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1">
+              <span className="flex shrink-0 items-center gap-1 text-[10px] font-semibold text-slate-500">
+                <ArrowUpDown className="h-3 w-3 text-amber-500" />
+                Sắp xếp:
+              </span>
+              <select
+                value={sortMode}
+                onChange={(e) => updateSortMode(e.target.value as NoteSortMode)}
+                aria-label="Sắp xếp note"
+                className="min-w-0 flex-1 bg-transparent text-right text-[11px] font-semibold text-slate-700 focus:outline-none"
+              >
+                <option value="date_desc">Ngày: Mới → Cũ</option>
+                <option value="date_asc">Ngày: Cũ → Mới</option>
+                <option value="updated_desc">Vừa chỉnh sửa</option>
+                <option value="custom">Tùy chỉnh (kéo thả)</option>
+              </select>
+            </div>
+
             {allTags.length > 0 && (
               <div className="flex flex-wrap gap-1 pt-0.5">
                 {allTags.map((tag) => (
@@ -411,7 +606,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
             ) : (
               <ChevronRight className="h-3 w-3" />
             )}
-            Categories ({categories.length})
+            Topics ({categories.length})
           </span>
         </button>
 
@@ -422,14 +617,14 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                 type="text"
                 value={newCategoryInput}
                 onChange={(e) => setNewCategoryInput(e.target.value)}
-                placeholder="New category..."
+                placeholder="New topic..."
                 className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={!newCategoryInput.trim()}
-                className="rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-white hover:bg-amber-600 disabled:opacity-40"
-                title="Add Category"
+                className="rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
+                title="Add Topic"
               >
                 <Plus className="h-3 w-3" />
               </button>
@@ -441,7 +636,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                 onClick={() => setSelectedTopic('all')}
                 className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
                   selectedTopic === 'all'
-                    ? 'bg-slate-800 text-white'
+                    ? 'bg-amber-500 font-bold text-slate-950'
                     : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
                 }`}
               >
@@ -586,9 +781,13 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                 </button>
 
                 {!isCollapsed &&
-                  group.items.map((s) => {
+                  group.items.map((s, sIdx) => {
                     const active = s.session_path === selectedSessionPath;
-                    const dateLabel = s.created_at.slice(0, 16).replace('T', ' ');
+                    const dateSource =
+                      sortMode === 'updated_desc' ? s.updated_at : s.created_at;
+                    const dateLabel = dateSource.slice(0, 16).replace('T', ' ');
+                    const isNoteDropTarget =
+                      dragOverNoteId === s.session_id && draggedNotePath !== s.session_path;
                     return (
                       <div
                         key={s.session_path}
@@ -598,33 +797,102 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                           e.dataTransfer.effectAllowed = 'move';
                           setDraggedNotePath(s.session_path);
                         }}
+                        onDragOver={(e) => {
+                          if (!draggedNotePath) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                          setDragOverCat(null);
+                          setDragOverNoteId(s.session_id);
+                          setDragOverNotePos(pos);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverNoteId === s.session_id) setDragOverNoteId(null);
+                        }}
+                        onDrop={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                          void handleDropOnNote(e, s, pos);
+                        }}
                         onDragEnd={() => {
                           setDraggedNotePath(null);
                           setDragOverCat(null);
+                          setDragOverNoteId(null);
                         }}
                         onClick={() => selectSession(s.session_path)}
                         className={`group cursor-grab rounded-xl px-2.5 py-2 text-left transition active:cursor-grabbing ${
                           active
                             ? 'bg-amber-50 text-amber-950 ring-1 ring-amber-400'
                             : 'text-slate-700 hover:bg-white'
-                        } ${draggedNotePath === s.session_path ? 'opacity-50' : ''}`}
+                        } ${draggedNotePath === s.session_path ? 'opacity-50' : ''} ${
+                          isNoteDropTarget && dragOverNotePos === 'before'
+                            ? 'border-t-2 border-t-amber-500'
+                            : isNoteDropTarget && dragOverNotePos === 'after'
+                            ? 'border-b-2 border-b-amber-500'
+                            : ''
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex min-w-0 items-center gap-1">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {isGoogleLinked && (
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  dirtySessionIds.includes(s.session_id)
+                                    ? 'bg-amber-500'
+                                    : 'bg-emerald-500'
+                                }`}
+                                title={
+                                  dirtySessionIds.includes(s.session_id)
+                                    ? 'Pending sync to Drive'
+                                    : 'Synced'
+                                }
+                              />
+                            )}
                             {s.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}
                             <span className="truncate text-xs font-bold">{s.title}</span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void deleteNoteSession(s.session_path);
-                            }}
-                            className="hidden rounded p-0.5 text-slate-400 hover:text-rose-500 group-hover:block"
-                            title="Delete note"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {sortMode === 'custom' && group.items.length > 1 && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={sIdx === 0}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleNudgeCustomNote(group.items, s.session_id, -1);
+                                  }}
+                                  className="hidden rounded p-0.5 text-slate-400 hover:text-amber-600 disabled:opacity-25 group-hover:block"
+                                  title="Đưa lên"
+                                >
+                                  <ArrowUp className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={sIdx === group.items.length - 1}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleNudgeCustomNote(group.items, s.session_id, 1);
+                                  }}
+                                  className="hidden rounded p-0.5 text-slate-400 hover:text-amber-600 disabled:opacity-25 group-hover:block"
+                                  title="Đưa xuống"
+                                >
+                                  <ArrowDown className="h-3 w-3" />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void deleteNoteSession(s.session_path);
+                              }}
+                              className="hidden rounded p-0.5 text-slate-400 hover:text-rose-500 group-hover:block"
+                              title="Delete note"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
                         </div>
 
                         {s.tags && s.tags.length > 0 && (
@@ -681,6 +949,68 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
             </div>
 
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+              {/* Google Drive Account & Auto-Sync Card */}
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`flex h-7 w-7 items-center justify-center rounded-lg ${
+                        isGoogleLinked && syncPhase !== 'reauth'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
+                      {isGoogleLinked && syncPhase !== 'reauth' ? (
+                        <CheckCircle2 className="h-4 w-4" />
+                      ) : (
+                        <Cloud className="h-4 w-4" />
+                      )}
+                    </span>
+                    <div>
+                      <div className="font-bold text-slate-800">Google Drive Account</div>
+                      <div className="text-[11px] text-slate-500">
+                        {syncPhase === 'reauth'
+                          ? `Session expired${desktopAccountEmail ? ` (${desktopAccountEmail})` : ''}`
+                          : isGoogleLinked
+                            ? desktopAccountEmail || 'Connected'
+                            : 'Not connected yet'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {isGoogleLinked && (
+                      <button
+                        type="button"
+                        onClick={disconnectDesktopGoogle}
+                        className="rounded-lg border border-rose-200 bg-white p-1.5 text-rose-600 hover:bg-rose-50"
+                        title="Disconnect Google account"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void triggerDesktopSync({ interactive: true, skipPull: false })}
+                      className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+                    >
+                      {isGoogleLinked ? 'Reconnect' : 'Sign In'}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between border-t border-slate-200 pt-2">
+                  <span className="font-semibold text-slate-700">
+                    Auto-sync on startup, edits &amp; reconnect
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={autoSyncEnabled}
+                    onChange={(e) => setAutoSyncEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+              </div>
+
               <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <label className="block">
                   <span className="mb-1 block font-semibold text-slate-700">
@@ -995,7 +1325,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               </label>
 
               <label className="block">
-                <span className="mb-1 block font-semibold text-slate-700">Category</span>
+                <span className="mb-1 block font-semibold text-slate-700">Topic</span>
                 <select
                   value={newNoteTopic}
                   onChange={(e) => setNewNoteTopic(e.target.value)}

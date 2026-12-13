@@ -1,19 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { CheckCircle2, X } from 'lucide-react';
 import { useAppStore } from './store/useAppStore';
+import {
+  hasEverLinkedDesktopAuth,
+  hasStoredDesktopToken,
+} from './services/driveSyncDesktop';
+import {
+  probeDesktopConnectivity,
+  subscribeDesktopNetworkAndFocus,
+} from './services/networkMonitorDesktop';
 import { SessionsSidebar } from './components/SessionsSidebar';
 import { FieldLogViewer } from './components/FieldLogViewer';
 import {
   createElementsForLayout,
   createEmptySlide,
   makeElementId,
-  SlideReportEditor,
 } from './components/SlideReportEditor';
+import { ReportWorkspace, type WorkspaceTab } from './components/report/ReportWorkspace';
+import { A4Preview } from './components/report/A4Preview';
+import { MultiDayComparison } from './components/report/MultiDayComparison';
+import { resolveTemplateById } from './services/templateAnalyzer';
 import type { ResolvedEntry, SlideDeck, SlideElement, SlideItem } from './types';
+import type {
+  DailyTestReport,
+  MultiDayComparisonReport,
+  ReportTemplateSchema,
+} from './types/report';
 
 const SLIDE_DECK_KEY = 'notesync_slide_deck_v2';
 const SHOW_REPORT_KEY = 'notesync_show_report';
+const VIEWER_WIDTH_KEY = 'notesync_viewer_width';
 
 function createDefaultDeck(title = 'Field Trial Presentation'): SlideDeck {
   return {
@@ -47,37 +65,66 @@ function loadSavedDeck(): SlideDeck {
 export function App() {
   const {
     watchFolder,
+    sessions,
     activeSession,
     imageCache,
     initWatchFolder,
     refreshSessions,
     getImageBase64,
+    syncToast,
+    clearSyncToast,
     error,
   } = useAppStore();
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('notesync_sidebar_width'));
-    return saved >= 180 && saved <= 420 ? saved : 248;
+    return saved >= 160 && saved <= 420 ? saved : 248;
   });
   const [showSidebar, setShowSidebar] = useState<boolean>(() => {
     const saved = localStorage.getItem('notesync_show_sidebar');
     return saved === null ? true : saved === '1';
   });
-  const [viewerWidth, setViewerWidth] = useState(380);
+  const [viewerWidth, setViewerWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(VIEWER_WIDTH_KEY));
+    return saved >= 240 && saved <= 900 ? saved : 400;
+  });
+  const [windowWidth, setWindowWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1380
+  );
   const [showReport, setShowReport] = useState<boolean>(() => {
     const saved = localStorage.getItem(SHOW_REPORT_KEY);
     return saved === null ? true : saved === '1';
   });
   const [deck, setDeck] = useState<SlideDeck>(() => loadSavedDeck());
   const [activeSlideId, setActiveSlideId] = useState<string>(() => deck.slides[0]?.id || '');
-  const [printingMode, setPrintingMode] = useState<'none' | 'note' | 'slides'>('none');
+  const [printingMode, setPrintingMode] = useState<
+    'none' | 'note' | 'slides' | 'a4-report' | 'a4-comparison'
+  >('none');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('slides');
+  const [activeReport, setActiveReport] = useState<DailyTestReport | null>(null);
+  const [activeComparison, setActiveComparison] = useState<MultiDayComparisonReport | null>(null);
+  const [customTemplates, setCustomTemplates] = useState<ReportTemplateSchema[]>([]);
 
   const sidebarDraggingRef = useRef(false);
   const draggingRef = useRef(false);
+  const prevPanelsRef = useRef<{ sidebar: boolean; report: boolean }>({
+    sidebar: true,
+    report: false,
+  });
+
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('notesync_sidebar_width', String(sidebarWidth));
   }, [sidebarWidth]);
+
+  useEffect(() => {
+    localStorage.setItem(VIEWER_WIDTH_KEY, String(viewerWidth));
+  }, [viewerWidth]);
 
   useEffect(() => {
     localStorage.setItem('notesync_show_sidebar', showSidebar ? '1' : '0');
@@ -87,7 +134,48 @@ export function App() {
     localStorage.setItem(SHOW_REPORT_KEY, showReport ? '1' : '0');
   }, [showReport]);
 
+  const effectiveSidebarWidth = Math.min(
+    sidebarWidth,
+    Math.max(160, Math.floor(windowWidth * 0.42))
+  );
+  const availableForMain = Math.max(
+    200,
+    windowWidth - (showSidebar ? effectiveSidebarWidth + 4 : 0) - 4
+  );
+  const effectiveViewerWidth = Math.min(
+    Math.max(240, viewerWidth),
+    Math.max(240, availableForMain - 240)
+  );
+
+  const handleToggleCompactSplit = useCallback(() => {
+    if (showSidebar || showReport) {
+      prevPanelsRef.current = { sidebar: showSidebar, report: showReport };
+      setShowSidebar(false);
+      setShowReport(false);
+    } else {
+      const prev = prevPanelsRef.current;
+      if (!prev.sidebar && !prev.report) {
+        setShowSidebar(true);
+      } else {
+        setShowSidebar(prev.sidebar);
+        setShowReport(prev.report);
+      }
+    }
+  }, [showSidebar, showReport]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        handleToggleCompactSplit();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleCompactSplit]);
+
   const deckLoadedFromFileRef = useRef(false);
+  const lastSavedDeckRef = useRef<SlideDeck | null>(deck);
 
   // Load SlideDeck from <watchFolder>/_reports/current.deck.json on startup/sync
   useEffect(() => {
@@ -95,10 +183,9 @@ export function App() {
     let cancelled = false;
     (async () => {
       try {
-        const raw = await invoke<number[]>('read_file_bytes', {
+        const text = await invoke<string>('read_text_file', {
           filePath: `${watchFolder}/_reports/current.deck.json`,
         });
-        const text = new TextDecoder().decode(new Uint8Array(raw));
         const parsed = JSON.parse(text) as SlideDeck;
         if (
           !cancelled &&
@@ -108,6 +195,7 @@ export function App() {
           Array.isArray(parsed.slides[0]?.elements)
         ) {
           deckLoadedFromFileRef.current = true;
+          lastSavedDeckRef.current = parsed;
           setDeck(parsed);
           setActiveSlideId((prev) =>
             parsed.slides.some((s) => s.id === prev) ? prev : parsed.slides[0].id
@@ -126,41 +214,164 @@ export function App() {
 
   // Persist SlideDeck to <watchFolder>/_reports/current.deck.json (with localStorage fallback)
   useEffect(() => {
+    if (lastSavedDeckRef.current === deck) return;
     const timer = window.setTimeout(() => {
+      lastSavedDeckRef.current = deck;
       const payload = JSON.stringify({ ...deck, updatedAt: new Date().toISOString() }, null, 2);
       if (watchFolder && deckLoadedFromFileRef.current) {
-        const bytes = Array.from(new TextEncoder().encode(payload));
-        void invoke('write_session_file_bytes', {
+        void invoke('write_session_text_file', {
           rootPath: watchFolder,
           folderName: '_reports',
           fileName: 'current.deck.json',
-          bytes,
+          content: payload,
         }).catch(() => {
           // Ignore file write errors
         });
       }
-      try {
-        localStorage.setItem(SLIDE_DECK_KEY, payload);
-      } catch {
-        // Ignore storage quota errors (expected when deck contains large images)
+      if (payload.length <= 2_000_000) {
+        try {
+          localStorage.setItem(SLIDE_DECK_KEY, payload);
+        } catch {
+          // Ignore storage quota errors (expected when deck contains large images)
+        }
       }
-    }, 400);
+    }, 800);
     return () => window.clearTimeout(timer);
   }, [deck, watchFolder]);
+
+  const startupSyncedFolderRef = useRef<string | null>(null);
+  const reconnectSettleTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     void initWatchFolder();
   }, [initWatchFolder]);
 
-  // Listen to Rust notify file watcher events
+  // Startup non-blocking connectivity check + auto-sync once watchFolder is ready
+  useEffect(() => {
+    if (!watchFolder || startupSyncedFolderRef.current === watchFolder) return;
+    startupSyncedFolderRef.current = watchFolder;
+    let cancelled = false;
+    (async () => {
+      const reachable = await probeDesktopConnectivity(undefined, 2_500);
+      if (cancelled) return;
+      const st = useAppStore.getState();
+      if (!reachable) {
+        st.setConnectivityState('offline');
+        return;
+      }
+      st.setConnectivityState('online');
+      if (!st.autoSyncEnabled) return;
+      if (hasStoredDesktopToken()) {
+        void st.triggerDesktopSync({ interactive: false, skipPull: false });
+      } else if (hasEverLinkedDesktopAuth()) {
+        useAppStore.setState({ syncPhase: 'reauth' });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [watchFolder]);
+
+  // Smart offline <-> online & window focus auto-sync listener
+  useEffect(() => {
+    const unsubscribe = subscribeDesktopNetworkAndFocus({
+      onOffline: () => {
+        if (reconnectSettleTimerRef.current !== null) {
+          window.clearTimeout(reconnectSettleTimerRef.current);
+          reconnectSettleTimerRef.current = null;
+        }
+        const st = useAppStore.getState();
+        st.cancelDesktopSync();
+        st.setConnectivityState('offline');
+        st.clearSyncError();
+      },
+      onReconnecting: () => {
+        if (reconnectSettleTimerRef.current !== null) {
+          window.clearTimeout(reconnectSettleTimerRef.current);
+        }
+        useAppStore.getState().setConnectivityState('reconnecting');
+        reconnectSettleTimerRef.current = window.setTimeout(async () => {
+          reconnectSettleTimerRef.current = null;
+          const reachable = await probeDesktopConnectivity(undefined, 2_500);
+          const st = useAppStore.getState();
+          if (!reachable) {
+            st.setConnectivityState('offline');
+            return;
+          }
+          st.setConnectivityState('online');
+          if (st.autoSyncEnabled && hasStoredDesktopToken()) {
+            void st.triggerDesktopSync({ interactive: false, skipPull: false });
+          } else if (hasEverLinkedDesktopAuth() && !hasStoredDesktopToken()) {
+            useAppStore.setState({ syncPhase: 'reauth' });
+          }
+        }, 200);
+      },
+      onOnline: () => {
+        if (reconnectSettleTimerRef.current !== null) {
+          window.clearTimeout(reconnectSettleTimerRef.current);
+        }
+        useAppStore.getState().setConnectivityState('online');
+        reconnectSettleTimerRef.current = window.setTimeout(() => {
+          reconnectSettleTimerRef.current = null;
+          const st = useAppStore.getState();
+          if (st.autoSyncEnabled && hasStoredDesktopToken()) {
+            void st.triggerDesktopSync({ interactive: false, skipPull: false });
+          }
+        }, 150);
+      },
+      onFocusResume: () => {
+        void probeDesktopConnectivity(undefined, 2_500).then((reachable) => {
+          const st = useAppStore.getState();
+          if (!reachable) {
+            st.setConnectivityState('offline');
+            return;
+          }
+          st.setConnectivityState('online');
+          if (!st.autoSyncEnabled || st.isDriveSyncing) return;
+          if (!hasStoredDesktopToken()) {
+            if (hasEverLinkedDesktopAuth()) {
+              useAppStore.setState({ syncPhase: 'reauth' });
+            }
+            return;
+          }
+          const stale = Date.now() - st.lastSyncCompletedEpoch > 30_000;
+          if (st.dirtySessionIds.length > 0 || stale) {
+            void st.triggerDesktopSync({ interactive: false, skipPull: false });
+          }
+        });
+      },
+    });
+    return () => {
+      unsubscribe();
+      if (reconnectSettleTimerRef.current !== null) {
+        window.clearTimeout(reconnectSettleTimerRef.current);
+        reconnectSettleTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Listen to Rust notify file watcher events (debounced + suppressed during Drive sync)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let debounceTimer: number | undefined;
     listen('sessions-updated', () => {
-      void refreshSessions();
+      if (useAppStore.getState().isDriveSyncing) return;
+      if (debounceTimer !== undefined) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = undefined;
+        if (!useAppStore.getState().isDriveSyncing) {
+          void refreshSessions();
+        }
+      }, 400);
     }).then((fn) => {
       unlisten = fn;
     });
     return () => {
+      if (debounceTimer !== undefined) {
+        window.clearTimeout(debounceTimer);
+      }
       if (unlisten) unlisten();
     };
   }, [refreshSessions]);
@@ -169,16 +380,21 @@ export function App() {
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       if (sidebarDraggingRef.current) {
-        const nextSidebar = Math.min(420, Math.max(180, e.clientX));
+        const nextSidebar = Math.min(420, Math.max(160, e.clientX));
         setSidebarWidth(nextSidebar);
         return;
       }
       if (!draggingRef.current) return;
-      const offset = showSidebar ? sidebarWidth : 0;
-      const next = Math.min(620, Math.max(280, e.clientX - offset));
+      const offset = showSidebar ? effectiveSidebarWidth + 4 : 0;
+      const maxViewer = Math.max(260, availableForMain - 240);
+      const next = Math.min(maxViewer, Math.max(240, e.clientX - offset));
       setViewerWidth(next);
     };
     const onMouseUp = () => {
+      if (sidebarDraggingRef.current || draggingRef.current) {
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+      }
       sidebarDraggingRef.current = false;
       draggingRef.current = false;
     };
@@ -188,11 +404,12 @@ export function App() {
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
-  }, [showSidebar, sidebarWidth]);
+  }, [showSidebar, effectiveSidebarWidth, availableForMain]);
 
   const appendEntryToSlide = useCallback(
     async (entry: ResolvedEntry) => {
       setShowReport(true);
+      setWorkspaceTab('slides');
 
       if (entry.type === 'image_note' && entry.image_path) {
         const base64 = imageCache[entry.image_path] || (await getImageBase64(entry.image_path));
@@ -401,6 +618,7 @@ export function App() {
   const handleInsertCroppedImage = useCallback(
     (dataUrl: string, caption: string) => {
       setShowReport(true);
+      setWorkspaceTab('slides');
       const elements: SlideElement[] = [
         {
           id: makeElementId(),
@@ -446,6 +664,7 @@ export function App() {
   const handleInsertAll = useCallback(async () => {
     if (!activeSession) return;
     setShowReport(true);
+    setWorkspaceTab('slides');
     const titleEls = createElementsForLayout('title', activeSession.title);
     if (titleEls[1]) {
       titleEls[1].text = `${new Date(activeSession.created_at).toLocaleDateString()}${
@@ -596,33 +815,66 @@ export function App() {
 
   useEffect(() => {
     if (printingMode === 'none') return;
-    const onAfterPrint = () => setPrintingMode('none');
+    const isA4Landscape = printingMode === 'a4-report' || printingMode === 'a4-comparison';
+    let styleEl: HTMLStyleElement | null = null;
+    if (isA4Landscape) {
+      styleEl = document.createElement('style');
+      styleEl.setAttribute('data-notesync-print', 'a4-landscape');
+      styleEl.textContent = '@media print { @page { size: A4 landscape; margin: 10mm; } }';
+      document.head.appendChild(styleEl);
+    }
+    const onAfterPrint = () => {
+      setPrintingMode('none');
+      styleEl?.remove();
+    };
     window.addEventListener('afterprint', onAfterPrint);
+    const delayMs = isA4Landscape ? 260 : 100;
     const timer = window.setTimeout(() => {
       window.print();
       setPrintingMode('none');
-    }, 100);
+      styleEl?.remove();
+    }, delayMs);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener('afterprint', onAfterPrint);
+      styleEl?.remove();
     };
   }, [printingMode]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-100 text-slate-900 print:h-auto print:overflow-visible print:bg-white">
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-slate-100 text-slate-900 print:h-auto print:overflow-visible print:bg-white">
       {error && (
-        <div className="bg-rose-600 px-4 py-1 text-xs font-medium text-white print:hidden">
+        <div className="no-print-shell bg-rose-600 px-4 py-1 text-xs font-medium text-white print:hidden">
           {error}
         </div>
       )}
-      <div className={`flex min-h-0 flex-1 ${printingMode !== 'none' ? 'print:hidden' : ''}`}>
+      {syncToast && (
+        <div className="no-print-shell fixed right-4 top-3 z-50 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 shadow-lg print:hidden">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <span>{syncToast}</span>
+          <button
+            type="button"
+            onClick={clearSyncToast}
+            className="rounded p-0.5 text-emerald-500 hover:bg-emerald-100 hover:text-emerald-700"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      <div
+        className={`no-print-shell flex min-h-0 flex-1 ${
+          printingMode !== 'none' ? 'print:hidden' : ''
+        }`}
+      >
         {/* Column 1: Resizable & Collapsible Sessions Sidebar */}
         {showSidebar && (
           <>
-            <SessionsSidebar width={sidebarWidth} onHide={() => setShowSidebar(false)} />
+            <SessionsSidebar width={effectiveSidebarWidth} onHide={() => setShowSidebar(false)} />
             <div
               onMouseDown={() => {
                 sidebarDraggingRef.current = true;
+                document.body.style.cursor = 'col-resize';
+                document.body.style.userSelect = 'none';
               }}
               className="w-1 cursor-col-resize bg-slate-200 transition hover:bg-amber-500"
               title="Drag to resize Notebooks sidebar"
@@ -632,11 +884,13 @@ export function App() {
 
         {/* Column 2: Field Log Stream Viewer */}
         <FieldLogViewer
-          width={viewerWidth}
+          width={effectiveViewerWidth}
           showSidebar={showSidebar}
           onShowSidebar={() => setShowSidebar(true)}
           showReport={showReport}
           onToggleReport={() => setShowReport((prev) => !prev)}
+          isCompactSplit={!showSidebar && !showReport}
+          onToggleCompactSplit={handleToggleCompactSplit}
           onInsertEntry={appendEntryToSlide}
           onInsertCroppedImage={handleInsertCroppedImage}
           onInsertAll={handleInsertAll}
@@ -649,11 +903,20 @@ export function App() {
             <div
               onMouseDown={() => {
                 draggingRef.current = true;
+                document.body.style.cursor = 'col-resize';
+                document.body.style.userSelect = 'none';
               }}
               className="w-1 cursor-col-resize bg-slate-200 transition hover:bg-amber-500"
               title="Drag to resize Field Log panel"
             />
-            <SlideReportEditor
+            <ReportWorkspace
+              activeTab={workspaceTab}
+              onChangeTab={setWorkspaceTab}
+              watchFolder={watchFolder}
+              sessions={sessions}
+              activeSession={activeSession}
+              imageCache={imageCache}
+              getImageBase64={getImageBase64}
               deck={deck}
               activeSlideId={activeSlideId}
               onSelectSlide={setActiveSlideId}
@@ -666,6 +929,14 @@ export function App() {
                 setActiveSlideId(fresh.slides[0].id);
               }}
               onPrintSlides={() => setPrintingMode('slides')}
+              activeReport={activeReport}
+              onChangeActiveReport={setActiveReport}
+              activeComparison={activeComparison}
+              onChangeActiveComparison={setActiveComparison}
+              customTemplates={customTemplates}
+              onChangeCustomTemplates={setCustomTemplates}
+              onPrintA4Report={() => setPrintingMode('a4-report')}
+              onPrintA4Comparison={() => setPrintingMode('a4-comparison')}
               onHide={() => setShowReport(false)}
             />
           </>
@@ -744,6 +1015,36 @@ export function App() {
             ))}
           </div>
         </article>
+      )}
+
+      {/* Dedicated Printable AI Daily Test Report (A4 Landscape) */}
+      {printingMode === 'a4-report' && activeReport && (
+        <div className="hidden bg-white print:block">
+          <A4Preview
+            report={activeReport}
+            template={resolveTemplateById(activeReport.templateId, customTemplates)}
+            imageCache={imageCache}
+            getImageBase64={getImageBase64}
+            onChangeReport={() => {}}
+            onPrintPdf={() => {}}
+            isPrintView
+          />
+        </div>
+      )}
+
+      {/* Dedicated Printable Multi-Day Comparison Report (A4 Landscape) */}
+      {printingMode === 'a4-comparison' && activeComparison && (
+        <div className="hidden bg-white print:block">
+          <MultiDayComparison
+            watchFolder={watchFolder}
+            comparison={activeComparison}
+            onChangeComparison={() => {}}
+            imageCache={imageCache}
+            getImageBase64={getImageBase64}
+            onPrintComparison={() => {}}
+            isPrintView
+          />
+        </div>
       )}
 
       {/* Dedicated Printable Slides View (1:1 Free-Canvas Layout) */}

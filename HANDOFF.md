@@ -1,31 +1,34 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-06 17:24
-- **Current Goal:** Nâng cấp NoteSync trên cả Mobile và Desktop với 3 tính năng mới: thay ảnh tại chỗ (giữ nguyên vị trí), kéo-thả sắp xếp thứ tự entry trong note, và thêm video ngắn (từ Gallery/máy tính hoặc link Google Photos).
+- **Last Updated:** 2026-12-13 14:48
+- **Current Goal:** Sửa triệt để phát video trực tiếp Google Photos, nâng cấp kéo-thả sắp xếp các entry bên trong note và mặc định sắp xếp danh sách note chính theo ngày (mới trên, cũ dưới) + tùy chỉnh thứ tự trên cả `mac-desktop` và `mobile-pwa`.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Thay đổi hình ảnh tại chỗ (không mất vị trí trong mạch ghi chú):**
-  - Mobile (`db.ts`, `App.tsx`): `replaceImageNote` ghi đè blob ảnh theo đúng `entry.image_file` và vị trí cũ trong mảng `entries`; nút **Replace image** (`ImagePlus`) trên header mỗi thẻ ảnh.
-  - Desktop (`useAppStore.ts`, `FieldLogViewer.tsx`): `replaceImageNote` tái sử dụng `overwrite_image_entry_desktop` + xóa cache `imageCache[imagePath]`; nút **Replace** cạnh nút **Crop** trên mỗi thẻ ảnh.
-- **Sắp xếp thứ tự entry (Kéo thả + nút ↑/↓):**
-  - Mobile (`db.ts`, `App.tsx`): `reorderSessionEntries`, hỗ trợ kéo-thả thẻ (`GripVertical`, `draggable`) và nút `↑`/`↓` tiện cho màn hình cảm ứng, tự sync Drive sau khi đổi thứ tự.
-  - Desktop (`lib.rs`, `useAppStore.ts`, `FieldLogViewer.tsx`): Rust command `reorder_entries_desktop`, kéo-thả thẻ + nút `↑`/`↓`.
-- **Thêm Video ngắn (`video_note`) từ Gallery hoặc Link Google Photos:**
-  - Data model (`types.ts`, `lib.rs`): `video_note` hỗ trợ `video_file` (≤ 50 MB, lưu cục bộ & đồng bộ Drive 2 chiều) hoặc `video_url` (Google Photos `photos.app.goo.gl/...`, link `.mp4`...).
-  - Mobile: `VideoNoteModal.tsx` (2 tab **From Gallery** & **Photos / Link**, kèm nhập giọng nói) + nút **Video** ở thanh đáy 6 nút.
-  - Desktop: Modal **Add Short Video** + nút **Video** trên thanh composer `FieldLogViewer.tsx`, phát trực tiếp bằng `<video controls>` hoặc mở link ngoài.
-- **Cập nhật Drive Sync (`driveSync.ts`, `driveSyncDesktop.ts`)** để upload/download file video (`.mp4`, `.mov`, `.webm`, `.m4v`) và dọn file video khi xóa entry.
+- **Phát trực tiếp Video chia sẻ từ Google Photos (`photos.app.goo.gl` / `photos.google.com`):**
+  - Đổi User-Agent sang `Mozilla/5.0 (compatible; WhatsApp/2.0)` khi resolve link Google Photos trong `mac-desktop/src-tauri/src/lib.rs` (`resolve_video_link`, kèm fallback UA mặc định) và `VideoResolverPlugin.java` trên Android để nhận redirect `302` tới trang share thật chứa `og:image`, `og:video` và `lh3.googleusercontent.com/pw/...` thay vì stub JS của Google.
+  - Lọc bỏ URL avatar (`/ogw/`, `/a/`), ưu tiên đúng thứ tự luồng MP4 (`video-downloads`, `=m22`, `=m37`, `=m18`, `og:video`, `=dv`), không cache kết quả rỗng và sửa lỗi `EmbeddedVideoPlayer.tsx` vẫn giữ khung `<video>` khi báo lỗi (nút **Thử lại** ép `forceRefresh = true`).
+- **Kéo-thả sắp xếp lại các takenote/entry tự do (Desktop + Mobile):**
+  - `FieldLogViewer.tsx` (Desktop): gắn `draggable={armedEntryId === entry.id}` khi kéo từ thanh tiêu đề / grip handle, gọi `e.dataTransfer.setData('application/x-notesync-entry', ...)` cho WKWebView macOS, chặn drop lồng lên khung nhận ảnh, tính vị trí `before` / `after` kèm thanh chỉ thị màu vàng cam.
+  - `mobile-pwa/src/App.tsx`: hỗ trợ cả HTML5 DnD lẫn **kéo-thả cảm ứng (Touch DnD)** trên icon kéo (`touch-none` + `document.elementFromPoint` + vạch chỉ thị `before`/`after`).
+- **Sắp xếp danh sách Note chính theo ngày (Mới → Cũ) & Tùy chỉnh (Desktop + Mobile):**
+  - Đổi mặc định sắp xếp trong Rust `list_sessions`, `SessionsSidebar.tsx` và `mobile-pwa/src/App.tsx` sang `created_at` giảm dần (ghim luôn lên đầu).
+  - Thêm bộ chọn **Sắp xếp:** (`Ngày: Mới → Cũ`, `Ngày: Cũ → Mới`, `Vừa chỉnh sửa`, `Tùy chỉnh`) lưu trong `localStorage` (`notesync_note_sort_mode`, `notesync_custom_note_order`), cho phép kéo thả sắp xếp tự do hoặc bấm `↑` / `↓`.
+- **Build & Cài đặt:**
+  - `mac-desktop`: `npm run build` + `cargo check` + `npx tauri build --bundles app` (`14.10 MiB`), đã cài vào `/Applications/NoteSync.app` và khởi chạy.
+  - `mobile-pwa`: `npm run build` + `npx cap sync android` + `./gradlew assembleDebug` (OpenJDK 21, `BUILD SUCCESSFUL`), đã xuất `/Users/luphu/Developer/NoteSync/NoteSync-S26Ultra.apk` và cài + khởi chạy thành công trên **Samsung S26 Ultra** (`SM-S948B`, serial `R5GL11HJMYN`).
+  - **iPad mini (iPadOS):** `npx cap sync ios` + `xcodebuild` (`** BUILD SUCCEEDED **`, Team `F3Z48V4AGG`, bundle `com.notesync.mobile`) và đã cài + khởi chạy thành công trên `Phu’s iPad` (`iPad mini A17 Pro`, UDID `00008130-000650890A90001C`).
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mobile-pwa/src/types.ts`, `mobile-pwa/src/db.ts`, `mobile-pwa/src/services/driveSync.ts`: `VideoNoteEntry`, `replaceImageNote`, `addVideoNote`, `reorderSessionEntries`, sync video.
-- `mobile-pwa/src/components/VideoNoteModal.tsx`, `mobile-pwa/src/App.tsx`, `mobile-pwa/src/components/ShareNoteModal.tsx`: UI Video modal, Replace image, Drag-and-drop + ↑/↓.
-- `mac-desktop/src/types.ts`, `mac-desktop/src-tauri/src/lib.rs`, `mac-desktop/src/services/driveSyncDesktop.ts`, `mac-desktop/src/store/useAppStore.ts`, `mac-desktop/src/components/FieldLogViewer.tsx`: `add_video_entry_desktop`, `reorder_entries_desktop`, `replaceImageNote`, UI Video/Replace/Drag-and-drop.
+- `mac-desktop/src-tauri/src/lib.rs`: `resolve_video_link` (crawler UA + lọc `/pw/`) và `list_sessions` (mặc định `created_at` desc).
+- `mobile-pwa/android/.../VideoResolverPlugin.java`: `CRAWLER_USER_AGENT` cho Google Photos + lọc `/pw/`.
+- `mac-desktop/src/services/videoLinkService.ts`, `EmbeddedVideoPlayer.tsx`, `mobile-pwa/src/services/videoLinkService.ts`, `EmbeddedVideoPlayer.tsx`: `forceRefresh`, không cache kết quả rỗng, hiển thị nút Thử lại đúng khi lỗi.
+- `mac-desktop/src/components/FieldLogViewer.tsx`: Sửa kéo-thả entry cho WKWebView (armed handle + `setData` + `before/after`).
+- `mac-desktop/src/components/SessionsSidebar.tsx`, `mobile-pwa/src/App.tsx`: Bộ sắp xếp ngày mới → cũ, chế độ `Tùy chỉnh`, kéo-thả note + touch DnD entry trên mobile.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- Trên `mobile-pwa`, blob video ngắn (≤ 50 MB) dùng chung bảng Dexie `db.images` (key `${session_id}::${video_file}`) nên không cần nâng version IndexedDB và tự tái sử dụng cơ chế `URL.createObjectURL` + dọn dẹp khi xóa.
+- Thứ tự sắp xếp danh sách note và thứ tự `Tùy chỉnh` lưu ở client (`localStorage`) theo `session_id` để không làm phình hay xung đột schema `session.json` khi sync đa thiết bị.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [x] Build & cài đặt bản mới (Replace Image, Drag-and-drop Reorder, Short Video) lên **Mac** (`/Applications/NoteSync.app`), **S26 Ultra** (`R5GL11HJMYN`), và **Phu’s iPad mini** (`00008130-000650890A90001C`).
-- [ ] Build lại **Windows** (`NoteSync-Windows-Setup.exe`) và `git push` lên GitHub Pages khi người dùng yêu cầu.
+- [ ] Thử phát lại link video Google Photos `https://photos.app.goo.gl/1fKXbvtqEJ4omZM76` trong NoteSync trên Mac, iPad mini và S26 Ultra để xác nhận phát MP4 trực tiếp mượt.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- Không có; đã xác minh build `mobile-pwa`, `mac-desktop` và `cargo check` đều pass 0 lỗi.
+- Không có blocker; toàn bộ bản build Desktop (Mac), iPadOS (iPad mini) và Android (S26 Ultra) đã được cài đặt.

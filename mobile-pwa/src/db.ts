@@ -151,6 +151,7 @@ export async function createNewSession(
     pinned: false,
     ...(activeTeam ? { shared_team: activeTeam } : {}),
     folder_name: formatFolderName(now, title),
+    local_dirty: true,
     entries: [],
   };
   await db.sessions.put(session);
@@ -161,33 +162,37 @@ export async function setSessionSharedTeam(
   sessionId: string,
   sharedTeam?: string
 ): Promise<LocalSession | undefined> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return undefined;
-  const updated: LocalSession = {
-    ...session,
-    updated_at: formatLocalIsoWithOffset(new Date()),
-  };
-  if (sharedTeam?.trim()) {
-    updated.shared_team = sharedTeam.trim();
-  } else {
-    delete updated.shared_team;
-  }
-  await db.sessions.put(updated);
-  return updated;
+  return db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return undefined;
+    const updated: LocalSession = {
+      ...session,
+      updated_at: formatLocalIsoWithOffset(new Date()),
+      local_dirty: true,
+    };
+    if (sharedTeam?.trim()) {
+      updated.shared_team = sharedTeam.trim();
+    } else {
+      delete updated.shared_team;
+    }
+    await db.sessions.put(updated);
+    return updated;
+  });
 }
 
 export async function togglePinSession(sessionId: string): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
-  await db.sessions.update(sessionId, {
-    pinned: !session.pinned,
-    updated_at: formatLocalIsoWithOffset(new Date()),
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    await db.sessions.update(sessionId, {
+      pinned: !session.pinned,
+      updated_at: formatLocalIsoWithOffset(new Date()),
+      local_dirty: true,
+    });
   });
 }
 
 export async function updateSessionTags(sessionId: string, tags: string[]): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const raw of tags) {
@@ -198,9 +203,14 @@ export async function updateSessionTags(sessionId: string, tags: string[]): Prom
     seen.add(lower);
     cleaned.push(trimmed);
   }
-  await db.sessions.update(sessionId, {
-    tags: cleaned,
-    updated_at: formatLocalIsoWithOffset(new Date()),
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    await db.sessions.update(sessionId, {
+      tags: cleaned,
+      updated_at: formatLocalIsoWithOffset(new Date()),
+      local_dirty: true,
+    });
   });
 }
 
@@ -255,46 +265,55 @@ export async function updateEntryContent(
   entryId: string,
   newText: string
 ): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
-  const updatedEntries = session.entries.map((e) => {
-    if (e.id !== entryId) return e;
-    if (e.type === 'text_note') {
-      return { ...e, content: newText.trim(), sync_status: 'pending' as const };
-    }
-    return { ...e, caption: newText.trim(), sync_status: 'pending' as const };
-  });
-  await db.sessions.update(sessionId, {
-    entries: updatedEntries,
-    updated_at: formatLocalIsoWithOffset(new Date()),
+  const isoNow = formatLocalIsoWithOffset(new Date());
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    const updatedEntries = session.entries.map((e) => {
+      if (e.id !== entryId) return e;
+      if (e.type === 'text_note') {
+        return { ...e, content: newText.trim(), sync_status: 'pending' as const, updated_at: isoNow };
+      }
+      return { ...e, caption: newText.trim(), sync_status: 'pending' as const, updated_at: isoNow };
+    });
+    await db.sessions.update(sessionId, {
+      entries: updatedEntries,
+      updated_at: isoNow,
+      local_dirty: true,
+    });
   });
 }
 
 export async function updateSessionTitle(sessionId: string, newTitle: string): Promise<LocalSession | undefined> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return undefined;
-  const trimmed = newTitle.trim() || 'Untitled Session';
-  const updated: LocalSession = {
-    ...session,
-    title: trimmed,
-    updated_at: formatLocalIsoWithOffset(new Date()),
-  };
-  await db.sessions.put(updated);
-  return updated;
+  return db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return undefined;
+    const trimmed = newTitle.trim() || 'Untitled Session';
+    const updated: LocalSession = {
+      ...session,
+      title: trimmed,
+      updated_at: formatLocalIsoWithOffset(new Date()),
+      local_dirty: true,
+    };
+    await db.sessions.put(updated);
+    return updated;
+  });
 }
 
 export async function updateSessionTopic(sessionId: string, topic?: string): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
-  const normalized = topic?.trim() || undefined;
-  const updated: LocalSession = { ...session };
-  if (normalized) {
-    updated.topic = normalized;
-  } else {
-    delete updated.topic;
-  }
-  updated.updated_at = formatLocalIsoWithOffset(new Date());
-  await db.sessions.put(updated);
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    const normalized = topic?.trim() || undefined;
+    const updated: LocalSession = { ...session, local_dirty: true };
+    if (normalized) {
+      updated.topic = normalized;
+    } else {
+      delete updated.topic;
+    }
+    updated.updated_at = formatLocalIsoWithOffset(new Date());
+    await db.sessions.put(updated);
+  });
 }
 
 function generateEntryId(): string {
@@ -302,16 +321,20 @@ function generateEntryId(): string {
   return `entry_${Date.now()}_${rand}`;
 }
 
+function imageExtFromBlob(blob: Blob): string {
+  const t = (blob.type || '').toLowerCase();
+  if (t.includes('jpeg') || t.includes('jpg')) return 'jpg';
+  if (t.includes('webp')) return 'webp';
+  return 'png';
+}
+
 export async function addImageNote(
   sessionId: string,
   blob: Blob,
   caption: string
 ): Promise<ImageNoteEntry> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) throw new Error('Session not found');
-
   const id = generateEntryId();
-  const image_file = `${id}_annot.png`;
+  const image_file = `${id}_annot.${imageExtFromBlob(blob)}`;
   const now = new Date();
   const isoNow = formatLocalIsoWithOffset(now);
   const author = getAuthorName();
@@ -336,10 +359,13 @@ export async function addImageNote(
   };
 
   await db.transaction('rw', db.sessions, db.images, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found');
     await db.images.put(imageRecord);
     await db.sessions.update(sessionId, {
       entries: [...session.entries, entry],
       updated_at: isoNow,
+      local_dirty: true,
     });
   });
 
@@ -347,9 +373,6 @@ export async function addImageNote(
 }
 
 export async function addTextNote(sessionId: string, content: string): Promise<TextNoteEntry> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) throw new Error('Session not found');
-
   const id = generateEntryId();
   const now = new Date();
   const isoNow = formatLocalIsoWithOffset(now);
@@ -365,9 +388,14 @@ export async function addTextNote(sessionId: string, content: string): Promise<T
     updated_at: isoNow,
   };
 
-  await db.sessions.update(sessionId, {
-    entries: [...session.entries, entry],
-    updated_at: isoNow,
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found');
+    await db.sessions.update(sessionId, {
+      entries: [...session.entries, entry],
+      updated_at: isoNow,
+      local_dirty: true,
+    });
   });
 
   return entry;
@@ -376,15 +404,15 @@ export async function addTextNote(sessionId: string, content: string): Promise<T
 export async function addTableNote(
   sessionId: string,
   title: string,
-  rows: string[][]
+  rows: string[][],
+  formulas?: Record<string, string> | null
 ): Promise<TableNoteEntry> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) throw new Error('Session not found');
-
   const id = generateEntryId();
   const now = new Date();
   const isoNow = formatLocalIsoWithOffset(now);
   const author = getAuthorName();
+  const cleanFormulas =
+    formulas && Object.keys(formulas).length > 0 ? { ...formulas } : undefined;
 
   const entry: TableNoteEntry = {
     id,
@@ -392,14 +420,20 @@ export async function addTableNote(
     type: 'table_note',
     title: title.trim() || 'Standard Table',
     rows,
+    ...(cleanFormulas ? { formulas: cleanFormulas } : {}),
     sync_status: 'pending',
     ...(author ? { author } : {}),
     updated_at: isoNow,
   };
 
-  await db.sessions.update(sessionId, {
-    entries: [...session.entries, entry],
-    updated_at: isoNow,
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found');
+    await db.sessions.update(sessionId, {
+      entries: [...session.entries, entry],
+      updated_at: isoNow,
+      local_dirty: true,
+    });
   });
 
   return entry;
@@ -409,26 +443,39 @@ export async function updateTableNoteEntry(
   sessionId: string,
   entryId: string,
   title: string,
-  rows: string[][]
+  rows: string[][],
+  formulas?: Record<string, string> | null
 ): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
   const isoNow = formatLocalIsoWithOffset(new Date());
   const author = getAuthorName();
-  const updatedEntries = session.entries.map((e) => {
-    if (e.id !== entryId || e.type !== 'table_note') return e;
-    return {
-      ...e,
-      title: title.trim() || 'Standard Table',
-      rows,
-      sync_status: 'pending' as const,
-      ...(author ? { author } : {}),
+  const cleanFormulas =
+    formulas && Object.keys(formulas).length > 0 ? { ...formulas } : undefined;
+
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    const updatedEntries = session.entries.map((e) => {
+      if (e.id !== entryId || e.type !== 'table_note') return e;
+      const nextEntry: TableNoteEntry = {
+        ...e,
+        title: title.trim() || 'Standard Table',
+        rows,
+        sync_status: 'pending' as const,
+        ...(author ? { author } : {}),
+        updated_at: isoNow,
+      };
+      if (cleanFormulas) {
+        nextEntry.formulas = cleanFormulas;
+      } else {
+        delete nextEntry.formulas;
+      }
+      return nextEntry;
+    });
+    await db.sessions.update(sessionId, {
+      entries: updatedEntries,
       updated_at: isoNow,
-    };
-  });
-  await db.sessions.update(sessionId, {
-    entries: updatedEntries,
-    updated_at: isoNow,
+      local_dirty: true,
+    });
   });
 }
 
@@ -438,41 +485,51 @@ export async function replaceImageNote(
   blob: Blob,
   caption?: string
 ): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) throw new Error('Session not found');
-  const target = session.entries.find((e) => e.id === entryId && e.type === 'image_note');
-  if (!target || target.type !== 'image_note') throw new Error('Image entry not found');
-
   const isoNow = formatLocalIsoWithOffset(new Date());
   const author = getAuthorName();
-  const imgKey = `${sessionId}::${target.image_file}`;
-  const existingImg = await db.images.get(imgKey);
-
-  const imageRecord: LocalImageBlob = {
-    key: imgKey,
-    session_id: sessionId,
-    image_file: target.image_file,
-    blob,
-    sync_status: 'pending',
-    drive_file_id: existingImg?.drive_file_id,
-  };
-
-  const updatedEntries = session.entries.map((e) => {
-    if (e.id !== entryId || e.type !== 'image_note') return e;
-    return {
-      ...e,
-      caption: caption !== undefined ? caption.trim() : e.caption,
-      sync_status: 'pending' as const,
-      ...(author ? { author } : {}),
-      updated_at: isoNow,
-    };
-  });
 
   await db.transaction('rw', db.sessions, db.images, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found');
+    const target = session.entries.find((e) => e.id === entryId && e.type === 'image_note');
+    if (!target || target.type !== 'image_note') throw new Error('Image entry not found');
+
+    const oldImgKey = `${sessionId}::${target.image_file}`;
+    const nextImageFile = `${entryId}_annot.${imageExtFromBlob(blob)}`;
+    const nextImgKey = `${sessionId}::${nextImageFile}`;
+    const sameFileName = target.image_file === nextImageFile;
+    const existingImg = sameFileName ? await db.images.get(oldImgKey) : undefined;
+
+    if (!sameFileName) {
+      await db.images.delete(oldImgKey);
+    }
+
+    const imageRecord: LocalImageBlob = {
+      key: nextImgKey,
+      session_id: sessionId,
+      image_file: nextImageFile,
+      blob,
+      sync_status: 'pending',
+      drive_file_id: existingImg?.drive_file_id,
+    };
+
+    const updatedEntries = session.entries.map((e) => {
+      if (e.id !== entryId || e.type !== 'image_note') return e;
+      return {
+        ...e,
+        image_file: nextImageFile,
+        caption: caption !== undefined ? caption.trim() : e.caption,
+        sync_status: 'pending' as const,
+        ...(author ? { author } : {}),
+        updated_at: isoNow,
+      };
+    });
+
     await db.images.put(imageRecord);
     await db.sessions.update(sessionId, {
       entries: updatedEntries,
       updated_at: isoNow,
+      local_dirty: true,
     });
   });
 }
@@ -487,9 +544,6 @@ export async function addVideoNote(
     caption: string;
   }
 ): Promise<VideoNoteEntry> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) throw new Error('Session not found');
-
   const id = generateEntryId();
   const now = new Date();
   const isoNow = formatLocalIsoWithOffset(now);
@@ -523,6 +577,8 @@ export async function addVideoNote(
   };
 
   await db.transaction('rw', db.sessions, db.images, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) throw new Error('Session not found');
     if (opts.blob && video_file) {
       await db.images.put({
         key: `${sessionId}::${video_file}`,
@@ -535,6 +591,7 @@ export async function addVideoNote(
     await db.sessions.update(sessionId, {
       entries: [...session.entries, entry],
       updated_at: isoNow,
+      local_dirty: true,
     });
   });
 
@@ -545,29 +602,32 @@ export async function reorderSessionEntries(
   sessionId: string,
   orderedIds: string[]
 ): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
-  const byId = new Map(session.entries.map((e) => [e.id, e]));
-  const reordered = orderedIds
-    .map((id) => byId.get(id))
-    .filter((e): e is NonNullable<typeof e> => Boolean(e));
-  for (const e of session.entries) {
-    if (!orderedIds.includes(e.id)) reordered.push(e);
-  }
-  await db.sessions.update(sessionId, {
-    entries: reordered,
-    updated_at: formatLocalIsoWithOffset(new Date()),
+  await db.transaction('rw', db.sessions, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    const byId = new Map(session.entries.map((e) => [e.id, e]));
+    const reordered = orderedIds
+      .map((id) => byId.get(id))
+      .filter((e): e is NonNullable<typeof e> => Boolean(e));
+    for (const e of session.entries) {
+      if (!orderedIds.includes(e.id)) reordered.push(e);
+    }
+    await db.sessions.update(sessionId, {
+      entries: reordered,
+      updated_at: formatLocalIsoWithOffset(new Date()),
+      local_dirty: true,
+    });
   });
 }
 
 export async function deleteSessionEntry(sessionId: string, entryId: string): Promise<void> {
-  const session = await db.sessions.get(sessionId);
-  if (!session) return;
-  const target = session.entries.find((e) => e.id === entryId);
-  const remaining = session.entries.filter((e) => e.id !== entryId);
-  const deletedIds = Array.from(new Set([...(session.deleted_ids || []), entryId]));
-
   await db.transaction('rw', db.sessions, db.images, async () => {
+    const session = await db.sessions.get(sessionId);
+    if (!session) return;
+    const target = session.entries.find((e) => e.id === entryId);
+    const remaining = session.entries.filter((e) => e.id !== entryId);
+    const deletedIds = Array.from(new Set([...(session.deleted_ids || []), entryId]));
+
     if (target?.type === 'image_note') {
       await db.images.delete(`${sessionId}::${target.image_file}`);
     } else if (target?.type === 'video_note' && target.video_file) {
@@ -577,6 +637,7 @@ export async function deleteSessionEntry(sessionId: string, entryId: string): Pr
       entries: remaining,
       deleted_ids: deletedIds,
       updated_at: formatLocalIsoWithOffset(new Date()),
+      local_dirty: true,
     });
   });
 }

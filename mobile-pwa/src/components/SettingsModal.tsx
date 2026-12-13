@@ -13,6 +13,7 @@ import {
   Moon,
   RefreshCw,
   Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   User,
@@ -22,10 +23,19 @@ import {
 } from 'lucide-react';
 import { getAuthorName, setAuthorName } from '../db';
 import {
+  getMobileGeminiApiKey,
+  getMobileGeminiModel,
+  MOBILE_GEMINI_MODELS,
+  setMobileGeminiApiKey,
+  setMobileGeminiModel,
+} from '../services/aiNotebookStore';
+import type { ConnectivityState } from '../types';
+import {
   createTeamDriveFolder,
   type DriveTeamMember,
   getGoogleAndroidClientId,
   getGoogleClientId,
+  getStoredGoogleEmail,
   getTeamFolderSetting,
   hasStoredGoogleAuth,
   inviteTeamDriveMember,
@@ -41,9 +51,10 @@ import {
 } from '../services/driveSync';
 
 const IMAGE_SIZE_STORAGE_KEY = 'linelog_annotator_max_width';
+const LEGACY_IMAGE_SIZE_STORAGE_KEY = 'notesync_image_max_width';
 const IMAGE_SIZES = [
-  { label: '800px', value: 800 },
-  { label: '1200px', value: 1200 },
+  { label: '640px', value: 640 },
+  { label: '1024px', value: 1024 },
   { label: '1600px', value: 1600 },
   { label: 'Orig', value: 0 },
 ];
@@ -51,6 +62,11 @@ const IMAGE_SIZES = [
 interface SettingsModalProps {
   darkMode: boolean;
   isSignedIn: boolean;
+  needsReauth?: boolean;
+  accountEmail?: string;
+  connectivityState?: ConnectivityState;
+  pendingCount?: number;
+  onSyncNow?: () => void;
   onToggleDarkMode: () => void;
   onAuthChanged: (signedIn: boolean) => void;
   onClose: () => void;
@@ -59,6 +75,11 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   darkMode,
   isSignedIn,
+  needsReauth = false,
+  accountEmail = '',
+  connectivityState = 'online',
+  pendingCount = 0,
+  onSyncNow,
   onToggleDarkMode,
   onAuthChanged,
   onClose,
@@ -92,11 +113,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [connecting, setConnecting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [defaultMaxWidth, setDefaultMaxWidth] = useState<number>(() => {
-    const savedVal = localStorage.getItem(IMAGE_SIZE_STORAGE_KEY);
-    return savedVal !== null ? Number(savedVal) : 1600;
+    const savedVal =
+      localStorage.getItem(IMAGE_SIZE_STORAGE_KEY) ??
+      localStorage.getItem(LEGACY_IMAGE_SIZE_STORAGE_KEY);
+    return savedVal !== null && Number.isFinite(Number(savedVal)) ? Number(savedVal) : 1600;
   });
+  const [geminiApiKey, setGeminiApiKey] = useState(() => getMobileGeminiApiKey());
+  const [geminiModel, setGeminiModel] = useState(() => getMobileGeminiModel());
+  const [geminiSaved, setGeminiSaved] = useState(false);
 
   const authReady = isSignedIn || hasStoredGoogleAuth();
+  const displayEmail = accountEmail || getStoredGoogleEmail();
 
   const handleSelectMaxWidth = (val: number) => {
     setDefaultMaxWidth(val);
@@ -255,7 +282,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div>
             <h2 className="text-lg font-bold">Settings</h2>
             <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              NoteSync Mobile • {nativeLabel} • v1.1.0
+              NoteSync Mobile • {nativeLabel} • v1.2.0
             </p>
           </div>
           <button
@@ -274,12 +301,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="flex items-center gap-2.5">
                 <div
                   className={`flex h-9 w-9 items-center justify-center rounded-xl ${
-                    authReady
+                    authReady && !needsReauth
                       ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400'
                       : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400'
                   }`}
                 >
-                  {authReady ? (
+                  {authReady && !needsReauth ? (
                     <CheckCircle2 className="h-5 w-5" />
                   ) : (
                     <Cloud className="h-5 w-5" />
@@ -288,15 +315,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div>
                   <div className="text-sm font-semibold">Google Drive Sync</div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {authReady
-                      ? `Connected (${teamFolder ? 'Custom / Team Folder' : '/NoteSync/'})`
-                      : 'Sign in to sync notes across devices'}
+                    {needsReauth
+                      ? `Session expired${displayEmail ? ` (${displayEmail})` : ''} — tap Reconnect`
+                      : authReady
+                        ? `Connected${displayEmail ? ` • ${displayEmail}` : ''} (${teamFolder ? 'Custom / Team Folder' : '/NoteSync/'})`
+                        : 'Sign in to sync notes across devices'}
                   </div>
                 </div>
               </div>
 
               <div className="flex items-center gap-1.5">
-                {authReady && (
+                {(authReady || needsReauth) && (
                   <button
                     type="button"
                     onClick={handleDisconnect}
@@ -313,7 +342,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 shadow-2xs transition active:scale-95 disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${connecting ? 'animate-spin' : ''}`} />
-                  {connecting ? 'Connecting...' : authReady ? 'Reconnect' : 'Sign In'}
+                  {connecting ? 'Connecting...' : authReady || needsReauth ? 'Reconnect' : 'Sign In'}
                 </button>
               </div>
             </div>
@@ -323,6 +352,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {authError}
               </div>
             )}
+
+            <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-200/80 pt-2.5 text-[11px] dark:border-slate-800">
+              <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    connectivityState === 'online'
+                      ? 'bg-emerald-500'
+                      : connectivityState === 'reconnecting'
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-slate-400'
+                  }`}
+                />
+                <span>
+                  {connectivityState === 'online'
+                    ? 'Online'
+                    : connectivityState === 'reconnecting'
+                      ? 'Reconnecting...'
+                      : 'Offline (local mode)'}
+                  {pendingCount > 0 ? ` • ${pendingCount} note(s) queued` : ' • All synced'}
+                </span>
+              </div>
+              {authReady && !needsReauth && onSyncNow && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSyncNow();
+                    onClose();
+                  }}
+                  className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-2xs transition hover:bg-blue-700 active:scale-95"
+                >
+                  Sync Now
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Team & Profile */}
@@ -653,6 +716,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-2xs transition active:scale-95"
               >
                 {saved ? 'Saved!' : 'Save Client IDs'}
+              </button>
+            </div>
+          </form>
+
+          {/* Optional Gemini AI (Mobile RAG Q&A) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setMobileGeminiApiKey(geminiApiKey);
+              setMobileGeminiModel(geminiModel);
+              setGeminiSaved(true);
+              setTimeout(() => setGeminiSaved(false), 1800);
+            }}
+            className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                <Sparkles className="h-3.5 w-3.5 text-blue-600" />
+                Gemini AI (Optional · Mobile RAG Q&amp;A)
+              </div>
+              {geminiApiKey.trim() && (
+                <span className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                  Configured
+                </span>
+              )}
+            </div>
+            <input
+              type="password"
+              value={geminiApiKey}
+              onChange={(e) => setGeminiApiKey(e.target.value)}
+              placeholder="Gemini API Key (AIzaSy...)"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <div className="flex items-center gap-2">
+              <select
+                value={geminiModel}
+                onChange={(e) => setGeminiModel(e.target.value)}
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                {MOBILE_GEMINI_MODELS.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                className="shrink-0 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs active:scale-95"
+              >
+                {geminiSaved ? 'Saved!' : 'Save Gemini'}
               </button>
             </div>
           </form>

@@ -2,23 +2,40 @@ import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { App as CapApp } from '@capacitor/app';
 import { buildSessionJson, db } from '../db';
-import type { LocalSession, SessionJson } from '../types';
+import type { LocalSession, SessionJson, SyncResultStats } from '../types';
+import {
+  loadDeepAnalysesStoreLocal,
+  loadTopicNotebooksStoreLocal,
+  mergeDeepAnalysesStores,
+  mergeTopicNotebooksStores,
+  saveDeepAnalysesStoreLocal,
+  saveTopicNotebooksStoreLocal,
+  type TopicNotebookRecord,
+  upsertTopicNotebookLocal,
+} from './aiNotebookStore';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const TEAM_FOLDER_STORAGE_KEY = 'notesync_team_folder';
 const TEAM_FOLDER_NAME_STORAGE_KEY = 'notesync_team_folder_name';
+const CACHED_ROOT_FOLDER_KEY = 'notesync_cached_root_folder_v1';
 const CLIENT_ID_STORAGE_KEY = 'linelog_google_client_id';
 const ANDROID_CLIENT_ID_STORAGE_KEY = 'linelog_google_android_client_id';
 const IOS_CLIENT_ID_STORAGE_KEY = 'linelog_google_ios_client_id';
 const REFRESH_TOKEN_KEY = 'linelog_google_refresh_token';
+const ACCESS_TOKEN_KEY = 'linelog_google_access_token';
+const ACCESS_TOKEN_EXP_KEY = 'linelog_google_access_token_exp';
+const ACCOUNT_EMAIL_KEY = 'linelog_google_account_email';
+const AUTH_LINKED_KEY = 'linelog_google_auth_linked';
 const ANDROID_REDIRECT_URI = 'com.notesync.mobile:/oauth2redirect';
 
 const PROBE_TIMEOUT_MS = 4_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 8_000;
-const DRIVE_JSON_TIMEOUT_MS = 15_000;
-const DRIVE_UPLOAD_TIMEOUT_MS = 60_000;
+const DRIVE_JSON_TIMEOUT_MS = 12_000;
+const DRIVE_UPLOAD_TIMEOUT_MS = 45_000;
+const DRIVE_RESUMABLE_UPLOAD_TIMEOUT_MS = 120_000;
+const RESUMABLE_THRESHOLD_BYTES = 4 * 1024 * 1024;
 
 export class SyncCancelledError extends Error {
   constructor(message = 'Sync cancelled') {
@@ -31,6 +48,13 @@ export class OfflineError extends Error {
   constructor(message = 'Offline — saved locally, will sync later') {
     super(message);
     this.name = 'OfflineError';
+  }
+}
+
+export class AuthRequiredError extends Error {
+  constructor(message = 'Google session expired — tap Reconnect to sync pending notes.') {
+    super(message);
+    this.name = 'AuthRequiredError';
   }
 }
 
@@ -64,7 +88,10 @@ async function fetchWithTimeout(
       throw new SyncCancelledError();
     }
     if (timedOut) {
-      throw new Error('Sync timed out — will retry later');
+      throw new OfflineError('Sync timed out — will retry automatically');
+    }
+    if (err instanceof TypeError) {
+      throw new OfflineError('Network unreachable — saved locally, will sync when online');
     }
     throw err;
   } finally {
@@ -73,36 +100,20 @@ async function fetchWithTimeout(
   }
 }
 
-function isVeryWeakConnection(): boolean {
-  const nav = navigator as Navigator & {
-    connection?: { effectiveType?: string; downlink?: number; rtt?: number };
-  };
-  const conn = nav.connection;
-  if (!conn) return false;
-  if (conn.effectiveType === 'slow-2g') return true;
-  if (conn.effectiveType === '2g' && (conn.downlink === undefined || conn.downlink < 0.25)) {
-    return true;
-  }
-  if (typeof conn.rtt === 'number' && conn.rtt > 2500) return true;
-  return false;
-}
-
 export async function probeNetworkConnectivity(
   signal?: AbortSignal,
-  strictWeakCheck = true
+  _strictWeakCheck = true,
+  timeoutMs = PROBE_TIMEOUT_MS
 ): Promise<void> {
-  if (!navigator.onLine) {
+  if (!navigator.onLine && !Capacitor.isNativePlatform()) {
     throw new OfflineError();
-  }
-  if (strictWeakCheck && isVeryWeakConnection()) {
-    throw new OfflineError('Weak internet — pending sync until connection improves');
   }
   try {
     // Lightweight probe to Google Drive API; any HTTP response (even 401) proves connectivity
     await fetchWithTimeout(
       `${DRIVE_API}/about?fields=user`,
       { method: 'GET', cache: 'no-store' },
-      PROBE_TIMEOUT_MS,
+      timeoutMs,
       signal
     );
   } catch (err) {
@@ -110,6 +121,19 @@ export async function probeNetworkConnectivity(
       throw err;
     }
     throw new OfflineError('Weak or unreachable internet — pending sync');
+  }
+}
+
+export async function isInternetReachable(
+  signal?: AbortSignal,
+  timeoutMs = 2_500
+): Promise<boolean> {
+  try {
+    await probeNetworkConnectivity(signal, true, timeoutMs);
+    return true;
+  } catch (err) {
+    if (err instanceof SyncCancelledError) throw err;
+    return false;
   }
 }
 
@@ -152,9 +176,49 @@ declare global {
 
 let cachedAccessToken: string | null = null;
 let tokenExpiresAt = 0;
+let inFlightRefreshPromise: Promise<string | null> | null = null;
+
+try {
+  const storedToken = localStorage.getItem(ACCESS_TOKEN_KEY);
+  const storedExp = Number(localStorage.getItem(ACCESS_TOKEN_EXP_KEY) || '0');
+  if (storedToken && Number.isFinite(storedExp) && Date.now() < storedExp - 30_000) {
+    cachedAccessToken = storedToken;
+    tokenExpiresAt = storedExp;
+  }
+} catch {
+  // Ignore storage read error
+}
 
 const DEFAULT_WEB_CLIENT_ID =
   '681528401198-9cg693hs9ojgn8m1i0daj54j5pgmu0bu.apps.googleusercontent.com';
+const DEFAULT_ANDROID_CLIENT_ID =
+  '681528401198-ts6k9kjseru4ev2fsej594o043g53bf4.apps.googleusercontent.com';
+const DEFAULT_IOS_CLIENT_ID =
+  '681528401198-ehrh5roct897hq90ui4uehri9a4c65bp.apps.googleusercontent.com';
+
+function persistAccessToken(token: string, expiresInSec?: number): void {
+  const expiresAt = Date.now() + (expiresInSec ?? 3600) * 1000;
+  cachedAccessToken = token;
+  tokenExpiresAt = expiresAt;
+  try {
+    localStorage.setItem(ACCESS_TOKEN_KEY, token);
+    localStorage.setItem(ACCESS_TOKEN_EXP_KEY, String(expiresAt));
+    localStorage.setItem(AUTH_LINKED_KEY, '1');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearAccessToken(): void {
+  cachedAccessToken = null;
+  tokenExpiresAt = 0;
+  try {
+    localStorage.removeItem(ACCESS_TOKEN_KEY);
+    localStorage.removeItem(ACCESS_TOKEN_EXP_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function getGoogleClientId(): string {
   const stored = localStorage.getItem(CLIENT_ID_STORAGE_KEY)?.trim();
@@ -180,10 +244,14 @@ export function getGoogleAndroidClientId(): string {
     if (iosStored) return iosStored;
     const iosEnv = (import.meta.env.VITE_GOOGLE_IOS_CLIENT_ID as string | undefined)?.trim();
     if (iosEnv) return iosEnv;
+    return DEFAULT_IOS_CLIENT_ID;
   }
   const stored = localStorage.getItem(ANDROID_CLIENT_ID_STORAGE_KEY)?.trim();
   if (stored) return stored;
-  return (import.meta.env.VITE_GOOGLE_ANDROID_CLIENT_ID as string | undefined)?.trim() || '';
+  return (
+    (import.meta.env.VITE_GOOGLE_ANDROID_CLIENT_ID as string | undefined)?.trim() ||
+    DEFAULT_ANDROID_CLIENT_ID
+  );
 }
 
 export function setGoogleAndroidClientId(clientId: string): void {
@@ -205,13 +273,48 @@ export function hasStoredGoogleAuth(): boolean {
   return hasValidAccessToken() || Boolean(localStorage.getItem(REFRESH_TOKEN_KEY));
 }
 
+export function hasEverLinkedGoogleAuth(): boolean {
+  return hasStoredGoogleAuth() || localStorage.getItem(AUTH_LINKED_KEY) === '1';
+}
+
+export function getStoredGoogleEmail(): string {
+  return (localStorage.getItem(ACCOUNT_EMAIL_KEY) || '').trim();
+}
+
+async function fetchAndCacheGoogleUserEmail(
+  token: string,
+  signal?: AbortSignal
+): Promise<string> {
+  try {
+    const res = await fetchWithTimeout(
+      `${DRIVE_API}/about?fields=user(emailAddress,displayName)`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      DRIVE_JSON_TIMEOUT_MS,
+      signal
+    );
+    if (!res.ok) return getStoredGoogleEmail();
+    const data = (await res.json()) as {
+      user?: { emailAddress?: string; displayName?: string };
+    };
+    const email = data.user?.emailAddress?.trim() || '';
+    if (email) {
+      localStorage.setItem(ACCOUNT_EMAIL_KEY, email);
+    }
+    return email || getStoredGoogleEmail();
+  } catch {
+    return getStoredGoogleEmail();
+  }
+}
+
 export function signOutGoogle(): void {
   if (cachedAccessToken && window.google?.accounts?.oauth2) {
     window.google.accounts.oauth2.revoke(cachedAccessToken, () => {});
   }
-  cachedAccessToken = null;
-  tokenExpiresAt = 0;
+  clearAccessToken();
   localStorage.removeItem(REFRESH_TOKEN_KEY);
+  localStorage.removeItem(ACCOUNT_EMAIL_KEY);
+  localStorage.removeItem(AUTH_LINKED_KEY);
+  clearCachedRootFolder();
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -236,35 +339,74 @@ async function refreshNativeAccessToken(
   androidClientId: string,
   signal?: AbortSignal
 ): Promise<string | null> {
+  if (inFlightRefreshPromise) {
+    return inFlightRefreshPromise;
+  }
   const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
   if (!refreshToken) return null;
-  const body = new URLSearchParams({
-    client_id: androidClientId,
-    grant_type: 'refresh_token',
-    refresh_token: refreshToken,
-  });
-  const res = await fetchWithTimeout(
-    'https://oauth2.googleapis.com/token',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    },
-    TOKEN_REFRESH_TIMEOUT_MS,
-    signal
-  );
-  if (!res.ok) {
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-    return null;
+
+  inFlightRefreshPromise = (async () => {
+    const body = new URLSearchParams({
+      client_id: androidClientId,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    });
+    const res = await fetchWithTimeout(
+      'https://oauth2.googleapis.com/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      },
+      TOKEN_REFRESH_TIMEOUT_MS,
+      signal
+    );
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+      if (
+        res.status === 400 &&
+        (errData.error === 'invalid_grant' || errData.error === 'unauthorized_client')
+      ) {
+        localStorage.removeItem(REFRESH_TOKEN_KEY);
+        clearAccessToken();
+        return null;
+      }
+      throw new OfflineError('Unable to refresh Google session right now — will retry');
+    }
+    const data = (await res.json()) as TokenResponse;
+    if (!data.access_token) return null;
+    persistAccessToken(data.access_token, data.expires_in);
+    if (data.refresh_token) {
+      localStorage.setItem(REFRESH_TOKEN_KEY, data.refresh_token);
+    }
+    return data.access_token;
+  })();
+
+  try {
+    return await inFlightRefreshPromise;
+  } finally {
+    inFlightRefreshPromise = null;
   }
-  const data = (await res.json()) as TokenResponse;
-  if (!data.access_token) return null;
-  cachedAccessToken = data.access_token;
-  tokenExpiresAt = Date.now() + (data.expires_in ?? 3600) * 1000;
-  return data.access_token;
 }
 
-async function requestNativeAndroidAccessToken(signal?: AbortSignal): Promise<string> {
+function matchesNativeRedirectUri(eventUrl: string, expectedRedirectUri: string): boolean {
+  if (eventUrl.startsWith(expectedRedirectUri)) return true;
+  try {
+    const actual = new URL(eventUrl);
+    const expected = new URL(expectedRedirectUri);
+    return (
+      actual.protocol === expected.protocol &&
+      actual.pathname.includes('oauth2redirect')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function requestNativeAndroidAccessToken(
+  interactive: boolean,
+  signal?: AbortSignal
+): Promise<string> {
   const androidClientId = getGoogleAndroidClientId();
   if (!androidClientId) {
     throw new Error(
@@ -274,6 +416,10 @@ async function requestNativeAndroidAccessToken(signal?: AbortSignal): Promise<st
 
   const refreshed = await refreshNativeAccessToken(androidClientId, signal);
   if (refreshed) return refreshed;
+
+  if (!interactive) {
+    throw new AuthRequiredError('Google session expired — tap Reconnect to sync pending notes.');
+  }
 
   const redirectUri = getNativeRedirectUri(androidClientId);
   const { verifier, challenge } = await generatePkcePair();
@@ -289,14 +435,21 @@ async function requestNativeAndroidAccessToken(signal?: AbortSignal): Promise<st
 
   const code = await new Promise<string>((resolve, reject) => {
     let settled = false;
-    let handlePromise: Promise<{ remove: () => Promise<void> }> | null = null;
+    let urlHandle: { remove: () => Promise<void> } | null = null;
+    let browserFinishHandle: { remove: () => Promise<void> } | null = null;
+    let cancelGraceTimer: number | null = null;
 
     const cleanup = () => {
+      if (cancelGraceTimer !== null) {
+        window.clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = null;
+      }
       void Browser.close().catch(() => {});
-      void handlePromise?.then((h) => h.remove()).catch(() => {});
+      void urlHandle?.remove().catch(() => {});
+      void browserFinishHandle?.remove().catch(() => {});
     };
 
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       if (!settled) {
         settled = true;
         cleanup();
@@ -304,27 +457,44 @@ async function requestNativeAndroidAccessToken(signal?: AbortSignal): Promise<st
       }
     }, 120_000);
 
-    handlePromise = CapApp.addListener('appUrlOpen', (event) => {
-      if (!event.url.startsWith(redirectUri)) return;
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
+    const setupAndOpen = async () => {
+      urlHandle = await CapApp.addListener('appUrlOpen', (event) => {
+        if (!matchesNativeRedirectUri(event.url, redirectUri)) return;
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        cleanup();
 
-      const parsed = new URL(event.url);
-      const err = parsed.searchParams.get('error');
-      const authCode = parsed.searchParams.get('code');
-      if (err || !authCode) {
-        reject(new Error(err || 'Authorization code missing'));
-        return;
-      }
-      resolve(authCode);
-    });
+        const parsed = new URL(event.url);
+        const err = parsed.searchParams.get('error');
+        const authCode = parsed.searchParams.get('code');
+        if (err || !authCode) {
+          reject(new Error(err || 'Authorization code missing'));
+          return;
+        }
+        resolve(authCode);
+      });
 
-    void Browser.open({ url: authUrl.toString() }).catch((err) => {
+      browserFinishHandle = await Browser.addListener('browserFinished', () => {
+        if (settled || cancelGraceTimer !== null) return;
+        // Android Chrome Custom Tabs can emit browserFinished slightly before appUrlOpen arrives
+        cancelGraceTimer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timer);
+            cleanup();
+            reject(new Error('Google Sign-In was cancelled.'));
+          }
+        }, 1500);
+      });
+
+      await Browser.open({ url: authUrl.toString() });
+    };
+
+    void setupAndOpen().catch((err) => {
       if (!settled) {
         settled = true;
-        clearTimeout(timer);
+        window.clearTimeout(timer);
         cleanup();
         reject(err);
       }
@@ -354,11 +524,12 @@ async function requestNativeAndroidAccessToken(signal?: AbortSignal): Promise<st
     throw new Error(tokenData.error_description || tokenData.error || 'Token exchange failed');
   }
 
-  cachedAccessToken = tokenData.access_token;
-  tokenExpiresAt = Date.now() + (tokenData.expires_in ?? 3600) * 1000;
+  persistAccessToken(tokenData.access_token, tokenData.expires_in);
   if (tokenData.refresh_token) {
     localStorage.setItem(REFRESH_TOKEN_KEY, tokenData.refresh_token);
   }
+  localStorage.setItem(AUTH_LINKED_KEY, '1');
+  void fetchAndCacheGoogleUserEmail(tokenData.access_token);
   return tokenData.access_token;
 }
 
@@ -374,7 +545,7 @@ export function requestGoogleAccessToken(
   }
 
   if (Capacitor.isNativePlatform()) {
-    return requestNativeAndroidAccessToken(signal);
+    return requestNativeAndroidAccessToken(interactive, signal);
   }
 
   const clientId = getGoogleClientId();
@@ -400,8 +571,8 @@ export function requestGoogleAccessToken(
           reject(new Error(resp.error_description || resp.error || 'OAuth sign-in failed'));
           return;
         }
-        cachedAccessToken = resp.access_token;
-        tokenExpiresAt = Date.now() + (resp.expires_in ?? 3600) * 1000;
+        persistAccessToken(resp.access_token, resp.expires_in);
+        void fetchAndCacheGoogleUserEmail(resp.access_token);
         resolve(resp.access_token);
       },
     });
@@ -414,15 +585,28 @@ async function driveFetch(
   token: string,
   init: RequestInit = {},
   timeoutMs = DRIVE_JSON_TIMEOUT_MS,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allow401Retry = true
 ): Promise<Response> {
+  const activeToken = cachedAccessToken && hasValidAccessToken() ? cachedAccessToken : token;
   const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${token}`);
+  headers.set('Authorization', `Bearer ${activeToken}`);
   const res = await fetchWithTimeout(url, { ...init, headers }, timeoutMs, signal);
+
   if (res.status === 401) {
-    cachedAccessToken = null;
-    tokenExpiresAt = 0;
+    clearAccessToken();
+    if (allow401Retry && Capacitor.isNativePlatform()) {
+      const refreshed = await refreshNativeAccessToken(getGoogleAndroidClientId(), signal);
+      if (refreshed) {
+        return driveFetch(url, refreshed, init, timeoutMs, signal, false);
+      }
+      throw new AuthRequiredError('Google session expired — tap Reconnect to continue syncing.');
+    }
+    if (allow401Retry) {
+      throw new AuthRequiredError('Google session expired — tap Reconnect to continue syncing.');
+    }
   }
+
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(`Drive API ${res.status}: ${body || res.statusText}`);
@@ -444,20 +628,20 @@ async function findFolder(
   const q = `name = '${escapeDriveQuery(
     name
   )}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false${parentClause}`;
-  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`;
+  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`;
   const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
   return data.files?.[0]?.id ?? null;
 }
 
-async function ensureFolder(
+async function ensureFolderWithStatus(
   token: string,
   name: string,
   parentId?: string,
   signal?: AbortSignal
-): Promise<string> {
+): Promise<{ id: string; isNew: boolean }> {
   const existing = await findFolder(token, name, parentId, signal);
-  if (existing) return existing;
+  if (existing) return { id: existing, isNew: false };
 
   const metadata: Record<string, unknown> = {
     name,
@@ -468,7 +652,7 @@ async function ensureFolder(
   }
 
   const res = await driveFetch(
-    `${DRIVE_API}/files?fields=id`,
+    `${DRIVE_API}/files?fields=id&supportsAllDrives=true`,
     token,
     {
       method: 'POST',
@@ -479,20 +663,32 @@ async function ensureFolder(
     signal
   );
   const created = (await res.json()) as { id: string };
-  return created.id;
+  return { id: created.id, isNew: true };
+}
+
+async function ensureFolder(
+  token: string,
+  name: string,
+  parentId?: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const { id } = await ensureFolderWithStatus(token, name, parentId, signal);
+  return id;
 }
 
 async function listChildFolders(
   token: string,
   parentId: string,
   signal?: AbortSignal
-): Promise<Array<{ id: string; name: string }>> {
+): Promise<Array<{ id: string; name: string; modifiedTime?: string }>> {
   const q = `'${escapeDriveQuery(
     parentId
   )}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`;
+  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true`;
   const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
-  const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
+  const data = (await res.json()) as {
+    files?: Array<{ id: string; name: string; modifiedTime?: string }>;
+  };
   return data.files ?? [];
 }
 
@@ -500,12 +696,37 @@ async function listFilesInFolder(
   token: string,
   folderId: string,
   signal?: AbortSignal
-): Promise<Array<{ id: string; name: string }>> {
+): Promise<Array<{ id: string; name: string; modifiedTime?: string }>> {
   const q = `'${escapeDriveQuery(folderId)}' in parents and trashed = false`;
-  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=100`;
+  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`;
   const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
-  const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
+  const data = (await res.json()) as {
+    files?: Array<{ id: string; name: string; modifiedTime?: string }>;
+  };
   return data.files ?? [];
+}
+
+async function listRemoteSessionJsonFiles(
+  token: string,
+  signal?: AbortSignal
+): Promise<Array<{ id: string; parents?: string[]; modifiedTime?: string }>> {
+  const q = `name = 'session.json' and trashed = false`;
+  const results: Array<{ id: string; parents?: string[]; modifiedTime?: string }> = [];
+  let pageToken: string | undefined;
+  // Fetch up to 3 pages (600 notes) ordered newest modified first
+  for (let page = 0; page < 3; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,parents,modifiedTime),nextPageToken&orderBy=modifiedTime%20desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true${tokenParam}`;
+    const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
+    const data = (await res.json()) as {
+      files?: Array<{ id: string; parents?: string[]; modifiedTime?: string }>;
+      nextPageToken?: string;
+    };
+    if (data.files) results.push(...data.files);
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return results;
 }
 
 async function downloadFileBlob(
@@ -514,7 +735,7 @@ async function downloadFileBlob(
   signal?: AbortSignal
 ): Promise<Blob> {
   const res = await driveFetch(
-    `${DRIVE_API}/files/${fileId}?alt=media`,
+    `${DRIVE_API}/files/${fileId}?alt=media&supportsAllDrives=true`,
     token,
     {},
     DRIVE_UPLOAD_TIMEOUT_MS,
@@ -532,10 +753,75 @@ async function findFileInFolder(
   const q = `name = '${escapeDriveQuery(fileName)}' and '${escapeDriveQuery(
     folderId
   )}' in parents and trashed = false`;
-  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`;
+  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`;
   const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string }> };
   return data.files?.[0]?.id ?? null;
+}
+
+async function uploadResumableFile(
+  token: string,
+  opts: {
+    name: string;
+    mimeType: string;
+    blob: Blob;
+    folderId: string;
+    existingFileId?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<{ id: string; modifiedTime?: string }> {
+  const metadata: Record<string, unknown> = {
+    name: opts.name,
+    mimeType: opts.mimeType,
+  };
+  if (!opts.existingFileId) {
+    metadata.parents = [opts.folderId];
+  }
+
+  const initUrl = opts.existingFileId
+    ? `${DRIVE_UPLOAD_API}/files/${opts.existingFileId}?uploadType=resumable&supportsAllDrives=true&fields=id,modifiedTime`
+    : `${DRIVE_UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true&fields=id,modifiedTime`;
+
+  const initRes = await driveFetch(
+    initUrl,
+    token,
+    {
+      method: opts.existingFileId ? 'PATCH' : 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': opts.mimeType,
+        'X-Upload-Content-Length': String(opts.blob.size),
+      },
+      body: JSON.stringify(metadata),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
+
+  const uploadLocation = initRes.headers.get('Location');
+  if (!uploadLocation) {
+    throw new Error('Drive resumable upload did not return Location header');
+  }
+
+  const putRes = await fetchWithTimeout(
+    uploadLocation,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': opts.mimeType,
+      },
+      body: opts.blob,
+    },
+    DRIVE_RESUMABLE_UPLOAD_TIMEOUT_MS,
+    signal
+  );
+
+  if (!putRes.ok) {
+    const body = await putRes.text().catch(() => '');
+    throw new Error(`Drive API ${putRes.status}: ${body || putRes.statusText}`);
+  }
+  const data = (await putRes.json()) as { id: string; modifiedTime?: string };
+  return { id: data.id, modifiedTime: data.modifiedTime };
 }
 
 async function uploadMultipartFile(
@@ -548,44 +834,63 @@ async function uploadMultipartFile(
     existingFileId?: string | null;
   },
   signal?: AbortSignal
-): Promise<string> {
-  const boundary = `-------linelog_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const metadata: Record<string, unknown> = {
-    name: opts.name,
-    mimeType: opts.mimeType,
+): Promise<{ id: string; modifiedTime?: string }> {
+  const doUpload = async (existingFileId?: string | null) => {
+    const effectiveOpts = { ...opts, existingFileId };
+    if (effectiveOpts.blob.size > RESUMABLE_THRESHOLD_BYTES) {
+      return uploadResumableFile(token, effectiveOpts, signal);
+    }
+
+    const boundary = `-------linelog_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const metadata: Record<string, unknown> = {
+      name: effectiveOpts.name,
+      mimeType: effectiveOpts.mimeType,
+    };
+    if (!effectiveOpts.existingFileId) {
+      metadata.parents = [effectiveOpts.folderId];
+    }
+
+    const preamble =
+      `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${JSON.stringify(metadata)}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Type: ${effectiveOpts.mimeType}\r\n\r\n`;
+    const epilogue = `\r\n--${boundary}--`;
+
+    const multipartBody = new Blob([preamble, effectiveOpts.blob, epilogue], {
+      type: `multipart/related; boundary=${boundary}`,
+    });
+
+    const url = effectiveOpts.existingFileId
+      ? `${DRIVE_UPLOAD_API}/files/${effectiveOpts.existingFileId}?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime`
+      : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime`;
+
+    const res = await driveFetch(
+      url,
+      token,
+      {
+        method: effectiveOpts.existingFileId ? 'PATCH' : 'POST',
+        headers: {
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body: multipartBody,
+      },
+      DRIVE_UPLOAD_TIMEOUT_MS,
+      signal
+    );
+    const data = (await res.json()) as { id: string; modifiedTime?: string };
+    return { id: data.id, modifiedTime: data.modifiedTime };
   };
-  if (!opts.existingFileId) {
-    metadata.parents = [opts.folderId];
+
+  try {
+    return await doUpload(opts.existingFileId);
+  } catch (err) {
+    if (opts.existingFileId && err instanceof Error && err.message.includes('Drive API 404')) {
+      return doUpload(null);
+    }
+    throw err;
   }
-
-  const preamble =
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    `${JSON.stringify(metadata)}\r\n` +
-    `--${boundary}\r\n` +
-    `Content-Type: ${opts.mimeType}\r\n\r\n`;
-  const epilogue = `\r\n--${boundary}--`;
-
-  const multipartBody = new Blob([preamble, opts.blob, epilogue], {
-    type: `multipart/related; boundary=${boundary}`,
-  });
-
-  const url = opts.existingFileId
-    ? `${DRIVE_UPLOAD_API}/files/${opts.existingFileId}?uploadType=multipart&fields=id`
-    : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`;
-
-  const res = await driveFetch(
-    url,
-    token,
-    {
-      method: opts.existingFileId ? 'PATCH' : 'POST',
-      body: multipartBody,
-    },
-    DRIVE_UPLOAD_TIMEOUT_MS,
-    signal
-  );
-  const data = (await res.json()) as { id: string };
-  return data.id;
 }
 
 function mergeSessionJson(
@@ -648,6 +953,30 @@ function mergeSessionJson(
   return { merged, hasRemoteAdditions, deletedSet };
 }
 
+export function sessionNeedsUpload(session: LocalSession): boolean {
+  return (
+    !session.drive_json_file_id ||
+    Boolean(session.local_dirty) ||
+    session.entries.some((e) => e.sync_status !== 'synced')
+  );
+}
+
+export function countPendingWork(sessions: LocalSession[]): {
+  pendingSessions: number;
+  pendingEntries: number;
+} {
+  let pendingSessions = 0;
+  let pendingEntries = 0;
+  for (const s of sessions) {
+    const unsyncedEntries = s.entries.filter((e) => e.sync_status !== 'synced').length;
+    if (unsyncedEntries > 0 || !s.drive_json_file_id || Boolean(s.local_dirty)) {
+      pendingSessions++;
+      pendingEntries += Math.max(unsyncedEntries, s.local_dirty || !s.drive_json_file_id ? 1 : 0);
+    }
+  }
+  return { pendingSessions, pendingEntries };
+}
+
 async function cleanupDeletedImages(
   sessionId: string,
   entries: LocalSession['entries'],
@@ -655,17 +984,115 @@ async function cleanupDeletedImages(
 ): Promise<void> {
   if (deletedSet.size === 0) return;
   const localImgs = await db.images.where('session_id').equals(sessionId).toArray();
-  const activeImageFiles = new Set(
-    entries.filter((e) => e.type === 'image_note').map((e) => e.image_file)
-  );
+  const activeMediaFiles = new Set<string>();
+  for (const e of entries) {
+    if (e.type === 'image_note') activeMediaFiles.add(e.image_file);
+    else if (e.type === 'video_note' && e.video_file) activeMediaFiles.add(e.video_file);
+  }
   for (const img of localImgs) {
-    if (!activeImageFiles.has(img.image_file)) {
-      const entryIdFromFile = img.image_file.replace(/_annot\.png$/i, '');
+    if (!activeMediaFiles.has(img.image_file)) {
+      const entryIdFromFile = img.image_file
+        .replace(/_annot\.(png|jpe?g|webp)$/i, '')
+        .replace(/_video\.[a-z0-9]+$/i, '');
       if (deletedSet.has(entryIdFromFile)) {
         await db.images.delete(img.key);
       }
     }
   }
+}
+
+function inferImageMime(fileName: string, blob?: Blob): string {
+  if (blob?.type) return blob.type;
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/png';
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+/**
+ * Merges a freshly uploaded/synced session snapshot back into whatever is currently
+ * stored in IndexedDB so concurrent local edits (e.g. a 2nd image added while the 1st
+ * image was mid-upload) are NEVER overwritten or lost.
+ */
+function reconcileSyncedWithCurrentDb(
+  currentInDb: LocalSession,
+  syncedSnapshot: LocalSession,
+  uploadedEntryVersions: Map<string, string | undefined>
+): LocalSession {
+  const deletedIds = Array.from(
+    new Set([...(syncedSnapshot.deleted_ids || []), ...(currentInDb.deleted_ids || [])])
+  );
+  const deletedSet = new Set(deletedIds);
+
+  const seenIds = new Set<string>();
+  const finalEntries: LocalSession['entries'] = [];
+  let hasRemainingLocalChanges = false;
+
+  // Start from syncedSnapshot order, upgrading any entry that was modified concurrently in DB
+  for (const se of syncedSnapshot.entries) {
+    if (deletedSet.has(se.id)) continue;
+    seenIds.add(se.id);
+    const ce = currentInDb.entries.find((e) => e.id === se.id);
+    if (ce && ce.sync_status !== 'synced') {
+      const uploadedVersion = uploadedEntryVersions.get(ce.id);
+      const changedSinceUpload =
+        !uploadedEntryVersions.has(ce.id) || (ce.updated_at || '') !== (uploadedVersion || '');
+      if (changedSinceUpload) {
+        finalEntries.push(ce);
+        hasRemainingLocalChanges = true;
+        continue;
+      }
+    }
+    finalEntries.push({ ...se, sync_status: 'synced' as const });
+  }
+
+  // Append any brand-new entries added locally to currentInDb while upload was in flight
+  for (const ce of currentInDb.entries) {
+    if (deletedSet.has(ce.id) || seenIds.has(ce.id)) continue;
+    seenIds.add(ce.id);
+    finalEntries.push(ce);
+    if (ce.sync_status !== 'synced') {
+      hasRemainingLocalChanges = true;
+    }
+  }
+
+  const localHasNewerDeletions = (currentInDb.deleted_ids || []).some(
+    (id) => !(syncedSnapshot.deleted_ids || []).includes(id)
+  );
+  const localMetaNewer = (currentInDb.updated_at || '') > (syncedSnapshot.updated_at || '');
+  if (localMetaNewer || localHasNewerDeletions) {
+    hasRemainingLocalChanges = true;
+  }
+
+  const metaSource = localMetaNewer ? currentInDb : syncedSnapshot;
+  return {
+    ...syncedSnapshot,
+    title: metaSource.title,
+    tags: metaSource.tags,
+    topic: metaSource.topic,
+    pinned: metaSource.pinned,
+    shared_team: metaSource.shared_team,
+    updated_at: localMetaNewer ? currentInDb.updated_at : syncedSnapshot.updated_at,
+    ...(deletedIds.length > 0 ? { deleted_ids: deletedIds } : { deleted_ids: undefined }),
+    entries: finalEntries,
+    local_dirty: hasRemainingLocalChanges,
+  };
 }
 
 async function uploadSessionPending(
@@ -674,122 +1101,232 @@ async function uploadSessionPending(
   session: LocalSession,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
-): Promise<LocalSession> {
-  const hasPendingLocal =
-    !session.drive_json_file_id ||
-    session.entries.some((e) => e.sync_status !== 'synced') ||
-    (session.deleted_ids && session.deleted_ids.length > 0);
+): Promise<{ session: LocalSession; uploaded: boolean }> {
+  if (signal?.aborted) throw new SyncCancelledError();
+  // Always start from the freshest DB state so rapid saves aren't missed
+  let workingSession = (await db.sessions.get(session.session_id)) || session;
+  if (!sessionNeedsUpload(workingSession)) {
+    return { session: workingSession, uploaded: false };
+  }
 
-  if (!hasPendingLocal) return session;
+  let sessionFolderId = workingSession.drive_folder_id || '';
+  let isNewFolder = false;
+  if (!sessionFolderId) {
+    const ensured = await ensureFolderWithStatus(
+      token,
+      workingSession.folder_name,
+      noteSyncRootId,
+      signal
+    );
+    sessionFolderId = ensured.id;
+    isNewFolder = ensured.isNew;
+  }
 
-  const sessionFolderId =
-    session.drive_folder_id ||
-    (await ensureFolder(token, session.folder_name, noteSyncRootId, signal));
+  // Pre-fetch folder listing ONCE if needed (skip completely for brand-new offline folders)
+  let remoteFileByName = new Map<string, string>();
+  let listedRemoteFolder = isNewFolder;
+  const needsRemoteLookup =
+    !isNewFolder &&
+    (!workingSession.drive_json_file_id ||
+      workingSession.entries.some(
+        (e) => e.sync_status !== 'synced' && (e.type === 'image_note' || e.type === 'video_note')
+      ));
 
-  // Upload any unsynced image blobs
-  const updatedEntries = [...session.entries];
-  for (let i = 0; i < updatedEntries.length; i++) {
-    if (signal?.aborted) throw new SyncCancelledError();
-    const entry = updatedEntries[i];
-    if (entry.type === 'image_note' && entry.sync_status !== 'synced') {
-      const imgKey = `${session.session_id}::${entry.image_file}`;
-      const imgRecord = await db.images.get(imgKey);
-      if (imgRecord) {
-        onProgress?.(`Uploading ${entry.image_file}...`);
-        const existingId =
-          imgRecord.drive_file_id ||
-          (await findFileInFolder(token, entry.image_file, sessionFolderId, signal));
-        const fileId = await uploadMultipartFile(
-          token,
-          {
-            name: entry.image_file,
-            mimeType: 'image/png',
+  if (needsRemoteLookup) {
+    const files = await listFilesInFolder(token, sessionFolderId, signal);
+    remoteFileByName = new Map(files.map((f) => [f.name, f.id]));
+    listedRemoteFolder = true;
+  }
+
+  const initialExistingJsonId = isNewFolder
+    ? null
+    : workingSession.drive_json_file_id || remoteFileByName.get('session.json') || null;
+  // Download existing remote session.json in parallel with media uploads
+  const parallelRemoteJsonPromise = initialExistingJsonId
+    ? downloadFileBlob(token, initialExistingJsonId, signal)
+        .then((b) => b.text())
+        .catch((err) => {
+          if (err instanceof SyncCancelledError) throw err;
+          return null;
+        })
+    : null;
+
+  // Upload any unsynced media blobs in parallel (concurrency = 3).
+  // Re-read DB after each pass so if the user added another photo mid-upload, we pick it up too!
+  const uploadedEntryVersions = new Map<string, string | undefined>();
+  for (let pass = 0; pass < 5; pass++) {
+    const fresh = await db.sessions.get(workingSession.session_id);
+    if (!fresh) {
+      return { session: workingSession, uploaded: false };
+    }
+    workingSession = fresh;
+
+    const entriesToProcess = workingSession.entries.filter((entry) => {
+      const prevUploadedVersion = uploadedEntryVersions.get(entry.id);
+      const alreadyUploadedThisVersion =
+        uploadedEntryVersions.has(entry.id) &&
+        (prevUploadedVersion || '') === (entry.updated_at || '');
+      return entry.sync_status !== 'synced' && !alreadyUploadedThisVersion;
+    });
+
+    if (entriesToProcess.length === 0) break;
+
+    const mediaTasks: Array<{
+      entryId: string;
+      updatedAt: string | undefined;
+      key: string;
+      fileName: string;
+      mimeType: string;
+      blob: Blob;
+      existingId?: string | null;
+    }> = [];
+
+    for (const entry of entriesToProcess) {
+      if (signal?.aborted) throw new SyncCancelledError();
+      if (entry.type === 'image_note') {
+        const imgKey = `${workingSession.session_id}::${entry.image_file}`;
+        const imgRecord = await db.images.get(imgKey);
+        if (imgRecord) {
+          const existingId =
+            imgRecord.drive_file_id ||
+            remoteFileByName.get(entry.image_file) ||
+            (isNewFolder || listedRemoteFolder
+              ? null
+              : await findFileInFolder(token, entry.image_file, sessionFolderId, signal));
+          mediaTasks.push({
+            entryId: entry.id,
+            updatedAt: entry.updated_at,
+            key: imgKey,
+            fileName: entry.image_file,
+            mimeType: inferImageMime(entry.image_file, imgRecord.blob),
             blob: imgRecord.blob,
-            folderId: sessionFolderId,
-            existingFileId: existingId,
-          },
-          signal
-        );
-        await db.images.update(imgKey, {
-          sync_status: 'synced',
-          drive_file_id: fileId,
-        });
-      }
-      updatedEntries[i] = { ...entry, sync_status: 'synced' };
-    } else if (entry.type === 'video_note' && entry.video_file && entry.sync_status !== 'synced') {
-      const vidKey = `${session.session_id}::${entry.video_file}`;
-      const vidRecord = await db.images.get(vidKey);
-      if (vidRecord) {
-        onProgress?.(`Uploading ${entry.video_file}...`);
-        const existingId =
-          vidRecord.drive_file_id ||
-          (await findFileInFolder(token, entry.video_file, sessionFolderId, signal));
-        const fileId = await uploadMultipartFile(
-          token,
-          {
-            name: entry.video_file,
+            existingId,
+          });
+        } else {
+          uploadedEntryVersions.set(entry.id, entry.updated_at);
+        }
+      } else if (entry.type === 'video_note' && entry.video_file) {
+        const vidKey = `${workingSession.session_id}::${entry.video_file}`;
+        const vidRecord = await db.images.get(vidKey);
+        if (vidRecord) {
+          const existingId =
+            vidRecord.drive_file_id ||
+            remoteFileByName.get(entry.video_file) ||
+            (isNewFolder || listedRemoteFolder
+              ? null
+              : await findFileInFolder(token, entry.video_file, sessionFolderId, signal));
+          mediaTasks.push({
+            entryId: entry.id,
+            updatedAt: entry.updated_at,
+            key: vidKey,
+            fileName: entry.video_file,
             mimeType: entry.mime_type || vidRecord.blob.type || 'video/mp4',
             blob: vidRecord.blob,
+            existingId,
+          });
+        } else {
+          uploadedEntryVersions.set(entry.id, entry.updated_at);
+        }
+      } else {
+        uploadedEntryVersions.set(entry.id, entry.updated_at);
+      }
+    }
+
+    if (mediaTasks.length > 0) {
+      onProgress?.(`Uploading ${mediaTasks.length} media file(s)...`);
+      await runWithConcurrency(mediaTasks, 3, async (task) => {
+        if (signal?.aborted) throw new SyncCancelledError();
+        onProgress?.(`Uploading ${task.fileName}...`);
+        const uploaded = await uploadMultipartFile(
+          token,
+          {
+            name: task.fileName,
+            mimeType: task.mimeType,
+            blob: task.blob,
             folderId: sessionFolderId,
-            existingFileId: existingId,
+            existingFileId: task.existingId,
           },
           signal
         );
-        await db.images.update(vidKey, {
+        await db.images.update(task.key, {
           sync_status: 'synced',
-          drive_file_id: fileId,
+          drive_file_id: uploaded.id,
         });
-      }
-      updatedEntries[i] = { ...entry, sync_status: 'synced' };
-    } else if (entry.sync_status !== 'synced') {
-      updatedEntries[i] = { ...entry, sync_status: 'synced' };
+        uploadedEntryVersions.set(task.entryId, task.updatedAt);
+      });
     }
   }
 
+  // Re-read once more right before building session.json
+  const latestBeforeJson = (await db.sessions.get(workingSession.session_id)) || workingSession;
+  const updatedEntries = latestBeforeJson.entries.map((entry) => {
+    if (entry.sync_status === 'synced') return entry;
+    if (
+      uploadedEntryVersions.has(entry.id) &&
+      (uploadedEntryVersions.get(entry.id) || '') === (entry.updated_at || '')
+    ) {
+      return { ...entry, sync_status: 'synced' as const };
+    }
+    return entry;
+  });
+
   let syncedSession: LocalSession = {
-    ...session,
+    ...latestBeforeJson,
     drive_folder_id: sessionFolderId,
     entries: updatedEntries,
   };
 
-  onProgress?.(`Uploading ${session.title}...`);
+  onProgress?.(`Uploading ${syncedSession.title}...`);
   const existingJsonId =
+    initialExistingJsonId ||
     syncedSession.drive_json_file_id ||
-    (await findFileInFolder(token, 'session.json', sessionFolderId, signal));
+    remoteFileByName.get('session.json') ||
+    (isNewFolder || listedRemoteFolder
+      ? null
+      : await findFileInFolder(token, 'session.json', sessionFolderId, signal));
 
   // Merge with remote session.json before overwriting so concurrent offline edits aren't lost
   if (existingJsonId) {
     try {
-      const remoteText = await (await downloadFileBlob(token, existingJsonId, signal)).text();
-      const remoteJson = JSON.parse(remoteText) as SessionJson;
-      const { merged, hasRemoteAdditions, deletedSet } = mergeSessionJson(syncedSession, remoteJson);
-      syncedSession = merged;
-      await cleanupDeletedImages(syncedSession.session_id, syncedSession.entries, deletedSet);
+      const remoteText = parallelRemoteJsonPromise
+        ? await parallelRemoteJsonPromise
+        : await (await downloadFileBlob(token, existingJsonId, signal)).text();
+      if (remoteText) {
+        const remoteJson = JSON.parse(remoteText) as SessionJson;
+        const { merged, hasRemoteAdditions, deletedSet } = mergeSessionJson(
+          syncedSession,
+          remoteJson
+        );
+        syncedSession = merged;
+        await cleanupDeletedImages(syncedSession.session_id, syncedSession.entries, deletedSet);
 
-      if (hasRemoteAdditions) {
-        const remoteFiles = await listFilesInFolder(token, sessionFolderId, signal);
-        for (const entry of syncedSession.entries) {
-          const mediaFile =
-            entry.type === 'image_note'
-              ? entry.image_file
-              : entry.type === 'video_note'
-                ? entry.video_file
-                : undefined;
-          if (mediaFile) {
-            const imgKey = `${syncedSession.session_id}::${mediaFile}`;
-            const existingImg = await db.images.get(imgKey);
-            if (!existingImg) {
-              const remoteImg = remoteFiles.find((f) => f.name === mediaFile);
-              if (remoteImg) {
-                const blob = await downloadFileBlob(token, remoteImg.id, signal);
-                await db.images.put({
-                  key: imgKey,
-                  session_id: syncedSession.session_id,
-                  image_file: mediaFile,
-                  blob,
-                  sync_status: 'synced',
-                  drive_file_id: remoteImg.id,
-                });
+        if (hasRemoteAdditions) {
+          const remoteFiles = listedRemoteFolder
+            ? Array.from(remoteFileByName.entries()).map(([name, id]) => ({ name, id }))
+            : await listFilesInFolder(token, sessionFolderId, signal);
+          for (const entry of syncedSession.entries) {
+            const mediaFile =
+              entry.type === 'image_note'
+                ? entry.image_file
+                : entry.type === 'video_note'
+                  ? entry.video_file
+                  : undefined;
+            if (mediaFile) {
+              const imgKey = `${syncedSession.session_id}::${mediaFile}`;
+              const existingImg = await db.images.get(imgKey);
+              if (!existingImg) {
+                const remoteImg = remoteFiles.find((f) => f.name === mediaFile);
+                if (remoteImg) {
+                  const blob = await downloadFileBlob(token, remoteImg.id, signal);
+                  await db.images.put({
+                    key: imgKey,
+                    session_id: syncedSession.session_id,
+                    image_file: mediaFile,
+                    blob,
+                    sync_status: 'synced',
+                    drive_file_id: remoteImg.id,
+                  });
+                }
               }
             }
           }
@@ -804,7 +1341,7 @@ async function uploadSessionPending(
   const jsonBlob = new Blob([JSON.stringify(buildSessionJson(syncedSession), null, 2)], {
     type: 'application/json',
   });
-  const jsonFileId = await uploadMultipartFile(
+  const uploadedJson = await uploadMultipartFile(
     token,
     {
       name: 'session.json',
@@ -816,9 +1353,41 @@ async function uploadSessionPending(
     signal
   );
 
-  syncedSession.drive_json_file_id = jsonFileId;
-  await db.sessions.put(syncedSession);
-  return syncedSession;
+  syncedSession.drive_json_file_id = uploadedJson.id;
+  if (uploadedJson.modifiedTime) {
+    syncedSession.drive_json_modified_time = uploadedJson.modifiedTime;
+  }
+
+  // Atomically commit back to IndexedDB without clobbering any edits made during the upload
+  let committedSession = syncedSession;
+  await db.transaction('rw', db.sessions, async () => {
+    const currentInDb = await db.sessions.get(syncedSession.session_id);
+    if (!currentInDb) return; // Session was deleted locally while uploading
+    committedSession = reconcileSyncedWithCurrentDb(
+      currentInDb,
+      syncedSession,
+      uploadedEntryVersions
+    );
+    await db.sessions.put(committedSession);
+  });
+
+  return { session: committedSession, uploaded: true };
+}
+
+async function hasAllLocalMedia(session: LocalSession): Promise<boolean> {
+  for (const entry of session.entries) {
+    const mediaFile =
+      entry.type === 'image_note'
+        ? entry.image_file
+        : entry.type === 'video_note'
+          ? entry.video_file
+          : undefined;
+    if (mediaFile) {
+      const existing = await db.images.get(`${session.session_id}::${mediaFile}`);
+      if (!existing) return false;
+    }
+  }
+  return true;
 }
 
 async function pullUpdatesFromDrive(
@@ -826,24 +1395,90 @@ async function pullUpdatesFromDrive(
   noteSyncRootId: string,
   teamLabel?: string,
   onProgress?: (msg: string) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  onProgress?.('Checking updates from Drive...');
-  const remoteFolders = await listChildFolders(token, noteSyncRootId, signal);
-  const localSessions = await db.sessions.toArray();
-  const localByFolder = new Map(localSessions.map((s) => [s.folder_name, s]));
-  const localById = new Map(localSessions.map((s) => [s.session_id, s]));
+  signal?: AbortSignal,
+  opts?: { justUploadedFolderIds?: Set<string>; activeFolderName?: string }
+): Promise<number> {
+  onProgress?.('Checking latest updates from Drive...');
+  const [remoteFolders, remoteJsonFiles] = await Promise.all([
+    listChildFolders(token, noteSyncRootId, signal),
+    listRemoteSessionJsonFiles(token, signal),
+  ]);
 
+  const folderById = new Map<string, { id: string; name: string; modifiedTime?: string }>();
   for (const rf of remoteFolders) {
-    if (rf.name.startsWith('_')) continue;
+    if (!rf.name.startsWith('_')) {
+      folderById.set(rf.id, rf);
+    }
+  }
+
+  // Pair each session.json with its parent folder inside our sync root
+  const matchedRemotes: Array<{
+    folder: { id: string; name: string; modifiedTime?: string };
+    jsonFile: { id: string; modifiedTime?: string };
+  }> = [];
+  const seenFolderIds = new Set<string>();
+  for (const jf of remoteJsonFiles) {
+    const parentId = jf.parents?.find((p) => folderById.has(p));
+    if (!parentId || seenFolderIds.has(parentId)) continue;
+    seenFolderIds.add(parentId);
+    matchedRemotes.push({
+      folder: folderById.get(parentId)!,
+      jsonFile: { id: jf.id, modifiedTime: jf.modifiedTime },
+    });
+  }
+
+  // Prioritize active session first, then newest modified on Drive first
+  matchedRemotes.sort((a, b) => {
+    if (opts?.activeFolderName) {
+      const aActive = a.folder.name === opts.activeFolderName;
+      const bActive = b.folder.name === opts.activeFolderName;
+      if (aActive !== bActive) return aActive ? -1 : 1;
+    }
+    const mtDiff = (b.jsonFile.modifiedTime || '').localeCompare(a.jsonFile.modifiedTime || '');
+    if (mtDiff !== 0) return mtDiff;
+    return b.folder.name.localeCompare(a.folder.name);
+  });
+
+  const initialSessions = await db.sessions.toArray();
+  const localIdByFolderId = new Map<string, string>();
+  const localIdByFolderName = new Map<string, string>();
+  const localIdByJsonId = new Map<string, string>();
+  for (const s of initialSessions) {
+    if (s.drive_folder_id) localIdByFolderId.set(s.drive_folder_id, s.session_id);
+    if (s.folder_name) localIdByFolderName.set(s.folder_name, s.session_id);
+    if (s.drive_json_file_id) localIdByJsonId.set(s.drive_json_file_id, s.session_id);
+  }
+
+  let pulledCount = 0;
+
+  await runWithConcurrency(matchedRemotes, 3, async ({ folder: rf, jsonFile: remoteJsonFile }) => {
     if (signal?.aborted) throw new SyncCancelledError();
-    const files = await listFilesInFolder(token, rf.id, signal);
-    const remoteJsonFile = files.find((f) => f.name === 'session.json');
-    if (!remoteJsonFile) continue;
+    // Skip folders we literally just merged & uploaded in Step 1/2 of this sync
+    if (opts?.justUploadedFolderIds?.has(rf.id)) return;
+
+    // Fast path: skip unchanged old notes without downloading session.json or listing files
+    const matchedSessionId =
+      localIdByJsonId.get(remoteJsonFile.id) ||
+      localIdByFolderId.get(rf.id) ||
+      localIdByFolderName.get(rf.name);
+    if (matchedSessionId) {
+      const currentLocal = await db.sessions.get(matchedSessionId);
+      if (
+        currentLocal &&
+        currentLocal.drive_json_modified_time &&
+        remoteJsonFile.modifiedTime &&
+        currentLocal.drive_json_modified_time === remoteJsonFile.modifiedTime &&
+        (await hasAllLocalMedia(currentLocal))
+      ) {
+        return;
+      }
+    }
 
     const jsonText = await (await downloadFileBlob(token, remoteJsonFile.id, signal)).text();
     const remoteJson = JSON.parse(jsonText) as SessionJson;
-    const localMatch = localById.get(remoteJson.session_id) || localByFolder.get(rf.name);
+    const localMatch =
+      (await db.sessions.get(remoteJson.session_id)) ||
+      (matchedSessionId ? await db.sessions.get(matchedSessionId) : undefined);
 
     if (!localMatch) {
       onProgress?.(`Downloading ${remoteJson.title}...`);
@@ -855,6 +1490,11 @@ async function pullUpdatesFromDrive(
           sync_status: 'synced' as const,
         }));
 
+      const hasMediaEntries = normalizedEntries.some(
+        (e) => e.type === 'image_note' || (e.type === 'video_note' && Boolean(e.video_file))
+      );
+      const files = hasMediaEntries ? await listFilesInFolder(token, rf.id, signal) : [];
+      const mediaDownloadTasks: Array<{ mediaFile: string; remoteImgId: string }> = [];
       for (const entry of normalizedEntries) {
         const mediaFile =
           entry.type === 'image_note'
@@ -865,18 +1505,22 @@ async function pullUpdatesFromDrive(
         if (mediaFile) {
           const remoteImg = files.find((f) => f.name === mediaFile);
           if (remoteImg) {
-            const blob = await downloadFileBlob(token, remoteImg.id, signal);
-            await db.images.put({
-              key: `${remoteJson.session_id}::${mediaFile}`,
-              session_id: remoteJson.session_id,
-              image_file: mediaFile,
-              blob,
-              sync_status: 'synced',
-              drive_file_id: remoteImg.id,
-            });
+            mediaDownloadTasks.push({ mediaFile, remoteImgId: remoteImg.id });
           }
         }
       }
+
+      await runWithConcurrency(mediaDownloadTasks, 3, async (task) => {
+        const blob = await downloadFileBlob(token, task.remoteImgId, signal);
+        await db.images.put({
+          key: `${remoteJson.session_id}::${task.mediaFile}`,
+          session_id: remoteJson.session_id,
+          image_file: task.mediaFile,
+          blob,
+          sync_status: 'synced',
+          drive_file_id: task.remoteImgId,
+        });
+      });
 
       await db.sessions.put({
         ...remoteJson,
@@ -885,8 +1529,13 @@ async function pullUpdatesFromDrive(
         folder_name: rf.name,
         drive_folder_id: rf.id,
         drive_json_file_id: remoteJsonFile.id,
+        ...(remoteJsonFile.modifiedTime
+          ? { drive_json_modified_time: remoteJsonFile.modifiedTime }
+          : {}),
+        local_dirty: false,
       });
-      continue;
+      pulledCount++;
+      return;
     }
 
     const remoteDiffers =
@@ -894,12 +1543,27 @@ async function pullUpdatesFromDrive(
       remoteJson.entries.length !== localMatch.entries.length ||
       (remoteJson.deleted_ids?.length || 0) !== (localMatch.deleted_ids?.length || 0);
 
-    if (!remoteDiffers) continue;
+    if (!remoteDiffers) {
+      // Cache modifiedTime so future syncs skip this unchanged old note with 0 API calls
+      if (
+        remoteJsonFile.modifiedTime &&
+        localMatch.drive_json_modified_time !== remoteJsonFile.modifiedTime
+      ) {
+        await db.sessions.update(localMatch.session_id, {
+          drive_folder_id: rf.id,
+          drive_json_file_id: remoteJsonFile.id,
+          drive_json_modified_time: remoteJsonFile.modifiedTime,
+        });
+      }
+      return;
+    }
 
     onProgress?.(`Merging ${remoteJson.title}...`);
     const { merged, deletedSet } = mergeSessionJson(localMatch, remoteJson);
     await cleanupDeletedImages(localMatch.session_id, merged.entries, deletedSet);
 
+    // Only list files in folder if at least one media blob is missing locally
+    const missingMediaFiles: string[] = [];
     for (const entry of merged.entries) {
       const mediaFile =
         entry.type === 'image_note'
@@ -908,33 +1572,58 @@ async function pullUpdatesFromDrive(
             ? entry.video_file
             : undefined;
       if (mediaFile) {
-        const imgKey = `${localMatch.session_id}::${mediaFile}`;
-        const existingImg = await db.images.get(imgKey);
-        if (!existingImg) {
-          const remoteImg = files.find((f) => f.name === mediaFile);
-          if (remoteImg) {
-            const blob = await downloadFileBlob(token, remoteImg.id, signal);
-            await db.images.put({
-              key: imgKey,
-              session_id: localMatch.session_id,
-              image_file: mediaFile,
-              blob,
-              sync_status: 'synced',
-              drive_file_id: remoteImg.id,
-            });
-          }
-        }
+        const existingImg = await db.images.get(`${localMatch.session_id}::${mediaFile}`);
+        if (!existingImg) missingMediaFiles.push(mediaFile);
       }
     }
 
-    await db.sessions.put({
-      ...merged,
-      ...(teamLabel ? { shared_team: merged.shared_team || remoteJson.shared_team || teamLabel } : {}),
-      folder_name: localMatch.folder_name || rf.name,
-      drive_folder_id: rf.id,
-      drive_json_file_id: remoteJsonFile.id,
+    if (missingMediaFiles.length > 0) {
+      const files = await listFilesInFolder(token, rf.id, signal);
+      const mediaDownloadTasks = missingMediaFiles
+        .map((mediaFile) => {
+          const remoteImg = files.find((f) => f.name === mediaFile);
+          return remoteImg ? { mediaFile, remoteImgId: remoteImg.id } : null;
+        })
+        .filter((x): x is { mediaFile: string; remoteImgId: string } => x !== null);
+
+      await runWithConcurrency(mediaDownloadTasks, 3, async (task) => {
+        const blob = await downloadFileBlob(token, task.remoteImgId, signal);
+        await db.images.put({
+          key: `${localMatch.session_id}::${task.mediaFile}`,
+          session_id: localMatch.session_id,
+          image_file: task.mediaFile,
+          blob,
+          sync_status: 'synced',
+          drive_file_id: task.remoteImgId,
+        });
+      });
+    }
+
+    // Re-merge against freshest DB record inside a transaction so concurrent edits aren't lost
+    await db.transaction('rw', db.sessions, async () => {
+      const freshest = await db.sessions.get(localMatch.session_id);
+      if (!freshest) return;
+      const { merged: finalMerged } = mergeSessionJson(freshest, remoteJson);
+      await db.sessions.put({
+        ...finalMerged,
+        ...(teamLabel
+          ? { shared_team: finalMerged.shared_team || remoteJson.shared_team || teamLabel }
+          : {}),
+        folder_name: freshest.folder_name || rf.name,
+        drive_folder_id: rf.id,
+        drive_json_file_id: remoteJsonFile.id,
+        ...(remoteJsonFile.modifiedTime
+          ? { drive_json_modified_time: remoteJsonFile.modifiedTime }
+          : {}),
+        local_dirty:
+          Boolean(freshest.local_dirty) ||
+          finalMerged.entries.some((e) => e.sync_status !== 'synced'),
+      });
     });
-  }
+    pulledCount++;
+  });
+
+  return pulledCount;
 }
 
 export function getTeamFolderSetting(): string {
@@ -950,7 +1639,20 @@ export function getTeamFolderDisplayName(): string {
   return setting;
 }
 
+let cachedRootFolder: {
+  setting: string;
+  id: string;
+  label: string;
+  teamLabel?: string;
+} | null = null;
+
+function clearCachedRootFolder(): void {
+  cachedRootFolder = null;
+  localStorage.removeItem(CACHED_ROOT_FOLDER_KEY);
+}
+
 export function setTeamFolderSetting(value: string, displayName?: string): void {
+  clearCachedRootFolder();
   const trimmed = value.trim();
   if (trimmed) {
     localStorage.setItem(TEAM_FOLDER_STORAGE_KEY, trimmed);
@@ -976,66 +1678,237 @@ function extractDriveFolderId(raw: string): string | null {
 
 async function resolveSyncRootFolder(
   token: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  forceRefresh = false
 ): Promise<{ id: string; label: string; teamLabel?: string }> {
   const setting = getTeamFolderSetting();
+  if (!forceRefresh) {
+    if (cachedRootFolder && cachedRootFolder.setting === setting) {
+      return {
+        id: cachedRootFolder.id,
+        label: cachedRootFolder.label,
+        teamLabel: cachedRootFolder.teamLabel,
+      };
+    }
+    try {
+      const raw = localStorage.getItem(CACHED_ROOT_FOLDER_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as typeof cachedRootFolder;
+        if (parsed && parsed.setting === setting && parsed.id) {
+          cachedRootFolder = parsed;
+          return { id: parsed.id, label: parsed.label, teamLabel: parsed.teamLabel };
+        }
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+  }
+
+  let resolved: { id: string; label: string; teamLabel?: string };
   if (!setting) {
     const id = await ensureFolder(token, 'NoteSync', undefined, signal);
-    return { id, label: '/NoteSync' };
+    resolved = { id, label: '/NoteSync' };
+  } else {
+    const directId = extractDriveFolderId(setting);
+    if (directId) {
+      const display = getTeamFolderDisplayName() || 'Team';
+      resolved = { id: directId, label: display, teamLabel: display };
+    } else {
+      const id = await ensureFolder(token, setting, undefined, signal);
+      resolved = { id, label: `/${setting}`, teamLabel: setting };
+    }
   }
-  const directId = extractDriveFolderId(setting);
-  if (directId) {
-    return { id: directId, label: getTeamFolderDisplayName() || 'Team', teamLabel: getTeamFolderDisplayName() || 'Team' };
+
+  cachedRootFolder = { setting, ...resolved };
+  try {
+    localStorage.setItem(CACHED_ROOT_FOLDER_KEY, JSON.stringify(cachedRootFolder));
+  } catch {
+    // Ignore storage error
   }
-  const id = await ensureFolder(token, setting, undefined, signal);
-  return { id, label: `/${setting}`, teamLabel: setting };
+  return resolved;
+}
+
+async function clearStaleDriveIdsForPending(): Promise<void> {
+  const allSessions = await db.sessions.toArray();
+  for (const s of allSessions) {
+    if (sessionNeedsUpload(s)) {
+      await db.sessions.update(s.session_id, {
+        drive_folder_id: undefined,
+        drive_json_file_id: undefined,
+        drive_json_modified_time: undefined,
+      });
+      const imgs = await db.images.where('session_id').equals(s.session_id).toArray();
+      for (const img of imgs) {
+        if (img.drive_file_id) {
+          await db.images.update(img.key, { drive_file_id: undefined });
+        }
+      }
+    }
+  }
 }
 
 export async function syncSessionToDrive(
   session: LocalSession,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
-  options?: { skipPull?: boolean; interactiveAuth?: boolean }
-): Promise<LocalSession> {
-  await probeNetworkConnectivity(signal, !options?.interactiveAuth);
+  options?: {
+    skipPull?: boolean;
+    interactiveAuth?: boolean;
+    onAuthenticated?: () => void;
+    onActiveSynced?: () => void;
+    onSessionSynced?: () => void;
+  }
+): Promise<SyncResultStats> {
+  if (!navigator.onLine) {
+    // Note: Android WebView's navigator.onLine can lag behind native connectivity,
+    // so only treat explicit offline as fast-fail when running on non-native web.
+    if (!Capacitor.isNativePlatform()) {
+      throw new OfflineError();
+    }
+  }
 
+  const startedAt = Date.now();
   const token = await requestGoogleAccessToken(options?.interactiveAuth ?? true, signal);
-
-  onProgress?.('Locating Google Drive sync folder...');
-  const { id: noteSyncRootId, teamLabel } = await resolveSyncRootFolder(token, signal);
-
-  // Step 1: Upload active session (in Team mode, only upload if note is marked shared_team)
-  const canUploadActive = !teamLabel || Boolean(session.shared_team);
-  const syncedSession = canUploadActive
-    ? await uploadSessionPending(token, noteSyncRootId, session, onProgress, signal)
-    : session;
-
-  // Step 2: Upload any other sessions that have pending entries or deletions
-  const allSessions = await db.sessions.toArray();
-  for (const other of allSessions) {
-    if (other.session_id === syncedSession.session_id) continue;
-    if (teamLabel && !other.shared_team) continue;
-    const otherPending =
-      !other.drive_json_file_id ||
-      other.entries.some((e) => e.sync_status !== 'synced') ||
-      (other.deleted_ids && other.deleted_ids.length > 0);
-    if (otherPending) {
-      await uploadSessionPending(token, noteSyncRootId, other, onProgress, signal);
-    }
+  options?.onAuthenticated?.();
+  if (!getStoredGoogleEmail()) {
+    void fetchAndCacheGoogleUserEmail(token, signal);
   }
 
-  // Step 3: Pull updates from Drive after uploads finish so slow pulls never block uploads
-  if (!options?.skipPull) {
+  const runSyncWithRoot = async (forceRootRefresh: boolean): Promise<SyncResultStats> => {
+    const batchAbort = new AbortController();
+    const onExternalAbort = () => batchAbort.abort();
+    if (signal?.aborted) {
+      throw new SyncCancelledError();
+    }
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
     try {
-      await pullUpdatesFromDrive(token, noteSyncRootId, teamLabel, onProgress, signal);
-    } catch (err) {
-      if (err instanceof SyncCancelledError) throw err;
-      // Non-fatal if uploads already succeeded; rethrow so caller can show warning
-      throw err;
-    }
-  }
+      const batchSignal = batchAbort.signal;
+      const activeTarget = (await db.sessions.get(session.session_id)) || session;
+      onProgress?.('Locating Google Drive sync folder...');
+      const { id: noteSyncRootId, teamLabel } = await resolveSyncRootFolder(
+        token,
+        batchSignal,
+        forceRootRefresh
+      );
 
-  return (await db.sessions.get(syncedSession.session_id)) || syncedSession;
+      const justUploadedFolderIds = new Set<string>();
+      let pushedSessions = 0;
+
+      // Step 1: Always prioritize uploading the active/newly edited session FIRST
+      const canUploadActive = !teamLabel || Boolean(activeTarget.shared_team);
+      let syncedSession = activeTarget;
+      if (canUploadActive) {
+        const res = await uploadSessionPending(
+          token,
+          noteSyncRootId,
+          activeTarget,
+          onProgress,
+          batchSignal
+        );
+        syncedSession = res.session;
+        if (res.uploaded) {
+          pushedSessions++;
+          if (syncedSession.drive_folder_id) {
+            justUploadedFolderIds.add(syncedSession.drive_folder_id);
+          }
+          options?.onActiveSynced?.();
+          options?.onSessionSynced?.();
+        }
+      }
+
+      // Step 2: Parallel burst upload for any other dirty sessions (concurrency = 3, newest first)
+      const allSessions = await db.sessions.orderBy('updated_at').reverse().toArray();
+      const dirtyOthers = allSessions.filter(
+        (other) =>
+          other.session_id !== syncedSession.session_id &&
+          (!teamLabel || Boolean(other.shared_team)) &&
+          sessionNeedsUpload(other)
+      );
+
+      if (dirtyOthers.length > 0) {
+        let doneCount = 0;
+        const totalOthers = dirtyOthers.length;
+        try {
+          await runWithConcurrency(dirtyOthers, 3, async (other) => {
+            if (batchSignal.aborted) throw new SyncCancelledError();
+            const res = await uploadSessionPending(
+              token,
+              noteSyncRootId,
+              other,
+              (msg) => {
+                onProgress?.(
+                  totalOthers > 1 ? `Syncing ${doneCount + 1}/${totalOthers} notes...` : msg
+                );
+              },
+              batchSignal
+            );
+            doneCount++;
+            if (res.uploaded) {
+              pushedSessions++;
+              if (res.session.drive_folder_id) {
+                justUploadedFolderIds.add(res.session.drive_folder_id);
+              }
+              options?.onSessionSynced?.();
+            }
+          });
+        } catch (err) {
+          batchAbort.abort();
+          if (err instanceof SyncCancelledError && !signal?.aborted) {
+            throw new OfflineError('Network interrupted during sync — will retry');
+          }
+          throw err;
+        }
+      }
+
+      // Step 3: Fast incremental pull from Drive (concurrency = 3, skipping unchanged cached notes)
+      let pulledSessions = 0;
+      if (!options?.skipPull) {
+        pulledSessions = await pullUpdatesFromDrive(
+          token,
+          noteSyncRootId,
+          teamLabel,
+          onProgress,
+          batchSignal,
+          {
+            justUploadedFolderIds,
+            activeFolderName: syncedSession.folder_name,
+          }
+        );
+      }
+
+      // Step 4: 2-way smart-merge sync for _reports/topic-notebooks.json & deep-analyses.json
+      try {
+        await syncReportsMetadataWithDrive(token, noteSyncRootId, batchSignal);
+      } catch (err) {
+        if (err instanceof SyncCancelledError || err instanceof AuthRequiredError) {
+          throw err;
+        }
+        // Non-fatal metadata sync
+      }
+
+      const finalSession = (await db.sessions.get(syncedSession.session_id)) || syncedSession;
+      return {
+        session: finalSession,
+        pushedSessions,
+        pulledSessions,
+        durationMs: Date.now() - startedAt,
+      };
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  try {
+    return await runSyncWithRoot(false);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Drive API 404')) {
+      clearCachedRootFolder();
+      await clearStaleDriveIdsForPending();
+      return await runSyncWithRoot(true);
+    }
+    throw err;
+  }
 }
 
 export interface DriveTeamMember {
@@ -1173,4 +2046,297 @@ export async function removeTeamDriveMember(
     const errText = await res.text().catch(() => '');
     throw new Error(`Failed to remove member (${res.status}): ${errText || res.statusText}`);
   }
+}
+
+async function syncReportsMetadataWithDrive(
+  token: string,
+  noteSyncRootId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const reportsFolderId = await ensureFolder(token, '_reports', noteSyncRootId, signal);
+  const reportFiles = await listFilesInFolder(token, reportsFolderId, signal);
+
+  const syncMergedFile = async <T extends { updatedAt: string }>(
+    fileName: string,
+    loadLocal: () => T,
+    saveLocal: (val: T) => void,
+    mergeFn: (l: T, r: T) => T
+  ) => {
+    const localVal = loadLocal();
+    const remoteMeta = reportFiles.find((f) => f.name === fileName);
+    let remoteVal: T | null = null;
+    let remoteRaw: string | null = null;
+    if (remoteMeta) {
+      const blob = await downloadFileBlob(token, remoteMeta.id, signal);
+      remoteRaw = await blob.text();
+      try {
+        remoteVal = JSON.parse(remoteRaw) as T;
+      } catch {
+        remoteVal = null;
+      }
+    }
+
+    const hasLocalData = Boolean(localVal.updatedAt);
+    if (hasLocalData && remoteVal) {
+      const merged = mergeFn(localVal, remoteVal);
+      const mergedText = JSON.stringify(merged, null, 2);
+      if (mergedText !== JSON.stringify(localVal, null, 2)) {
+        saveLocal(merged);
+      }
+      if (mergedText !== remoteRaw) {
+        await uploadMultipartFile(
+          token,
+          {
+            name: fileName,
+            mimeType: 'application/json',
+            blob: new Blob([mergedText], { type: 'application/json' }),
+            folderId: reportsFolderId,
+            existingFileId: remoteMeta?.id,
+          },
+          signal
+        );
+      }
+    } else if (remoteVal) {
+      saveLocal(remoteVal);
+    } else if (hasLocalData) {
+      const text = JSON.stringify(localVal, null, 2);
+      await uploadMultipartFile(
+        token,
+        {
+          name: fileName,
+          mimeType: 'application/json',
+          blob: new Blob([text], { type: 'application/json' }),
+          folderId: reportsFolderId,
+          existingFileId: remoteMeta?.id,
+        },
+        signal
+      );
+    }
+  };
+
+  await syncMergedFile(
+    'topic-notebooks.json',
+    loadTopicNotebooksStoreLocal,
+    saveTopicNotebooksStoreLocal,
+    mergeTopicNotebooksStores
+  );
+  await syncMergedFile(
+    'deep-analyses.json',
+    loadDeepAnalysesStoreLocal,
+    saveDeepAnalysesStoreLocal,
+    mergeDeepAnalysesStores
+  );
+}
+
+export async function pushReportsMetadataToDrive(): Promise<void> {
+  const token = await requestGoogleAccessToken(false);
+  const { id: rootId } = await resolveSyncRootFolder(token);
+  await syncReportsMetadataWithDrive(token, rootId);
+}
+
+function escapeHtmlMobile(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeCsvMobile(val: string): string {
+  const s = String(val ?? '');
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+async function upsertMobileWorkspaceFile(opts: {
+  token: string;
+  notebookFolderId: string;
+  existingFileId?: string;
+  title: string;
+  sourceMimeType: string;
+  targetWorkspaceMimeType: string;
+  fallbackUrlPrefix: string;
+  content: string;
+}): Promise<{ id: string; webViewLink: string }> {
+  const doUpload = async (existingFileId?: string) => {
+    const boundary = `-------notesync_m_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const meta: Record<string, unknown> = existingFileId
+      ? { name: opts.title }
+      : {
+          name: opts.title,
+          mimeType: opts.targetWorkspaceMimeType,
+          parents: [opts.notebookFolderId],
+        };
+    const preamble =
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${opts.sourceMimeType}\r\n\r\n`;
+    const epilogue = `\r\n--${boundary}--`;
+    const body = new Blob([preamble, opts.content, epilogue], {
+      type: `multipart/related; boundary=${boundary}`,
+    });
+    const url = existingFileId
+      ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingFileId)}?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`
+      : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink`;
+    const res = await driveFetch(
+      url,
+      opts.token,
+      {
+        method: existingFileId ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+        body,
+      },
+      DRIVE_UPLOAD_TIMEOUT_MS
+    );
+    const data = (await res.json()) as { id: string; webViewLink?: string };
+    return {
+      id: data.id,
+      webViewLink: data.webViewLink || `${opts.fallbackUrlPrefix}${data.id}/edit`,
+    };
+  };
+
+  try {
+    return await doUpload(opts.existingFileId);
+  } catch (err) {
+    if (opts.existingFileId && err instanceof Error && err.message.includes('Drive API 404')) {
+      return doUpload(undefined);
+    }
+    throw err;
+  }
+}
+
+export async function upsertMobileLivingGoogleDoc(opts: {
+  topicKey: string;
+  topicLabel: string;
+  sessions: LocalSession[];
+  onProgress?: (msg: string) => void;
+}): Promise<{ record: TopicNotebookRecord; docUrl: string; sheetUrl?: string }> {
+  const token = await requestGoogleAccessToken(true);
+  const { id: rootId } = await resolveSyncRootFolder(token);
+  const notebookFolderId = await ensureFolder(token, '_NotebookLM', rootId);
+
+  const sorted = [...opts.sessions].sort((a, b) =>
+    (a.created_at || '').localeCompare(b.created_at || '')
+  );
+  const chunks: string[] = [
+    `<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8" /><title>NoteSync Living Doc - ${escapeHtmlMobile(opts.topicLabel)}</title></head><body>`,
+    `<h1>NoteSync Master Living Document: ${escapeHtmlMobile(opts.topicLabel)}</h1>`,
+    `<p><strong>Số phiên:</strong> ${sorted.length} · <strong>Cập nhật từ Mobile lúc:</strong> ${escapeHtmlMobile(new Date().toISOString().replace('T', ' ').slice(0, 19))} UTC</p>`,
+  ];
+
+  let tableCount = 0;
+  let maxCols = 0;
+  const csvRows: Array<{
+    sessionDate: string;
+    sessionTitle: string;
+    ts: string;
+    title: string;
+    rowIndex: number;
+    cells: string[];
+  }> = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const s = sorted[i];
+    const dateStr = (s.created_at || '').slice(0, 16).replace('T', ' ');
+    chunks.push(`<h2>${i + 1}. ${escapeHtmlMobile(s.title)} (${escapeHtmlMobile(dateStr)})</h2>`);
+    const entries = [...(s.entries || [])].sort((a, b) =>
+      (a.timestamp || '').localeCompare(b.timestamp || '')
+    );
+    for (const e of entries) {
+      const ts = (e.timestamp || '').slice(0, 19).replace('T', ' ');
+      if (e.type === 'text_note') {
+        chunks.push(`<p><strong>[${escapeHtmlMobile(ts)}]</strong> ${escapeHtmlMobile(e.content)}</p>`);
+      } else if (e.type === 'table_note') {
+        tableCount++;
+        chunks.push(`<h3>Bảng: ${escapeHtmlMobile(e.title)} [${escapeHtmlMobile(ts)}]</h3><table border="1" cellspacing="0" cellpadding="6">`);
+        e.rows.forEach((row, rIdx) => {
+          if (row.length > maxCols) maxCols = row.length;
+          csvRows.push({
+            sessionDate: dateStr,
+            sessionTitle: s.title,
+            ts,
+            title: e.title,
+            rowIndex: rIdx + 1,
+            cells: row,
+          });
+          chunks.push('<tr>');
+          const tag = rIdx === 0 ? 'th' : 'td';
+          row.forEach((cell) => chunks.push(`<${tag}>${escapeHtmlMobile(cell)}</${tag}>`));
+          chunks.push('</tr>');
+        });
+        chunks.push('</table>');
+      } else if (e.type === 'image_note') {
+        chunks.push(
+          `<p><strong>Ảnh [${escapeHtmlMobile(ts)}]:</strong> ${escapeHtmlMobile(e.image_file)}${e.caption ? ` — ${escapeHtmlMobile(e.caption)}` : ''}</p>`
+        );
+      }
+    }
+  }
+  chunks.push('</body></html>');
+
+  const store = loadTopicNotebooksStoreLocal();
+  const existing = store.items[opts.topicKey];
+  const safeSlug = opts.topicLabel.replace(/[\\/:*?"<>|]/g, '-').trim() || 'All-Topics';
+  const docTitle = `NoteSync Living Doc - ${safeSlug}`;
+
+  opts.onProgress?.('Đang cập nhật Google Doc trên Drive...');
+  const docRes = await upsertMobileWorkspaceFile({
+    token,
+    notebookFolderId,
+    existingFileId: existing?.livingDocId,
+    title: docTitle,
+    sourceMimeType: 'text/html; charset=UTF-8',
+    targetWorkspaceMimeType: 'application/vnd.google-apps.document',
+    fallbackUrlPrefix: 'https://docs.google.com/document/d/',
+    content: chunks.join('\n'),
+  });
+
+  let sheetRes: { id: string; webViewLink: string } | undefined;
+  const sheetTitle = `NoteSync Data Sheet - ${safeSlug}`;
+  if (tableCount > 0) {
+    opts.onProgress?.('Đang cập nhật bảng thông số Google Sheet...');
+    const colHeaders = Array.from({ length: maxCols }, (_, i) => `Col_${i + 1}`);
+    const header = ['Session Date', 'Session Title', 'Table Timestamp', 'Table Title', 'Row #', ...colHeaders];
+    const lines = [header.map(escapeCsvMobile).join(',')];
+    for (const r of csvRows) {
+      const padded = Array.from({ length: maxCols }, (_, i) => r.cells[i] ?? '');
+      lines.push(
+        [r.sessionDate, r.sessionTitle, r.ts, r.title, String(r.rowIndex), ...padded]
+          .map(escapeCsvMobile)
+          .join(',')
+      );
+    }
+    sheetRes = await upsertMobileWorkspaceFile({
+      token,
+      notebookFolderId,
+      existingFileId: existing?.livingSheetId,
+      title: sheetTitle,
+      sourceMimeType: 'text/csv; charset=UTF-8',
+      targetWorkspaceMimeType: 'application/vnd.google-apps.spreadsheet',
+      fallbackUrlPrefix: 'https://docs.google.com/spreadsheets/d/',
+      content: `\uFEFF${lines.join('\r\n')}`,
+    });
+  }
+
+  const record = upsertTopicNotebookLocal(opts.topicKey, opts.topicLabel, (prev) => ({
+    ...prev,
+    livingDocId: docRes.id,
+    livingDocUrl: docRes.webViewLink,
+    livingDocName: docTitle,
+    ...(sheetRes
+      ? {
+          livingSheetId: sheetRes.id,
+          livingSheetUrl: sheetRes.webViewLink,
+          livingSheetName: sheetTitle,
+        }
+      : {}),
+    lastLivingExportAt: new Date().toISOString(),
+    lastLivingSessionCount: sorted.length,
+  }));
+
+  await syncReportsMetadataWithDrive(token, rootId);
+  return {
+    record,
+    docUrl: docRes.webViewLink,
+    sheetUrl: sheetRes?.webViewLink,
+  };
 }

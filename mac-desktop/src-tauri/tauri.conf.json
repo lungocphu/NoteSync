@@ -15,8 +15,8 @@
         "title": "NoteSync — Notes & Report Manager",
         "width": 1380,
         "height": 860,
-        "minWidth": 1024,
-        "minHeight": 680
+        "minWidth": 360,
+        "minHeight": 480
       }
     ],
     "security": {

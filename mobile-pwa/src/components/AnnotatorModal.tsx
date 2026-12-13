@@ -63,13 +63,14 @@ type AnnotationShape =
       text: string;
     };
 
-const IMAGE_SIZE_STORAGE_KEY = 'notesync_image_max_width';
+const IMAGE_SIZE_STORAGE_KEY = 'linelog_annotator_max_width';
+const LEGACY_IMAGE_SIZE_STORAGE_KEY = 'notesync_image_max_width';
 
 const IMAGE_SIZES = [
-  { label: 'Orig', value: 0 },
-  { label: '1600px', value: 1600 },
-  { label: '1024px', value: 1024 },
   { label: '640px', value: 640 },
+  { label: '1024px', value: 1024 },
+  { label: '1600px', value: 1600 },
+  { label: 'Orig', value: 0 },
 ] as const;
 
 interface AnnotatorModalProps {
@@ -178,8 +179,10 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [penOnlyMode, setPenOnlyMode] = useState(false);
   const [maxWidth, setMaxWidth] = useState<number>(() => {
-    const saved = localStorage.getItem(IMAGE_SIZE_STORAGE_KEY);
-    return saved !== null ? Number(saved) : 1600;
+    const saved =
+      localStorage.getItem(IMAGE_SIZE_STORAGE_KEY) ??
+      localStorage.getItem(LEGACY_IMAGE_SIZE_STORAGE_KEY);
+    return saved !== null && Number.isFinite(Number(saved)) ? Number(saved) : 1600;
   });
 
   const handleSelectMaxWidth = (val: number) => {
@@ -436,6 +439,8 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     const ctx = offscreen.getContext('2d');
     if (!ctx) throw new Error('Could not initialize offscreen canvas');
 
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
 
     // Scale shapes from display canvas dimensions to export dimensions
@@ -452,8 +457,9 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
 
     return new Promise<Blob>((resolve, reject) => {
       offscreen.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Failed to export PNG blob'))),
-        'image/png'
+        (b) => (b ? resolve(b) : reject(new Error('Failed to export JPEG blob'))),
+        'image/jpeg',
+        0.85
       );
     });
   };

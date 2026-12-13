@@ -14,6 +14,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(VoiceInputPlugin.class);
+        registerPlugin(NetworkMonitorPlugin.class);
+        registerPlugin(VideoResolverPlugin.class);
         super.onCreate(savedInstanceState);
 
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
