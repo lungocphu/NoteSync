@@ -1,36 +1,31 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-13 16:13
-- **Current Goal:** Tích hợp hoàn chỉnh OTA Update tự động (miễn phí, giữ 100% offline-first) lên toàn bộ nền tảng: macOS, Windows, Android, iPadOS và Web PWA (`v1.2.0`).
+- **Last Updated:** 2026-12-13 16:30
+- **Current Goal:** Fix cross-device Google Drive 2-way sync (MacBook <-> S26 Ultra / iPad), add touch image crop/rotate on Mobile/iPad, and deploy updated builds across Mac, Windows, S26 Ultra, and iPad mini.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Desktop OTA (macOS & Windows — Tauri v2 Updater):**
-  - Tạo cặp khóa ký minisign tại `~/.tauri/notesync.key` (ngoài repo) và nạp secret `TAURI_SIGNING_PRIVATE_KEY` lên GitHub Actions.
-  - Cài `tauri-plugin-updater` + `tauri-plugin-process`, bật `createUpdaterArtifacts: true`, cấu hình `pubkey` và endpoint `https://github.com/lungocphu/NoteSync/releases/latest/download/latest.json` trong `tauri.conf.json`.
-  - Tạo `mac-desktop/src/services/otaUpdaterDesktop.ts`, thêm banner tự kiểm tra cập nhật khi mở app trong `App.tsx` và mục **Cập nhật ứng dụng (OTA)** trong modal Team/Settings (`SessionsSidebar.tsx`).
-- **Mobile Native OTA (Android & iPadOS — `@capgo/capacitor-updater@8.54.3`):**
-  - Cấu hình `autoUpdate: false`, `statsUrl: ''` trong `capacitor.config.ts`; gọi `CapacitorUpdater.notifyAppReady()` ngay khi khởi động trong `mobile-pwa/src/main.tsx`.
-  - Tạo `mobile-pwa/src/services/otaUpdaterMobile.ts` tải manifest `https://lungocphu.github.io/NoteSync/ota/mobile-ota.json` qua `CapacitorHttp`, tự tải zip (`base: '/'`) lưu offline, thêm banner OTA trong `App.tsx` và mục **Cập nhật ứng dụng (OTA)** trong `SettingsModal.tsx` (hỗ trợ cả Web PWA reload).
-- **GitHub Actions Tự động hóa OTA:**
-  - `.github/workflows/deploy-pages.yml`: Mỗi khi push `main` có thay đổi `mobile-pwa/**`, tự build cả Web PWA (`base: '/NoteSync/'`) lẫn gói zip Native OTA (`base: '/'`) tại `ota/mobile-ota.json` + `ota/mobile-ota-bundle.zip`.
-  - `.github/workflows/release-desktop-ota.yml`: Mỗi khi push tag `v*` (hoặc chạy tay `workflow_dispatch`), tự build & ký bản macOS (`aarch64`) + Windows (`x64`) và xuất `latest.json` lên GitHub Releases.
-- **Build & Cài đặt `v1.2.0`:**
-  - **macOS:** Đã build, ký `.sig`, cài vào `/Applications/NoteSync.app` (`17.98 MiB`) và khởi chạy.
-  - **Windows:** Đã build & ký `.sig`, xuất `NoteSync-Windows-Setup.exe` (`4.1M`).
-  - **iPadOS (Phu’s iPad `00008130-000650890A90001C`):** `xcodebuild` thành công với `CapgoCapacitorUpdater` (SPM), đã cài và khởi chạy `com.notesync.mobile`.
-  - **Android:** Đã build `NoteSync-S26Ultra.apk` (`8.6M`) kèm `@capgo/capacitor-updater` (S26 Ultra chưa cắm USB tại thời điểm cài cuối).
+- **Fixed MacBook -> Drive Push & Pull Sync:** Resolved missing folder cache on fast push (`skipPull`), clock-skew timestamp filtering, large (>4 MB) WKWebView resumable upload failures, missing media-edit tracking, PNG bloat, and stale `imageCache` / `list_sessions` state.
+- **Fixed S26 Ultra / iPad Pull Sync:** Forced re-download when replaced/cropped images reuse existing filenames, preserved remote entry order on pull, and bypassed `drive_json_modified_time` fast-skip for the active note on manual Sync.
+- **Added Image Crop & Rotate on Mobile/iPad:** Upgraded `AnnotatorModal.tsx` with interactive touch crop (`Tự do`, `4:3`, `16:9`, `1:1`), `Xoay 90°`, `Áp dụng cắt`, and `Ảnh gốc` reset; added `Crop` / `Cắt / Sửa ảnh` buttons on image note cards and Lightbox in `mobile-pwa/src/App.tsx`.
+- **Built & Installed Updated Binaries:** Installed `NoteSync.app` on macOS, `NoteSync-S26Ultra.apk` on Samsung S26 Ultra (`R5GL11HJMYN`), `App.app` on iPad mini (`00008130-000650890A90001C`), and exported `NoteSync-Windows-Setup.exe` (v1.2.0).
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mac-desktop/src-tauri/{Cargo.toml,tauri.conf.json,capabilities/default.json,src/lib.rs}`, `mac-desktop/package.json`, `src/services/otaUpdaterDesktop.ts`, `src/App.tsx`, `src/components/SessionsSidebar.tsx`.
-- `mobile-pwa/{package.json,capacitor.config.ts,vite.config.ts,src/vite-env.d.ts,src/main.tsx}`, `src/services/otaUpdaterMobile.ts`, `src/App.tsx`, `src/components/SettingsModal.tsx`, `ios/App/CapApp-SPM/Package.swift`.
-- `.github/workflows/deploy-pages.yml`, `.github/workflows/release-desktop-ota.yml`.
+- `mac-desktop/src-tauri/src/lib.rs`: Added `drive_resumable_upload_curl` command (2-step curl using `no_window_command`) to bypass WKWebView header/CORS issues on resumable uploads.
+- `mac-desktop/src/services/driveSyncDesktop.ts`: Added `parseIsoEpoch`, `remoteFolderMap`, `dirtyMediaKeys`, 60s clock-skew tolerance, `desktopEntriesSignature`, order-preserving `mergeDesktopSessionJson`, `updatedImagePaths` return, and `activeFolderName` force-check on manual sync.
+- `mac-desktop/src/store/useAppStore.ts`: Replaced heavy PNG re-encoding with `convertBlobToOptimizedBytes`, tracked `dirtyMediaKeys`, read fresh `list_sessions` before sync, and evicted `imageCache` for updated pulled images.
+- `mobile-pwa/src/types.ts` & `mobile-pwa/src/db.ts`: Added `updated_at` and `drive_modified_time` on `LocalImageBlob` and populated them in `addImageNote` / `replaceImageNote`.
+- `mobile-pwa/src/services/driveSync.ts`: Added `parseIsoEpoch`, `entriesSignature`, order-preserving `mergeSessionJson`, `forceActiveCheck`, and re-download when remote media `modifiedTime` or `entry.updated_at` is newer than local.
+- `mobile-pwa/src/components/AnnotatorModal.tsx`: Added pointer-based crop box + aspect presets + 90° rotation + auto-apply crop on Save, supporting both initial capture and existing photo editing.
+- `mobile-pwa/src/App.tsx`: Wired `handleOpenImageEditor`, `<Crop />` action on cards, `Cắt / Sửa ảnh` in Lightbox, and `replaceImageNote` save flow.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- **Phát hành OTA Mobile:** Chỉ cần `git push origin main` (GitHub Pages tự xuất cả Web PWA và gói zip OTA `base: '/'` cho Android/iPad).
-- **Phát hành OTA Desktop (macOS + Windows):** Tăng version trong `tauri.conf.json`/`package.json`/`Cargo.toml` rồi `git tag v1.2.x && git push origin v1.2.x`.
-- Khi build Desktop cục bộ cần biến `TAURI_SIGNING_PRIVATE_KEY=/Users/luphu/.tauri/notesync.key` và `TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""`.
+- **Light-First Theme:** `.agent/rules/ui-theme.md` requires bright light surfaces (`#FFFFFF`, `#F8FAFC`, `#F1F5F9`) and amber/blue accents across Desktop & Mobile.
+- **Native Sync Reliability:** Desktop >4 MB Drive uploads use curl via Rust `drive_resumable_upload_curl`; Desktop local edits optimize photos as JPEG (`0.88`) to keep sync fast; Mobile tracks `drive_modified_time` + `updated_at` per image blob.
+- **OTA Ready:** Desktop v1.2.0 uses `tauri-plugin-updater` (`~/.tauri/notesync.key` stays local, never committed); Mobile uses `@capgo/capacitor-updater`.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] Cắm lại Samsung S26 Ultra (`adb install -r NoteSync-S26Ultra.apk`) và cài `NoteSync-Windows-Setup.exe` trên Windows **1 lần cuối** để hai máy nhận động cơ OTA v1.2.0 (từ lần sau tự cập nhật OTA).
+- [ ] User-side test: edit/replace/reorder a note on MacBook, press Sync on MacBook then Sync on S26 Ultra/iPad to confirm instant sync, and test crop/rotate on S26 Ultra & iPad.
+- [ ] Optional GitHub push: run `gh auth refresh -h github.com -s workflow && git push origin main` (requires interactive OAuth `workflow` scope).
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- Không có blocker; cần giữ an toàn file private key `~/.tauri/notesync.key`.
+- `git push` from automated CLI is blocked by GitHub OAuth missing `workflow` scope (`.github/workflows/*` touched in commit `132f9e7`).
+- Never commit `~/.tauri/notesync.key` or `*.tsbuildinfo`.

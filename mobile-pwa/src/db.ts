@@ -356,6 +356,7 @@ export async function addImageNote(
     image_file,
     blob,
     sync_status: 'pending',
+    updated_at: isoNow,
   };
 
   await db.transaction('rw', db.sessions, db.images, async () => {
@@ -511,6 +512,7 @@ export async function replaceImageNote(
       blob,
       sync_status: 'pending',
       drive_file_id: existingImg?.drive_file_id,
+      updated_at: isoNow,
     };
 
     const updatedEntries = session.entries.map((e) => {

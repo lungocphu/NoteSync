@@ -893,10 +893,35 @@ async function uploadMultipartFile(
   }
 }
 
+function parseIsoEpoch(ts?: string | null): number {
+  if (!ts) return 0;
+  const parsed = Date.parse(ts);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function entriesSignature(entries: SessionJson['entries']): string {
+  return entries
+    .map((e) => {
+      const media =
+        e.type === 'image_note'
+          ? e.image_file
+          : e.type === 'video_note'
+            ? e.video_file || ''
+            : '';
+      return `${e.id}:${e.updated_at || ''}:${media}`;
+    })
+    .join('|');
+}
+
 function mergeSessionJson(
   local: LocalSession,
   remote: SessionJson
-): { merged: LocalSession; hasRemoteAdditions: boolean; deletedSet: Set<string> } {
+): {
+  merged: LocalSession;
+  hasRemoteAdditions: boolean;
+  updatedMediaFiles: Set<string>;
+  deletedSet: Set<string>;
+} {
   const deletedIds = Array.from(
     new Set([...(local.deleted_ids || []), ...(remote.deleted_ids || [])])
   );
@@ -904,36 +929,95 @@ function mergeSessionJson(
 
   const remoteById = new Map(remote.entries.map((e) => [e.id, e]));
   const localById = new Map(local.entries.map((e) => [e.id, e]));
-  const remoteIsNewer = (remote.updated_at || '') > (local.updated_at || '');
+  const remoteIsNewer = parseIsoEpoch(remote.updated_at) > parseIsoEpoch(local.updated_at);
 
   const mergedEntries: LocalSession['entries'] = [];
+  const updatedMediaFiles = new Set<string>();
   let hasRemoteAdditions = false;
 
-  for (const le of local.entries) {
-    if (deletedSet.has(le.id)) continue;
-    const re = remoteById.get(le.id);
-    if (re) {
-      let pickRemote = remoteIsNewer;
-      if (le.updated_at && re.updated_at) {
-        pickRemote = re.updated_at > le.updated_at;
-      } else if (le.sync_status === 'pending' && re.sync_status === 'synced') {
-        pickRemote = false;
-      }
-      if (pickRemote) {
+  const recordRemoteMediaIfChanged = (
+    re: SessionJson['entries'][number],
+    le?: LocalSession['entries'][number]
+  ) => {
+    const reMedia =
+      re.type === 'image_note'
+        ? re.image_file
+        : re.type === 'video_note'
+          ? re.video_file
+          : undefined;
+    if (!reMedia) return;
+    if (!le) {
+      updatedMediaFiles.add(reMedia);
+      return;
+    }
+    const leMedia =
+      le.type === 'image_note'
+        ? le.image_file
+        : le.type === 'video_note'
+          ? le.video_file
+          : undefined;
+    if ((re.updated_at || '') !== (le.updated_at || '') || reMedia !== (leMedia || '')) {
+      updatedMediaFiles.add(reMedia);
+    }
+  };
+
+  if (remoteIsNewer) {
+    // Preserve remote entry order when remote session timestamp is newer (e.g. reordered on Mac)
+    for (const re of remote.entries) {
+      if (deletedSet.has(re.id)) continue;
+      const le = localById.get(re.id);
+      if (le) {
+        let pickRemote = true;
+        if (le.updated_at && re.updated_at) {
+          const reEp = parseIsoEpoch(re.updated_at);
+          const leEp = parseIsoEpoch(le.updated_at);
+          pickRemote = le.sync_status === 'pending' ? reEp > leEp : reEp >= leEp;
+        } else if (le.sync_status === 'pending' && re.sync_status === 'synced') {
+          pickRemote = false;
+        }
+        if (pickRemote) {
+          mergedEntries.push({ ...re, sync_status: 'synced' as const });
+          recordRemoteMediaIfChanged(re, le);
+          hasRemoteAdditions = true;
+        } else {
+          mergedEntries.push(le);
+        }
+      } else {
         mergedEntries.push({ ...re, sync_status: 'synced' as const });
+        recordRemoteMediaIfChanged(re);
         hasRemoteAdditions = true;
+      }
+    }
+    for (const le of local.entries) {
+      if (deletedSet.has(le.id) || remoteById.has(le.id)) continue;
+      mergedEntries.push(le);
+    }
+  } else {
+    for (const le of local.entries) {
+      if (deletedSet.has(le.id)) continue;
+      const re = remoteById.get(le.id);
+      if (re) {
+        let pickRemote = false;
+        if (le.updated_at && re.updated_at) {
+          pickRemote = parseIsoEpoch(re.updated_at) > parseIsoEpoch(le.updated_at);
+        }
+        if (pickRemote) {
+          mergedEntries.push({ ...re, sync_status: 'synced' as const });
+          recordRemoteMediaIfChanged(re, le);
+          hasRemoteAdditions = true;
+        } else {
+          mergedEntries.push(le);
+        }
       } else {
         mergedEntries.push(le);
       }
-    } else {
-      mergedEntries.push(le);
     }
-  }
-
-  for (const re of remote.entries) {
-    if (deletedSet.has(re.id) || localById.has(re.id)) continue;
-    mergedEntries.push({ ...re, sync_status: 'synced' as const });
-    hasRemoteAdditions = true;
+    for (const re of remote.entries) {
+      if (deletedSet.has(re.id) || localById.has(re.id)) continue;
+      mergedEntries.push({ ...re, sync_status: 'synced' as const });
+      recordRemoteMediaIfChanged(re);
+      hasRemoteAdditions = true;
+    }
   }
 
   const metaSource = remoteIsNewer ? remote : local;
@@ -950,7 +1034,7 @@ function mergeSessionJson(
     entries: mergedEntries,
   };
 
-  return { merged, hasRemoteAdditions, deletedSet };
+  return { merged, hasRemoteAdditions, updatedMediaFiles, deletedSet };
 }
 
 export function sessionNeedsUpload(session: LocalSession): boolean {
@@ -1251,6 +1335,8 @@ async function uploadSessionPending(
         await db.images.update(task.key, {
           sync_status: 'synced',
           drive_file_id: uploaded.id,
+          updated_at: task.updatedAt,
+          ...(uploaded.modifiedTime ? { drive_modified_time: uploaded.modifiedTime } : {}),
         });
         uploadedEntryVersions.set(task.entryId, task.updatedAt);
       });
@@ -1293,14 +1379,14 @@ async function uploadSessionPending(
         : await (await downloadFileBlob(token, existingJsonId, signal)).text();
       if (remoteText) {
         const remoteJson = JSON.parse(remoteText) as SessionJson;
-        const { merged, hasRemoteAdditions, deletedSet } = mergeSessionJson(
+        const { merged, hasRemoteAdditions, updatedMediaFiles, deletedSet } = mergeSessionJson(
           syncedSession,
           remoteJson
         );
         syncedSession = merged;
         await cleanupDeletedImages(syncedSession.session_id, syncedSession.entries, deletedSet);
 
-        if (hasRemoteAdditions) {
+        if (hasRemoteAdditions || updatedMediaFiles.size > 0) {
           const remoteFiles = listedRemoteFolder
             ? Array.from(remoteFileByName.entries()).map(([name, id]) => ({ name, id }))
             : await listFilesInFolder(token, sessionFolderId, signal);
@@ -1314,7 +1400,7 @@ async function uploadSessionPending(
             if (mediaFile) {
               const imgKey = `${syncedSession.session_id}::${mediaFile}`;
               const existingImg = await db.images.get(imgKey);
-              if (!existingImg) {
+              if (!existingImg || updatedMediaFiles.has(mediaFile)) {
                 const remoteImg = remoteFiles.find((f) => f.name === mediaFile);
                 if (remoteImg) {
                   const blob = await downloadFileBlob(token, remoteImg.id, signal);
@@ -1325,6 +1411,7 @@ async function uploadSessionPending(
                     blob,
                     sync_status: 'synced',
                     drive_file_id: remoteImg.id,
+                    updated_at: entry.updated_at,
                   });
                 }
               }
@@ -1396,7 +1483,11 @@ async function pullUpdatesFromDrive(
   teamLabel?: string,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
-  opts?: { justUploadedFolderIds?: Set<string>; activeFolderName?: string }
+  opts?: {
+    justUploadedFolderIds?: Set<string>;
+    activeFolderName?: string;
+    forceActiveCheck?: boolean;
+  }
 ): Promise<number> {
   onProgress?.('Checking latest updates from Drive...');
   const [remoteFolders, remoteJsonFiles] = await Promise.all([
@@ -1461,7 +1552,8 @@ async function pullUpdatesFromDrive(
       localIdByJsonId.get(remoteJsonFile.id) ||
       localIdByFolderId.get(rf.id) ||
       localIdByFolderName.get(rf.name);
-    if (matchedSessionId) {
+    const isActiveFolder = Boolean(opts?.activeFolderName && rf.name === opts.activeFolderName);
+    if (matchedSessionId && !(opts?.forceActiveCheck && isActiveFolder)) {
       const currentLocal = await db.sessions.get(matchedSessionId);
       if (
         currentLocal &&
@@ -1494,7 +1586,12 @@ async function pullUpdatesFromDrive(
         (e) => e.type === 'image_note' || (e.type === 'video_note' && Boolean(e.video_file))
       );
       const files = hasMediaEntries ? await listFilesInFolder(token, rf.id, signal) : [];
-      const mediaDownloadTasks: Array<{ mediaFile: string; remoteImgId: string }> = [];
+      const mediaDownloadTasks: Array<{
+        mediaFile: string;
+        remoteImgId: string;
+        remoteModifiedTime?: string;
+        entryUpdatedAt?: string;
+      }> = [];
       for (const entry of normalizedEntries) {
         const mediaFile =
           entry.type === 'image_note'
@@ -1505,7 +1602,12 @@ async function pullUpdatesFromDrive(
         if (mediaFile) {
           const remoteImg = files.find((f) => f.name === mediaFile);
           if (remoteImg) {
-            mediaDownloadTasks.push({ mediaFile, remoteImgId: remoteImg.id });
+            mediaDownloadTasks.push({
+              mediaFile,
+              remoteImgId: remoteImg.id,
+              remoteModifiedTime: remoteImg.modifiedTime,
+              entryUpdatedAt: entry.updated_at,
+            });
           }
         }
       }
@@ -1519,6 +1621,8 @@ async function pullUpdatesFromDrive(
           blob,
           sync_status: 'synced',
           drive_file_id: task.remoteImgId,
+          updated_at: task.entryUpdatedAt,
+          drive_modified_time: task.remoteModifiedTime,
         });
       });
 
@@ -1541,10 +1645,109 @@ async function pullUpdatesFromDrive(
     const remoteDiffers =
       (remoteJson.updated_at || '') !== (localMatch.updated_at || '') ||
       remoteJson.entries.length !== localMatch.entries.length ||
-      (remoteJson.deleted_ids?.length || 0) !== (localMatch.deleted_ids?.length || 0);
+      (remoteJson.deleted_ids?.length || 0) !== (localMatch.deleted_ids?.length || 0) ||
+      entriesSignature(remoteJson.entries) !== entriesSignature(localMatch.entries) ||
+      remoteJson.title !== localMatch.title ||
+      (remoteJson.topic || '') !== (localMatch.topic || '') ||
+      Boolean(remoteJson.pinned) !== Boolean(localMatch.pinned) ||
+      JSON.stringify(remoteJson.tags || []) !== JSON.stringify(localMatch.tags || []);
 
-    if (!remoteDiffers) {
-      // Cache modifiedTime so future syncs skip this unchanged old note with 0 API calls
+    const { merged: previewMerged, updatedMediaFiles, deletedSet } = mergeSessionJson(
+      localMatch,
+      remoteJson
+    );
+
+    if (remoteDiffers) {
+      onProgress?.(`Merging ${remoteJson.title}...`);
+      await cleanupDeletedImages(localMatch.session_id, previewMerged.entries, deletedSet);
+    }
+
+    // Determine which media files are missing OR updated on remote (e.g. replaced/cropped on Mac)
+    const mediaToDownload = new Set<string>(updatedMediaFiles);
+    const localMediaByFile = new Map<
+      string,
+      { updated_at?: string; drive_modified_time?: string; sync_status: string }
+    >();
+    const entryUpdatedMap = new Map<string, string | undefined>();
+    for (const entry of previewMerged.entries) {
+      const mediaFile =
+        entry.type === 'image_note'
+          ? entry.image_file
+          : entry.type === 'video_note'
+            ? entry.video_file
+            : undefined;
+      if (mediaFile) {
+        entryUpdatedMap.set(mediaFile, entry.updated_at);
+        const existingImg = await db.images.get(`${localMatch.session_id}::${mediaFile}`);
+        if (!existingImg) {
+          mediaToDownload.add(mediaFile);
+        } else {
+          localMediaByFile.set(mediaFile, {
+            updated_at: existingImg.updated_at,
+            drive_modified_time: existingImg.drive_modified_time,
+            sync_status: existingImg.sync_status,
+          });
+          if (existingImg.sync_status !== 'pending' && entry.updated_at) {
+            if (
+              (existingImg.updated_at &&
+                parseIsoEpoch(entry.updated_at) > parseIsoEpoch(existingImg.updated_at)) ||
+              (!existingImg.updated_at && remoteDiffers)
+            ) {
+              mediaToDownload.add(mediaFile);
+            }
+          }
+        }
+      }
+    }
+
+    let downloadedMediaCount = 0;
+    const shouldCheckRemoteFiles =
+      mediaToDownload.size > 0 || (Boolean(opts?.forceActiveCheck) && isActiveFolder);
+    if (shouldCheckRemoteFiles) {
+      const files = await listFilesInFolder(token, rf.id, signal);
+      for (const f of files) {
+        const localMeta = localMediaByFile.get(f.name);
+        if (
+          localMeta &&
+          localMeta.sync_status !== 'pending' &&
+          f.modifiedTime &&
+          localMeta.drive_modified_time &&
+          parseIsoEpoch(f.modifiedTime) > parseIsoEpoch(localMeta.drive_modified_time)
+        ) {
+          mediaToDownload.add(f.name);
+        }
+      }
+
+      const mediaDownloadTasks = Array.from(mediaToDownload).flatMap((mediaFile) => {
+        const remoteImg = files.find((f) => f.name === mediaFile);
+        if (!remoteImg) return [];
+        return [
+          {
+            mediaFile,
+            remoteImgId: remoteImg.id,
+            remoteModifiedTime: remoteImg.modifiedTime,
+            entryUpdatedAt: entryUpdatedMap.get(mediaFile),
+          },
+        ];
+      });
+
+      await runWithConcurrency(mediaDownloadTasks, 3, async (task) => {
+        const blob = await downloadFileBlob(token, task.remoteImgId, signal);
+        await db.images.put({
+          key: `${localMatch.session_id}::${task.mediaFile}`,
+          session_id: localMatch.session_id,
+          image_file: task.mediaFile,
+          blob,
+          sync_status: 'synced',
+          drive_file_id: task.remoteImgId,
+          updated_at: task.entryUpdatedAt,
+          drive_modified_time: task.remoteModifiedTime,
+        });
+        downloadedMediaCount++;
+      });
+    }
+
+    if (!remoteDiffers && downloadedMediaCount === 0) {
       if (
         remoteJsonFile.modifiedTime &&
         localMatch.drive_json_modified_time !== remoteJsonFile.modifiedTime
@@ -1556,47 +1759,6 @@ async function pullUpdatesFromDrive(
         });
       }
       return;
-    }
-
-    onProgress?.(`Merging ${remoteJson.title}...`);
-    const { merged, deletedSet } = mergeSessionJson(localMatch, remoteJson);
-    await cleanupDeletedImages(localMatch.session_id, merged.entries, deletedSet);
-
-    // Only list files in folder if at least one media blob is missing locally
-    const missingMediaFiles: string[] = [];
-    for (const entry of merged.entries) {
-      const mediaFile =
-        entry.type === 'image_note'
-          ? entry.image_file
-          : entry.type === 'video_note'
-            ? entry.video_file
-            : undefined;
-      if (mediaFile) {
-        const existingImg = await db.images.get(`${localMatch.session_id}::${mediaFile}`);
-        if (!existingImg) missingMediaFiles.push(mediaFile);
-      }
-    }
-
-    if (missingMediaFiles.length > 0) {
-      const files = await listFilesInFolder(token, rf.id, signal);
-      const mediaDownloadTasks = missingMediaFiles
-        .map((mediaFile) => {
-          const remoteImg = files.find((f) => f.name === mediaFile);
-          return remoteImg ? { mediaFile, remoteImgId: remoteImg.id } : null;
-        })
-        .filter((x): x is { mediaFile: string; remoteImgId: string } => x !== null);
-
-      await runWithConcurrency(mediaDownloadTasks, 3, async (task) => {
-        const blob = await downloadFileBlob(token, task.remoteImgId, signal);
-        await db.images.put({
-          key: `${localMatch.session_id}::${task.mediaFile}`,
-          session_id: localMatch.session_id,
-          image_file: task.mediaFile,
-          blob,
-          sync_status: 'synced',
-          drive_file_id: task.remoteImgId,
-        });
-      });
     }
 
     // Re-merge against freshest DB record inside a transaction so concurrent edits aren't lost
@@ -1873,6 +2035,7 @@ export async function syncSessionToDrive(
           {
             justUploadedFolderIds,
             activeFolderName: syncedSession.folder_name,
+            forceActiveCheck: Boolean(options?.interactiveAuth),
           }
         );
       }

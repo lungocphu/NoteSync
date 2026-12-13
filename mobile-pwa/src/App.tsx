@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Crop,
   Download,
   Folder,
   FolderPlus,
@@ -244,6 +245,13 @@ export function App() {
     };
   }, []);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightboxEntryId, setLightboxEntryId] = useState<string | null>(null);
+  const [editingImageEntry, setEditingImageEntry] = useState<{
+    id: string;
+    blob: Blob;
+    caption: string;
+    startInCropMode?: boolean;
+  } | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = localStorage.getItem('linelog_theme');
     return saved ? saved === 'dark' : false;
@@ -1053,6 +1061,25 @@ export function App() {
     setEditingEntryText('');
     await loadSessions();
     void triggerAutoSync(activeSession.session_id);
+  };
+
+  const handleOpenImageEditor = async (entryId: string, startInCropMode = false) => {
+    if (!activeSession) return;
+    const entry = activeSession.entries.find(
+      (e) => e.id === entryId && e.type === 'image_note'
+    );
+    if (!entry || entry.type !== 'image_note') return;
+    const rec = await db.images.get(`${activeSession.session_id}::${entry.image_file}`);
+    if (!rec?.blob) {
+      setSyncError('Chưa tải xong file ảnh này để chỉnh sửa.');
+      return;
+    }
+    setEditingImageEntry({
+      id: entry.id,
+      blob: rec.blob,
+      caption: entry.caption || '',
+      startInCropMode,
+    });
   };
 
   const handleDeleteEntry = async (entryId: string) => {
@@ -2254,20 +2281,30 @@ export function App() {
                         </>
                       )}
                       {entry.type === 'image_note' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReplacingEntry({
-                              id: entry.id,
-                              imageUrl: imageUrls[entry.image_file],
-                              caption: entry.caption || '',
-                            });
-                          }}
-                          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800"
-                          title="Thay thế ảnh (Clipboard, Google Photos, kéo thả hoặc file)"
-                        >
-                          <ImagePlus className="h-3.5 w-3.5" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenImageEditor(entry.id, true)}
+                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-amber-600 dark:hover:bg-slate-800"
+                            title="Cắt / Xoay / Vẽ chỉnh sửa ảnh"
+                          >
+                            <Crop className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReplacingEntry({
+                                id: entry.id,
+                                imageUrl: imageUrls[entry.image_file],
+                                caption: entry.caption || '',
+                              });
+                            }}
+                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-slate-800"
+                            title="Thay thế ảnh (Clipboard, Google Photos, kéo thả hoặc file)"
+                          >
+                            <ImagePlus className="h-3.5 w-3.5" />
+                          </button>
+                        </>
                       )}
                       {entry.type !== 'table_note' && entry.type !== 'video_note' && (
                         <button
@@ -2318,7 +2355,10 @@ export function App() {
                       {imageUrls[entry.image_file] ? (
                         <button
                           type="button"
-                          onClick={() => setLightboxUrl(imageUrls[entry.image_file])}
+                          onClick={() => {
+                            setLightboxUrl(imageUrls[entry.image_file]);
+                            setLightboxEntryId(entry.id);
+                          }}
                           className="block w-full bg-slate-100 dark:bg-slate-950"
                         >
                           <img
@@ -2719,6 +2759,28 @@ export function App() {
         />
       )}
 
+      {/* Edit / Crop Existing Image Modal */}
+      {editingImageEntry && activeSession && (
+        <AnnotatorModal
+          imageFile={editingImageEntry.blob}
+          initialCaption={editingImageEntry.caption}
+          initialCropMode={editingImageEntry.startInCropMode}
+          saveButtonLabel="Lưu ảnh đã sửa"
+          onCancel={() => setEditingImageEntry(null)}
+          onSave={async (annotatedBlob, caption) => {
+            await replaceImageNote(
+              activeSession.session_id,
+              editingImageEntry.id,
+              annotatedBlob,
+              caption
+            );
+            await loadSessions();
+            void triggerAutoSync(activeSession.session_id);
+            setEditingImageEntry(null);
+          }}
+        />
+      )}
+
       {/* Notes Manager Drawer (portrait / narrow screens < 640px only — immune to keyboard height shrink) */}
       {showSessionList && (
         <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-2 pt-4 backdrop-blur-xs sm:hidden">
@@ -2916,17 +2978,42 @@ export function App() {
       {/* Image Lightbox */}
       {lightboxUrl && (
         <div
-          onClick={() => setLightboxUrl(null)}
+          onClick={() => {
+            setLightboxUrl(null);
+            setLightboxEntryId(null);
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
         >
-          <button
-            type="button"
-            onClick={() => setLightboxUrl(null)}
-            className="absolute right-4 top-4 rounded-full bg-white/95 p-2 text-slate-800 shadow-lg hover:bg-white"
-            title="Close preview"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="absolute right-4 top-4 flex items-center gap-2">
+            {lightboxEntryId && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const targetId = lightboxEntryId;
+                  setLightboxUrl(null);
+                  setLightboxEntryId(null);
+                  void handleOpenImageEditor(targetId, true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full bg-amber-500 px-3.5 py-2 text-xs font-extrabold text-slate-950 shadow-lg hover:bg-amber-400"
+                title="Cắt / Chỉnh sửa ảnh này"
+              >
+                <Crop className="h-4 w-4" />
+                Cắt / Sửa ảnh
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setLightboxUrl(null);
+                setLightboxEntryId(null);
+              }}
+              className="rounded-full bg-white/95 p-2 text-slate-800 shadow-lg hover:bg-white"
+              title="Close preview"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
           <img
             src={lightboxUrl}
             alt="Annotated preview"

@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
+  Crop,
   Eraser,
   Pen,
   RotateCcw,
+  RotateCw,
   Square,
   Type,
+  Undo2,
   X,
   ZoomIn,
   ZoomOut,
@@ -14,6 +17,15 @@ import {
 import { VoiceInputButton } from './VoiceInputButton';
 
 export type AnnotTool = 'pen' | 'arrow' | 'rect' | 'text';
+export type CropAspect = 'free' | '4:3' | '16:9' | '1:1';
+type CropDragMode = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
+
+interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 const COLORS = [
   { name: 'Red', value: '#EF4444' },
@@ -74,7 +86,10 @@ const IMAGE_SIZES = [
 ] as const;
 
 interface AnnotatorModalProps {
-  imageFile: File;
+  imageFile: Blob;
+  initialCaption?: string;
+  initialCropMode?: boolean;
+  saveButtonLabel?: string;
   currentIndex?: number;
   totalCount?: number;
   onCancel: () => void;
@@ -162,6 +177,9 @@ function drawShape(ctx: CanvasRenderingContext2D, shape: AnnotationShape, scaleF
 
 export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
   imageFile,
+  initialCaption = '',
+  initialCropMode = false,
+  saveButtonLabel,
   currentIndex = 0,
   totalCount = 1,
   onCancel,
@@ -169,12 +187,16 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
   onSaveAll,
 }) => {
   const [drawingMode, setDrawingMode] = useState(false);
+  const [cropMode, setCropMode] = useState(initialCropMode);
+  const [cropAspect, setCropAspect] = useState<CropAspect>('free');
+  const [cropRect, setCropRect] = useState<CropRect>({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+  const [hasTransformed, setHasTransformed] = useState(false);
   const [tool, setTool] = useState<AnnotTool>('pen');
   const [color, setColor] = useState<string>(COLORS[0].value);
   const [strokeSize, setStrokeSize] = useState<number>(STROKE_SIZES[1].value);
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
   const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
-  const [caption, setCaption] = useState('');
+  const [caption, setCaption] = useState(initialCaption);
   const [captionFocused, setCaptionFocused] = useState(false);
   const [saving, setSaving] = useState(false);
   const [penOnlyMode, setPenOnlyMode] = useState(false);
@@ -198,10 +220,20 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null);
+  const originalImgRef = useRef<HTMLImageElement | null>(null);
   const [imgSize, setImgSize] = useState<{ width: number; height: number } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const cropStageRef = useRef<HTMLDivElement | null>(null);
+  const cropDragRef = useRef<{
+    mode: CropDragMode;
+    startX: number;
+    startY: number;
+    startRect: CropRect;
+    stageW: number;
+    stageH: number;
+  } | null>(null);
 
   // Active pointers for S Pen vs multi-touch pinch-to-zoom/pan
   const activePointersRef = useRef<Map<number, { x: number; y: number; pointerType: string }>>(
@@ -216,12 +248,16 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     startPan: { x: number; y: number };
   } | null>(null);
 
-  // Load image from File & reset per-image state when advancing in a multi-photo queue
+  // Load image from Blob/File & reset per-image state when advancing in a multi-photo queue
   useEffect(() => {
     setShapes([]);
     setDraftShape(null);
-    setCaption('');
+    setCaption(initialCaption);
     setDrawingMode(false);
+    setCropMode(initialCropMode);
+    setCropAspect('free');
+    setCropRect({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+    setHasTransformed(false);
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setImgSize(null);
@@ -229,6 +265,7 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     const url = URL.createObjectURL(imageFile);
     const img = new Image();
     img.onload = () => {
+      originalImgRef.current = img;
       imgRef.current = img;
       setImgSize({ width: img.naturalWidth, height: img.naturalHeight });
     };
@@ -236,7 +273,7 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [imageFile]);
+  }, [imageFile, initialCaption, initialCropMode]);
 
   // Redraw canvas whenever image, shapes, or draftShape changes
   const redraw = useCallback(() => {
@@ -424,14 +461,228 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
     setTextInput('');
   };
 
+  const getAspectNumeric = (aspect: CropAspect): number | null => {
+    if (aspect === '4:3') return 4 / 3;
+    if (aspect === '16:9') return 16 / 9;
+    if (aspect === '1:1') return 1;
+    return null;
+  };
+
+  const bakeWorkingCanvas = (): HTMLCanvasElement => {
+    const img = imgRef.current;
+    if (!img || !imgSize) throw new Error('Image not loaded');
+    const c = document.createElement('canvas');
+    c.width = imgSize.width;
+    c.height = imgSize.height;
+    const ctx = c.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D unavailable');
+    ctx.drawImage(img, 0, 0, imgSize.width, imgSize.height);
+    if (shapes.length > 0) {
+      const displayWidth = canvasRef.current?.width || imgSize.width;
+      const coordScale = imgSize.width / displayWidth;
+      const strokeScale = imgSize.width / 800;
+      ctx.save();
+      ctx.scale(coordScale, coordScale);
+      for (const s of shapes) {
+        drawShape(ctx, s, strokeScale / coordScale);
+      }
+      ctx.restore();
+    }
+    return c;
+  };
+
+  const handleToggleCropMode = () => {
+    if (cropMode) {
+      setCropMode(false);
+      return;
+    }
+    setDrawingMode(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setCropRect({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+    setCropAspect('free');
+    setCropMode(true);
+  };
+
+  const handleSelectCropAspect = (aspect: CropAspect) => {
+    setCropAspect(aspect);
+    const ratio = getAspectNumeric(aspect);
+    if (!ratio || !imgSize) return;
+    // Target normalized ratio: (w * imgW) / (h * imgH) = ratio => w / h = ratio * imgH / imgW
+    const normRatio = (ratio * imgSize.height) / imgSize.width;
+    let w = 0.86;
+    let h = w / normRatio;
+    if (h > 0.86) {
+      h = 0.86;
+      w = h * normRatio;
+    }
+    setCropRect({
+      x: Math.max(0, (1 - w) / 2),
+      y: Math.max(0, (1 - h) / 2),
+      w: Math.min(1, w),
+      h: Math.min(1, h),
+    });
+  };
+
+  const handleRotate90 = () => {
+    if (!imgRef.current || !imgSize) return;
+    const baked = bakeWorkingCanvas();
+    const rot = document.createElement('canvas');
+    rot.width = baked.height;
+    rot.height = baked.width;
+    const ctx = rot.getContext('2d');
+    if (!ctx) return;
+    ctx.translate(rot.width / 2, rot.height / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(baked, -baked.width / 2, -baked.height / 2);
+    imgRef.current = rot;
+    setShapes([]);
+    setDraftShape(null);
+    setImgSize({ width: rot.width, height: rot.height });
+    setCropRect({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+    setHasTransformed(true);
+  };
+
+  const handleApplyCrop = () => {
+    if (!imgRef.current || !imgSize) return;
+    const baked = bakeWorkingCanvas();
+    const sx = Math.max(0, Math.round(cropRect.x * baked.width));
+    const sy = Math.max(0, Math.round(cropRect.y * baked.height));
+    const sw = Math.max(16, Math.min(baked.width - sx, Math.round(cropRect.w * baked.width)));
+    const sh = Math.max(16, Math.min(baked.height - sy, Math.round(cropRect.h * baked.height)));
+
+    const cropped = document.createElement('canvas');
+    cropped.width = sw;
+    cropped.height = sh;
+    const ctx = cropped.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(baked, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    imgRef.current = cropped;
+    setShapes([]);
+    setDraftShape(null);
+    setImgSize({ width: sw, height: sh });
+    setCropMode(false);
+    setHasTransformed(true);
+  };
+
+  const handleResetOriginal = () => {
+    const orig = originalImgRef.current;
+    if (!orig) return;
+    imgRef.current = orig;
+    setShapes([]);
+    setDraftShape(null);
+    setImgSize({ width: orig.naturalWidth, height: orig.naturalHeight });
+    setCropRect({ x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+    setHasTransformed(false);
+  };
+
+  const startCropDrag = (e: React.PointerEvent, mode: CropDragMode) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const stage = cropStageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    cropDragRef.current = {
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      startRect: { ...cropRect },
+      stageW: rect.width,
+      stageH: rect.height,
+    };
+  };
+
+  const handleCropPointerMove = (e: React.PointerEvent) => {
+    const drag = cropDragRef.current;
+    if (!drag) return;
+    e.preventDefault();
+    const dx = (e.clientX - drag.startX) / drag.stageW;
+    const dy = (e.clientY - drag.startY) / drag.stageH;
+    const s = drag.startRect;
+    const minSize = 0.08;
+
+    if (drag.mode === 'move') {
+      const nx = Math.max(0, Math.min(1 - s.w, s.x + dx));
+      const ny = Math.max(0, Math.min(1 - s.h, s.y + dy));
+      setCropRect({ x: nx, y: ny, w: s.w, h: s.h });
+      return;
+    }
+
+    let left = s.x;
+    let top = s.y;
+    let right = s.x + s.w;
+    let bottom = s.y + s.h;
+
+    if (drag.mode.includes('w')) left = Math.max(0, Math.min(right - minSize, s.x + dx));
+    if (drag.mode.includes('e')) right = Math.min(1, Math.max(left + minSize, s.x + s.w + dx));
+    if (drag.mode.includes('n')) top = Math.max(0, Math.min(bottom - minSize, s.y + dy));
+    if (drag.mode.includes('s')) bottom = Math.min(1, Math.max(top + minSize, s.y + s.h + dy));
+
+    const aspect = getAspectNumeric(cropAspect);
+    if (aspect && imgSize) {
+      const normRatio = (aspect * imgSize.height) / imgSize.width;
+      let w = right - left;
+      let h = bottom - top;
+      if (drag.mode === 'n' || drag.mode === 's') {
+        w = h * normRatio;
+        if (left + w > 1) {
+          w = 1 - left;
+          h = w / normRatio;
+        }
+        right = left + w;
+        if (drag.mode === 'n') top = bottom - h;
+        else bottom = top + h;
+      } else {
+        h = w / normRatio;
+        if (drag.mode.includes('n')) {
+          if (bottom - h < 0) {
+            h = bottom;
+            w = h * normRatio;
+          }
+          top = bottom - h;
+        } else {
+          if (top + h > 1) {
+            h = 1 - top;
+            w = h * normRatio;
+          }
+          bottom = top + h;
+        }
+        if (drag.mode.includes('w')) left = right - w;
+        else right = left + w;
+      }
+    }
+
+    setCropRect({
+      x: Math.max(0, left),
+      y: Math.max(0, top),
+      w: Math.max(minSize, Math.min(1 - Math.max(0, left), right - left)),
+      h: Math.max(minSize, Math.min(1 - Math.max(0, top), bottom - top)),
+    });
+  };
+
+  const handleCropPointerUp = () => {
+    cropDragRef.current = null;
+  };
+
   const exportAnnotatedBlob = async (): Promise<Blob> => {
     const img = imgRef.current;
     if (!img || !imgSize) throw new Error('Image not loaded');
 
-    const targetWidth =
-      maxWidth > 0 ? Math.min(maxWidth, imgSize.width) : imgSize.width;
-    const ratio = targetWidth / imgSize.width;
-    const targetHeight = Math.round(imgSize.height * ratio);
+    const srcX = cropMode ? Math.max(0, Math.round(cropRect.x * imgSize.width)) : 0;
+    const srcY = cropMode ? Math.max(0, Math.round(cropRect.y * imgSize.height)) : 0;
+    const srcW = cropMode
+      ? Math.max(16, Math.min(imgSize.width - srcX, Math.round(cropRect.w * imgSize.width)))
+      : imgSize.width;
+    const srcH = cropMode
+      ? Math.max(16, Math.min(imgSize.height - srcY, Math.round(cropRect.h * imgSize.height)))
+      : imgSize.height;
+
+    const targetWidth = maxWidth > 0 ? Math.min(maxWidth, srcW) : srcW;
+    const ratio = targetWidth / srcW;
+    const targetHeight = Math.max(1, Math.round(srcH * ratio));
 
     const offscreen = document.createElement('canvas');
     offscreen.width = targetWidth;
@@ -441,19 +692,22 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
 
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, targetWidth, targetHeight);
-    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    ctx.drawImage(img, srcX, srcY, srcW, srcH, 0, 0, targetWidth, targetHeight);
 
     // Scale shapes from display canvas dimensions to export dimensions
-    const displayWidth = canvasRef.current?.width || imgSize.width;
-    const coordScale = targetWidth / displayWidth;
-    const strokeScale = targetWidth / 800;
+    if (shapes.length > 0) {
+      const displayWidth = canvasRef.current?.width || imgSize.width;
+      const fullCoordScale = (targetWidth / srcW) * (imgSize.width / displayWidth);
+      const strokeScale = targetWidth / 800;
 
-    ctx.save();
-    ctx.scale(coordScale, coordScale);
-    for (const s of shapes) {
-      drawShape(ctx, s, strokeScale / coordScale);
+      ctx.save();
+      ctx.translate(-srcX * (targetWidth / srcW), -srcY * (targetHeight / srcH));
+      ctx.scale(fullCoordScale, fullCoordScale);
+      for (const s of shapes) {
+        drawShape(ctx, s, strokeScale / fullCoordScale);
+      }
+      ctx.restore();
     }
-    ctx.restore();
 
     return new Promise<Blob>((resolve, reject) => {
       offscreen.toBlob(
@@ -497,7 +751,24 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
 
           <button
             type="button"
-            onClick={() => setDrawingMode((v) => !v)}
+            onClick={handleToggleCropMode}
+            className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-bold transition ${
+              cropMode
+                ? 'bg-blue-600 text-white shadow-2xs'
+                : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+            }`}
+            title="Cắt / xoay hình ảnh"
+          >
+            <Crop className="h-3.5 w-3.5" />
+            {cropMode ? 'Cropping' : 'Cắt'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (cropMode) setCropMode(false);
+              setDrawingMode((v) => !v);
+            }}
             className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-bold transition ${
               drawingMode
                 ? 'bg-amber-500 text-slate-950 shadow-2xs'
@@ -508,6 +779,18 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
             <Pen className="h-3.5 w-3.5" />
             {drawingMode ? 'Drawing' : 'Draw'}
           </button>
+
+          {hasTransformed && (
+            <button
+              type="button"
+              onClick={handleResetOriginal}
+              className="flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+              title="Khôi phục ảnh gốc ban đầu"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              Ảnh gốc
+            </button>
+          )}
 
           {(drawingMode || shapes.length > 0) && (
             <>
@@ -581,21 +864,165 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: 'center center',
             }}
-            className="flex h-full w-full items-center justify-center p-2"
+            className="flex h-full w-full items-center justify-center p-3"
           >
-            <canvas
-              ref={canvasRef}
-              width={canvasWidth}
-              height={canvasHeight}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-              className="touch-none-canvas max-h-full max-w-full object-contain shadow-lg"
-            />
+            <div
+              ref={cropStageRef}
+              onPointerMove={handleCropPointerMove}
+              onPointerUp={handleCropPointerUp}
+              onPointerCancel={handleCropPointerUp}
+              style={{ aspectRatio: `${canvasWidth} / ${canvasHeight}` }}
+              className="relative flex max-h-full max-w-full items-center justify-center"
+            >
+              <canvas
+                ref={canvasRef}
+                width={canvasWidth}
+                height={canvasHeight}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
+                className="touch-none-canvas block h-full w-full shadow-lg"
+              />
+              {cropMode && (
+                <div className="absolute inset-0 select-none">
+                  {/* Dimmed outer masks */}
+                  <div
+                    className="pointer-events-none absolute left-0 right-0 top-0 bg-slate-900/45"
+                    style={{ height: `${cropRect.y * 100}%` }}
+                  />
+                  <div
+                    className="pointer-events-none absolute bottom-0 left-0 right-0 bg-slate-900/45"
+                    style={{ height: `${Math.max(0, 1 - cropRect.y - cropRect.h) * 100}%` }}
+                  />
+                  <div
+                    className="pointer-events-none absolute left-0 bg-slate-900/45"
+                    style={{
+                      top: `${cropRect.y * 100}%`,
+                      height: `${cropRect.h * 100}%`,
+                      width: `${cropRect.x * 100}%`,
+                    }}
+                  />
+                  <div
+                    className="pointer-events-none absolute right-0 bg-slate-900/45"
+                    style={{
+                      top: `${cropRect.y * 100}%`,
+                      height: `${cropRect.h * 100}%`,
+                      width: `${Math.max(0, 1 - cropRect.x - cropRect.w) * 100}%`,
+                    }}
+                  />
+
+                  {/* Interactive Crop Box */}
+                  <div
+                    onPointerDown={(e) => startCropDrag(e, 'move')}
+                    style={{
+                      left: `${cropRect.x * 100}%`,
+                      top: `${cropRect.y * 100}%`,
+                      width: `${cropRect.w * 100}%`,
+                      height: `${cropRect.h * 100}%`,
+                    }}
+                    className="touch-none absolute cursor-move border-2 border-amber-400 shadow-2xs"
+                  >
+                    {/* Rule-of-thirds grid */}
+                    <div className="pointer-events-none absolute inset-y-0 left-1/3 w-px bg-white/45" />
+                    <div className="pointer-events-none absolute inset-y-0 left-2/3 w-px bg-white/45" />
+                    <div className="pointer-events-none absolute inset-x-0 top-1/3 h-px bg-white/45" />
+                    <div className="pointer-events-none absolute inset-x-0 top-2/3 h-px bg-white/45" />
+
+                    {/* 4 large corner touch handles */}
+                    {(
+                      [
+                        { mode: 'nw', pos: '-left-3 -top-3 cursor-nwse-resize' },
+                        { mode: 'ne', pos: '-right-3 -top-3 cursor-nesw-resize' },
+                        { mode: 'sw', pos: '-bottom-3 -left-3 cursor-nesw-resize' },
+                        { mode: 'se', pos: '-bottom-3 -right-3 cursor-nwse-resize' },
+                      ] as const
+                    ).map(({ mode, pos }) => (
+                      <div
+                        key={mode}
+                        onPointerDown={(e) => startCropDrag(e, mode)}
+                        className={`touch-none absolute flex h-7 w-7 items-center justify-center ${pos}`}
+                      >
+                        <div className="h-3.5 w-3.5 rounded-xs border-2 border-amber-500 bg-white shadow" />
+                      </div>
+                    ))}
+
+                    {/* Edge handles */}
+                    <div
+                      onPointerDown={(e) => startCropDrag(e, 'n')}
+                      className="touch-none absolute -top-2.5 left-1/2 h-5 w-10 -translate-x-1/2 cursor-ns-resize flex items-center justify-center"
+                    >
+                      <div className="h-1 w-6 rounded-full bg-white shadow" />
+                    </div>
+                    <div
+                      onPointerDown={(e) => startCropDrag(e, 's')}
+                      className="touch-none absolute -bottom-2.5 left-1/2 h-5 w-10 -translate-x-1/2 cursor-ns-resize flex items-center justify-center"
+                    >
+                      <div className="h-1 w-6 rounded-full bg-white shadow" />
+                    </div>
+                    <div
+                      onPointerDown={(e) => startCropDrag(e, 'w')}
+                      className="touch-none absolute -left-2.5 top-1/2 h-10 w-5 -translate-y-1/2 cursor-ew-resize flex items-center justify-center"
+                    >
+                      <div className="h-6 w-1 rounded-full bg-white shadow" />
+                    </div>
+                    <div
+                      onPointerDown={(e) => startCropDrag(e, 'e')}
+                      className="touch-none absolute -right-2.5 top-1/2 h-10 w-5 -translate-y-1/2 cursor-ew-resize flex items-center justify-center"
+                    >
+                      <div className="h-6 w-1 rounded-full bg-white shadow" />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="text-sm text-slate-400">Loading photo...</div>
+        )}
+
+        {/* Crop Floating Bar */}
+        {cropMode && !captionFocused && imgSize && (
+          <div className="absolute bottom-3 left-1/2 z-20 flex max-w-[95vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-white/95 px-2.5 py-2 shadow-xl backdrop-blur">
+            {(['free', '4:3', '16:9', '1:1'] as const).map((asp) => (
+              <button
+                key={asp}
+                type="button"
+                onClick={() => handleSelectCropAspect(asp)}
+                className={`rounded-lg px-2 py-1 text-[11px] font-bold transition ${
+                  cropAspect === asp
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {asp === 'free' ? 'Tự do' : asp}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={handleRotate90}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+              title="Xoay 90°"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              90°
+            </button>
+            <button
+              type="button"
+              onClick={() => setCropMode(false)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600"
+            >
+              Hủy
+            </button>
+            <button
+              type="button"
+              onClick={handleApplyCrop}
+              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-extrabold text-slate-950 shadow-2xs"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Áp dụng cắt
+            </button>
+          </div>
         )}
 
         {/* Zoom Controls */}
@@ -746,9 +1173,11 @@ export const AnnotatorModal: React.FC<AnnotatorModalProps> = ({
             <Check className="h-4 w-4" />
             {saving
               ? 'Saving...'
-              : totalCount > 1 && currentIndex + 1 < totalCount
-                ? `Save & Next (${currentIndex + 1}/${totalCount})`
-                : `Save (${maxWidth > 0 ? `${maxWidth}px` : 'Orig'})`}
+              : saveButtonLabel
+                ? saveButtonLabel
+                : totalCount > 1 && currentIndex + 1 < totalCount
+                  ? `Save & Next (${currentIndex + 1}/${totalCount})`
+                  : `Save (${maxWidth > 0 ? `${maxWidth}px` : 'Orig'})`}
           </button>
           {totalCount > 1 && currentIndex + 1 < totalCount && onSaveAll && (
             <button

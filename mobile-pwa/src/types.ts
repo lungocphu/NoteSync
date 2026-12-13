@@ -76,6 +76,8 @@ export interface LocalImageBlob {
   blob: Blob;
   sync_status: SyncStatus;
   drive_file_id?: string;
+  updated_at?: string;
+  drive_modified_time?: string;
 }
 
 export interface LocalTag {

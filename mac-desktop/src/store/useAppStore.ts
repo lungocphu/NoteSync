@@ -21,6 +21,7 @@ import { uint8ArrayToBase64 } from '../utils/base64';
 
 const MAX_IMAGE_CACHE_ENTRIES = 80;
 const DIRTY_SESSIONS_KEY = 'notesync_desktop_dirty_sessions_v1';
+const DIRTY_MEDIA_KEY = 'notesync_desktop_dirty_media_v1';
 const AUTO_SYNC_KEY = 'notesync_desktop_autosync';
 const RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 25_000, 45_000];
 
@@ -62,6 +63,50 @@ function saveDirtySessionIds(ids: string[]): string[] {
   return unique;
 }
 
+function loadDirtyMediaKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(DIRTY_MEDIA_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDirtyMediaKeys(keys: string[]): string[] {
+  const unique = Array.from(new Set(keys));
+  try {
+    localStorage.setItem(DIRTY_MEDIA_KEY, JSON.stringify(unique));
+  } catch {
+    // Ignore storage error
+  }
+  return unique;
+}
+
+function addDirtyMediaKey(sessionId: string, entryId = '*'): void {
+  if (!sessionId) return;
+  const current = loadDirtyMediaKeys();
+  saveDirtyMediaKeys([...current, `${sessionId}::${entryId}`]);
+}
+
+function clearDirtyMediaForSession(sessionId: string): void {
+  if (!sessionId) return;
+  const prefix = `${sessionId}::`;
+  const current = loadDirtyMediaKeys();
+  saveDirtyMediaKeys(current.filter((k) => !k.startsWith(prefix)));
+}
+
+function countSyncableDirty(dirtyIds: string[], sessions: SessionSummary[]): number {
+  const activeTeam = getDesktopTeamDisplayName();
+  if (!activeTeam) return dirtyIds.length;
+  const byId = new Map(sessions.map((s) => [s.session_id, s]));
+  return dirtyIds.filter((id) => {
+    const s = byId.get(id);
+    return !s || Boolean(s.shared_team);
+  }).length;
+}
+
 function loadAutoSyncEnabled(): boolean {
   const raw = localStorage.getItem(AUTO_SYNC_KEY);
   return raw === null ? true : raw === '1';
@@ -101,7 +146,7 @@ function slugify(title: string): string {
   );
 }
 
-async function convertBlobToPngBytes(blob: Blob, maxWidth = 1600): Promise<Uint8Array> {
+async function convertBlobToOptimizedBytes(blob: Blob, maxWidth = 1600): Promise<Uint8Array> {
   const url = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -111,18 +156,41 @@ async function convertBlobToPngBytes(blob: Blob, maxWidth = 1600): Promise<Uint8
       el.src = url;
     });
     const scale = maxWidth > 0 && img.naturalWidth > maxWidth ? maxWidth / img.naturalWidth : 1;
-    const width = Math.round(img.naturalWidth * scale);
-    const height = Math.round(img.naturalHeight * scale);
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+    const preferPng =
+      blob.type === 'image/png' || blob.type === 'image/webp' || blob.type === 'image/gif';
+
+    if (preferPng) {
+      ctx.drawImage(img, 0, 0, width, height);
+      const pngBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))),
+          'image/png'
+        );
+      });
+      if (pngBlob.size <= 1.5 * 1024 * 1024) {
+        return new Uint8Array(await pngBlob.arrayBuffer());
+      }
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
-    const pngBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png');
+    const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('JPEG encode failed'))),
+        'image/jpeg',
+        0.88
+      );
     });
-    return new Uint8Array(await pngBlob.arrayBuffer());
+    return new Uint8Array(await jpegBlob.arrayBuffer());
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -386,17 +454,22 @@ export const useAppStore = create<AppState>((set, get) => {
       const next = saveDirtySessionIds([...get().dirtySessionIds, sessionId]);
       set((state) => ({
         dirtySessionIds: next,
-        syncPhase: state.isDriveSyncing ? state.syncPhase : 'pending',
+        syncPhase: state.isDriveSyncing
+          ? state.syncPhase
+          : countSyncableDirty(next, state.sessions) > 0
+            ? 'pending'
+            : state.syncPhase,
       }));
     },
     clearSessionDirty: (sessionId) => {
+      clearDirtyMediaForSession(sessionId);
       const next = saveDirtySessionIds(get().dirtySessionIds.filter((id) => id !== sessionId));
       set((state) => ({
         dirtySessionIds: next,
         syncPhase:
           state.isDriveSyncing || state.syncPhase === 'reauth'
             ? state.syncPhase
-            : next.length > 0
+            : countSyncableDirty(next, state.sessions) > 0
               ? 'pending'
               : 'synced',
       }));
@@ -456,7 +529,10 @@ export const useAppStore = create<AppState>((set, get) => {
       });
 
       try {
-        const latestSessions = get().sessions;
+        const latestSessions = await invoke<SessionSummary[]>('list_sessions', {
+          rootPath: watchFolder,
+        });
+        set({ sessions: latestSessions });
         const res = await syncDesktopWithGoogleDrive(
           watchFolder,
           latestSessions,
@@ -466,13 +542,23 @@ export const useAppStore = create<AppState>((set, get) => {
             interactiveAuth: opts?.interactive ?? false,
             skipPull: opts?.skipPull,
             dirtySessionIds: get().dirtySessionIds,
+            dirtyMediaKeys: loadDirtyMediaKeys(),
             activeSessionId: opts?.preferredSessionId || get().activeSession?.session_id,
             onSessionPushed: (sid) => get().clearSessionDirty(sid),
           }
         );
 
         retryAttempt = 0;
-        set({
+        if (res.updatedImagePaths.length > 0) {
+          set((state) => {
+            const nextCache = { ...state.imageCache };
+            for (const p of res.updatedImagePaths) {
+              delete nextCache[p];
+            }
+            return { imageCache: nextCache };
+          });
+        }
+        set((state) => ({
           isDriveSyncing: false,
           connectivityState: 'online',
           desktopAccountEmail: getDesktopAccountEmail(),
@@ -484,8 +570,9 @@ export const useAppStore = create<AppState>((set, get) => {
           lastSyncCompletedEpoch: Date.now(),
           syncProgress: null,
           syncError: null,
-          syncPhase: get().dirtySessionIds.length > 0 ? 'pending' : 'synced',
-        });
+          syncPhase:
+            countSyncableDirty(state.dirtySessionIds, latestSessions) > 0 ? 'pending' : 'synced',
+        }));
 
         await get().refreshSessions({ forceReloadDetail: true });
 
@@ -789,17 +876,22 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     addImageNote: async (sessionPath, imageBlob, caption, maxWidth = 1600) => {
-      const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
+      const imgBytes = await convertBlobToOptimizedBytes(imageBlob, maxWidth);
       const now = new Date();
       const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
       const imagePath = await invoke<string>('add_image_entry_desktop', {
         sessionPath,
-        imageBase64: uint8ArrayToBase64(pngBytes),
+        imageBase64: uint8ArrayToBase64(imgBytes),
         caption: caption.trim(),
         timestampHms: hms,
         isoNow: formatLocalIso(now),
         author: getDesktopAuthorName() || null,
       });
+      const sid =
+        get().activeSession?.session_path === sessionPath
+          ? get().activeSession?.session_id
+          : get().sessions.find((s) => s.session_path === sessionPath)?.session_id;
+      if (sid) addDirtyMediaKey(sid, '*');
       if (imagePath) {
         set((state) => {
           if (!(imagePath in state.imageCache)) return state;
@@ -809,7 +901,7 @@ export const useAppStore = create<AppState>((set, get) => {
         });
       }
       await get().refreshSessions();
-      queueAutoPush(sessionPath);
+      queueAutoPush(sessionPath, sid);
     },
 
     overwriteImageNote: async (sessionPath, entryId, imagePath, pngBytes, caption) => {
@@ -821,6 +913,11 @@ export const useAppStore = create<AppState>((set, get) => {
         isoNow: formatLocalIso(new Date()),
         author: getDesktopAuthorName() || null,
       });
+      const sid =
+        get().activeSession?.session_path === sessionPath
+          ? get().activeSession?.session_id
+          : get().sessions.find((s) => s.session_path === sessionPath)?.session_id;
+      if (sid) addDirtyMediaKey(sid, entryId);
       if (imagePath) {
         set((state) => {
           const nextCache = { ...state.imageCache };
@@ -829,7 +926,7 @@ export const useAppStore = create<AppState>((set, get) => {
         });
       }
       await get().refreshSessions();
-      queueAutoPush(sessionPath);
+      queueAutoPush(sessionPath, sid);
     },
 
     replaceImageNote: async (
@@ -840,8 +937,8 @@ export const useAppStore = create<AppState>((set, get) => {
       caption,
       maxWidth = 1600
     ) => {
-      const pngBytes = await convertBlobToPngBytes(imageBlob, maxWidth);
-      await get().overwriteImageNote(sessionPath, entryId, imagePath, pngBytes, caption);
+      const imgBytes = await convertBlobToOptimizedBytes(imageBlob, maxWidth);
+      await get().overwriteImageNote(sessionPath, entryId, imagePath, imgBytes, caption);
     },
 
     addVideoNote: async (sessionPath, opts) => {
@@ -868,8 +965,13 @@ export const useAppStore = create<AppState>((set, get) => {
         isoNow: formatLocalIso(now),
         author: getDesktopAuthorName() || null,
       });
+      const sid =
+        get().activeSession?.session_path === sessionPath
+          ? get().activeSession?.session_id
+          : get().sessions.find((s) => s.session_path === sessionPath)?.session_id;
+      if (sid && opts.videoFile) addDirtyMediaKey(sid, '*');
       await get().refreshSessions();
-      queueAutoPush(sessionPath);
+      queueAutoPush(sessionPath, sid);
     },
 
     reorderEntries: async (sessionPath, orderedIds) => {

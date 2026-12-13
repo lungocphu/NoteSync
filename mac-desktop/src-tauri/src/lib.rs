@@ -2768,6 +2768,131 @@ async fn read_image_base64(image_path: String) -> Result<String, String> {
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[tauri::command]
+async fn drive_resumable_upload_curl(
+    token: String,
+    init_url: String,
+    method: String,
+    metadata_json: String,
+    content_type: String,
+    file_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        let file_len = fs::metadata(path)
+            .map_err(|e| format!("Failed to read file size for {file_path}: {e}"))?
+            .len();
+
+        let meta_path = unique_temp_path("notesync_drive_meta", "json");
+        let hdr_path = unique_temp_path("notesync_drive_hdr", "txt");
+        fs::write(&meta_path, metadata_json.as_bytes())
+            .map_err(|e| format!("Failed to write temp Drive metadata: {e}"))?;
+
+        let upper_method = if method.eq_ignore_ascii_case("PATCH") {
+            "PATCH"
+        } else {
+            "POST"
+        };
+
+        let init_out = no_window_command("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "30",
+                "-D",
+                hdr_path.to_string_lossy().as_ref(),
+                "-X",
+                upper_method,
+                "-H",
+                &format!("Authorization: Bearer {}", token.trim()),
+                "-H",
+                "Content-Type: application/json; charset=UTF-8",
+                "-H",
+                &format!("X-Upload-Content-Type: {content_type}"),
+                "-H",
+                &format!("X-Upload-Content-Length: {file_len}"),
+                "--data-binary",
+                &format!("@{}", meta_path.to_string_lossy()),
+                init_url.trim(),
+            ])
+            .output();
+
+        let _ = fs::remove_file(&meta_path);
+        let headers_text = fs::read_to_string(&hdr_path).unwrap_or_default();
+        let _ = fs::remove_file(&hdr_path);
+
+        let init_out = init_out.map_err(|e| format!("Drive resumable init curl failed: {e}"))?;
+        if !init_out.status.success() {
+            let stderr = String::from_utf8_lossy(&init_out.stderr);
+            return Err(format!("Drive resumable init failed: {}", stderr.trim()));
+        }
+
+        let mut location: Option<String> = None;
+        for line in headers_text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("location") {
+                    let val = v.trim().to_string();
+                    if !val.is_empty() {
+                        location = Some(val);
+                    }
+                }
+            }
+        }
+
+        let Some(upload_location) = location else {
+            let body = String::from_utf8_lossy(&init_out.stdout);
+            return Err(format!(
+                "Drive resumable upload did not return Location header ({}): {}",
+                headers_text.lines().next().unwrap_or("unknown"),
+                body.trim()
+            ));
+        };
+
+        let put_out = no_window_command("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "120",
+                "-X",
+                "PUT",
+                "-H",
+                &format!("Content-Type: {content_type}"),
+                "--data-binary",
+                &format!("@{file_path}"),
+                "-w",
+                "\n__STATUS__:%{http_code}",
+                &upload_location,
+            ])
+            .output()
+            .map_err(|e| format!("Drive resumable PUT curl failed: {e}"))?;
+
+        if !put_out.status.success() {
+            let stderr = String::from_utf8_lossy(&put_out.stderr);
+            return Err(format!("Drive resumable PUT failed: {}", stderr.trim()));
+        }
+
+        let raw_stdout = String::from_utf8_lossy(&put_out.stdout).to_string();
+        let (body, status_code) = match raw_stdout.rfind("\n__STATUS__:") {
+            Some(idx) => {
+                let st = raw_stdout[idx + "\n__STATUS__:".len()..]
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(0);
+                (raw_stdout[..idx].trim().to_string(), st)
+            }
+            None => (raw_stdout.trim().to_string(), 200),
+        };
+
+        if !(200..300).contains(&status_code) {
+            return Err(format!("Drive API {status_code}: {body}"));
+        }
+
+        Ok(body)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2813,7 +2938,8 @@ pub fn run() {
             resolve_video_link,
             read_local_image_data_url,
             read_clipboard_image,
-            fetch_remote_image
+            fetch_remote_image,
+            drive_resumable_upload_curl
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
