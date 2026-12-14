@@ -285,6 +285,103 @@ fn generate_entry_id() -> String {
     format!("entry_{ms}_{suffix}")
 }
 
+const NOTESYNC_FOLDER_NAME: &str = "NoteSync";
+
+fn is_notesync_root_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(NOTESYNC_FOLDER_NAME))
+}
+
+fn is_known_reports_dir(dir: &Path) -> bool {
+    const KNOWN_REPORTS: &[&str] = &[
+        "current.deck.json",
+        "templates.json",
+        "panel-guides.json",
+        "topic-notebooks.json",
+        "deep-analyses.json",
+        "local-deep-analyses.json",
+        "local-sops.json",
+        "ai-reports-index.json",
+        "comparisons-index.json",
+        "ai-reports",
+        "comparisons",
+    ];
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_any = false;
+    for entry in entries.flatten() {
+        has_any = true;
+        if let Some(name) = entry.file_name().to_str() {
+            if KNOWN_REPORTS.contains(&name) {
+                return true;
+            }
+        }
+    }
+    !has_any
+}
+
+fn migrate_legacy_local_notesync_items(parent: &Path, target: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || path == target {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(NOTESYNC_FOLDER_NAME) {
+            continue;
+        }
+
+        let is_session = path.join("session.json").is_file();
+        let is_reports = name == "_reports" && is_known_reports_dir(&path);
+        let is_notebook = name == "_NotebookLM";
+
+        if !is_session && !is_reports && !is_notebook {
+            continue;
+        }
+
+        let dest = target.join(name);
+        if !dest.exists() {
+            let _ = fs::rename(&path, &dest);
+            continue;
+        }
+
+        if is_reports || is_notebook {
+            if let Ok(children) = fs::read_dir(&path) {
+                let mut all_moved = true;
+                for child in children.flatten() {
+                    let child_path = child.path();
+                    let child_dest = dest.join(child.file_name());
+                    if child_dest.exists() || fs::rename(&child_path, &child_dest).is_err() {
+                        all_moved = false;
+                    }
+                }
+                if all_moved {
+                    let _ = fs::remove_dir(&path);
+                }
+            }
+        }
+    }
+}
+
+fn ensure_notesync_watch_root(selected: &Path) -> Result<PathBuf, String> {
+    if is_notesync_root_dir(selected) {
+        return Ok(selected.to_path_buf());
+    }
+    let target = selected.join(NOTESYNC_FOLDER_NAME);
+    fs::create_dir_all(&target)
+        .map_err(|e| format!("Failed to create NoteSync folder inside {}: {e}", selected.display()))?;
+    migrate_legacy_local_notesync_items(selected, &target);
+    Ok(target)
+}
+
 fn detect_default_linelogs_folder() -> Option<String> {
     let home = dirs::home_dir()?;
 
@@ -343,6 +440,18 @@ async fn get_watch_folder(
             }
         }
         if let Some(ref folder) = cfg.watch_folder {
+            let folder_path = Path::new(folder);
+            if folder_path.exists() && folder_path.is_dir() && !is_notesync_root_dir(folder_path) {
+                if let Ok(normalized) = ensure_notesync_watch_root(folder_path) {
+                    let normalized_str = normalized.to_string_lossy().to_string();
+                    if normalized_str != *folder {
+                        cfg.watch_folder = Some(normalized_str);
+                        let _ = save_config(&app, &cfg);
+                    }
+                }
+            }
+        }
+        if let Some(ref folder) = cfg.watch_folder {
             if Path::new(folder).exists() {
                 let _ = start_watching_internal(&app, &watcher_mutex, folder);
             }
@@ -386,7 +495,8 @@ async fn select_watch_folder(
     let selected = file_path
         .into_path()
         .map_err(|e| format!("Invalid folder path: {e}"))?;
-    let selected_str = selected.to_string_lossy().to_string();
+    let normalized = ensure_notesync_watch_root(&selected)?;
+    let selected_str = normalized.to_string_lossy().to_string();
 
     let watcher_mutex = Arc::clone(&watcher_state.watcher);
     let app_clone = app.clone();
@@ -2943,4 +3053,65 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("notesync_test_{label}_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn ensure_notesync_watch_root_keeps_existing_notesync_dir() {
+        let root = make_temp_dir("keep_notesync");
+        let notesync = root.join("NoteSync");
+        fs::create_dir_all(&notesync).unwrap();
+
+        let resolved = ensure_notesync_watch_root(&notesync).unwrap();
+        assert_eq!(resolved, notesync);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_notesync_watch_root_creates_subfolder_and_migrates_only_notesync_items() {
+        let team_dir = make_temp_dir("candy_team");
+        let working_plan = team_dir.join("1. Working Plan");
+        let materials = team_dir.join("2. Materials");
+        let session_dir = team_dir.join("2026-12-01_0846_note-6");
+        let reports_dir = team_dir.join("_reports");
+        let pptx_file = team_dir.join("Boom Jelly.pptx");
+
+        fs::create_dir_all(&working_plan).unwrap();
+        fs::create_dir_all(&materials).unwrap();
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::create_dir_all(&reports_dir).unwrap();
+        fs::write(session_dir.join("session.json"), "{}").unwrap();
+        fs::write(reports_dir.join("templates.json"), "{}").unwrap();
+        fs::write(&pptx_file, "pptx").unwrap();
+
+        let resolved = ensure_notesync_watch_root(&team_dir).unwrap();
+        let expected_root = team_dir.join("NoteSync");
+        assert_eq!(resolved, expected_root);
+
+        assert!(expected_root.join("2026-12-01_0846_note-6/session.json").is_file());
+        assert!(expected_root.join("_reports/templates.json").is_file());
+        assert!(!session_dir.exists());
+        assert!(!reports_dir.exists());
+
+        // Non-NoteSync folders and files remain untouched in the team root
+        assert!(working_plan.is_dir());
+        assert!(materials.is_dir());
+        assert!(pptx_file.is_file());
+
+        let _ = fs::remove_dir_all(&team_dir);
+    }
 }

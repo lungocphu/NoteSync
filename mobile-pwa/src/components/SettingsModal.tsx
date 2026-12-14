@@ -46,6 +46,7 @@ import {
   getGoogleAndroidClientId,
   getGoogleClientId,
   getStoredGoogleEmail,
+  getTeamFolderDisplayName,
   getTeamFolderSetting,
   hasStoredGoogleAuth,
   inviteTeamDriveMember,
@@ -339,7 +340,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {needsReauth
                       ? `Session expired${displayEmail ? ` (${displayEmail})` : ''} — tap Reconnect`
                       : authReady
-                        ? `Connected${displayEmail ? ` • ${displayEmail}` : ''} (${teamFolder ? 'Custom / Team Folder' : '/NoteSync/'})`
+                        ? `Connected${displayEmail ? ` • ${displayEmail}` : ''} (${teamFolder ? `${getTeamFolderDisplayName() || 'Team'}/NoteSync` : '/NoteSync/'})`
                         : 'Sign in to sync notes across devices'}
                   </div>
                 </div>
@@ -437,6 +438,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 placeholder="NoteSync (default) or paste shared Drive folder URL"
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-amber-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
+              <span className="mt-1 block text-[11px] text-slate-500 dark:text-slate-400">
+                All NoteSync sessions &amp; reports are grouped inside a single &quot;NoteSync&quot; subfolder.
+              </span>
             </label>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">

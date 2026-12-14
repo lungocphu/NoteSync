@@ -138,7 +138,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   const [selectedTopic, setSelectedTopic] = useState<string>('all');
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
   const [showFilters, setShowFilters] = useState(true);
-  const [showCategoryManager, setShowCategoryManager] = useState(true);
+  const [showNewTopicInput, setShowNewTopicInput] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState('');
   const [draggedNotePath, setDraggedNotePath] = useState<string | null>(null);
   const [dragOverCat, setDragOverCat] = useState<string | null>(null);
@@ -189,6 +189,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
     if (!newCategoryInput.trim()) return;
     addCategory(newCategoryInput);
     setNewCategoryInput('');
+    setShowNewTopicInput(false);
   };
 
   const handleDropOnCategory = async (e: React.DragEvent, targetCat: string | null) => {
@@ -286,6 +287,12 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
       s.created_at.toLowerCase().includes(q)
     );
   });
+
+  const hasActiveFilter =
+    Boolean(searchQuery.trim()) ||
+    filterMode === 'pinned' ||
+    selectedTopic !== 'all' ||
+    Boolean(selectedTag);
 
   const grouped = useMemo(() => {
     const orderIndex = new Map<string, number>();
@@ -520,8 +527,8 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
         </div>
       </div>
 
-      {/* Collapsible Search & Filter */}
-      <div className="border-b border-slate-200 px-2.5 py-2">
+      {/* Unified Collapsible Filters & Topics */}
+      <div className="border-b border-slate-200 px-2.5 py-1.5">
         <button
           type="button"
           onClick={() => setShowFilters((v) => !v)}
@@ -533,42 +540,50 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
             ) : (
               <ChevronRight className="h-3 w-3" />
             )}
-            Search & Filters
+            Filters &amp; Topics
           </span>
+          {hasActiveFilter ? (
+            <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold normal-case tracking-normal text-amber-800">
+              {filtered.length}/{sessions.length}
+            </span>
+          ) : (
+            <span className="text-[9px] font-medium normal-case tracking-normal text-slate-400">
+              {categories.length} topics
+            </span>
+          )}
         </button>
 
         {showFilters && (
-          <div className="mt-2 space-y-2">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search notes or tags..."
-                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
-              />
-            </div>
-
+          <div className="mt-1.5 space-y-1.5">
+            {/* Row 1: Search + Pinned toggle */}
             <div className="flex items-center gap-1">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search notes or tags..."
+                  className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-7 pr-6 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-1.5 top-1.5 text-slate-400 hover:text-slate-600"
+                    title="Clear search"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => setFilterMode('all')}
-                className={`flex-1 rounded-md py-1 text-[11px] font-semibold ${
-                  filterMode === 'all'
-                    ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
-                    : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                All ({sessions.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterMode('pinned')}
-                className={`flex flex-1 items-center justify-center gap-1 rounded-md py-1 text-[11px] font-semibold ${
+                onClick={() => setFilterMode(filterMode === 'pinned' ? 'all' : 'pinned')}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
                   filterMode === 'pinned'
-                    ? 'bg-white text-amber-700 shadow-2xs ring-1 ring-slate-200'
-                    : 'text-slate-500 hover:text-slate-800'
+                    ? 'border-amber-500 bg-amber-500 text-white'
+                    : 'border-slate-200 bg-white text-slate-600 hover:border-amber-400 hover:text-slate-800'
                 }`}
               >
                 <Pin className="h-3 w-3" />
@@ -576,6 +591,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               </button>
             </div>
 
+            {/* Row 2: Compact Sort selector */}
             <div className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1">
               <span className="flex shrink-0 items-center gap-1 text-[10px] font-semibold text-slate-500">
                 <ArrowUpDown className="h-3 w-3 text-amber-500" />
@@ -594,76 +610,18 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
               </select>
             </div>
 
-            {allTags.length > 0 && (
-              <div className="flex flex-wrap gap-1 pt-0.5">
-                {allTags.map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
-                      selectedTag === tag
-                        ? 'bg-amber-500 text-white'
-                        : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
-                    }`}
-                  >
-                    #{tag}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Unified Collapsible Category Filter & Manager */}
-      <div className="border-b border-slate-200 px-2.5 py-2">
-        <button
-          type="button"
-          onClick={() => setShowCategoryManager((v) => !v)}
-          className="flex w-full items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800"
-        >
-          <span className="flex items-center gap-1">
-            {showCategoryManager ? (
-              <ChevronDown className="h-3 w-3" />
-            ) : (
-              <ChevronRight className="h-3 w-3" />
-            )}
-            Topics ({categories.length})
-          </span>
-        </button>
-
-        {showCategoryManager && (
-          <div className="mt-2 space-y-1.5">
-            <form onSubmit={handleAddCategory} className="flex items-center gap-1">
-              <input
-                type="text"
-                value={newCategoryInput}
-                onChange={(e) => setNewCategoryInput(e.target.value)}
-                placeholder="New topic..."
-                className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={!newCategoryInput.trim()}
-                className="rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
-                title="Add Topic"
-              >
-                <Plus className="h-3 w-3" />
-              </button>
-            </form>
-
-            <div className="flex flex-wrap gap-1">
+            {/* Row 3: Topic pills + inline + Topic toggle */}
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={() => setSelectedTopic('all')}
                 className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
                   selectedTopic === 'all'
-                    ? 'bg-amber-500 font-bold text-slate-950'
+                    ? 'bg-amber-500 font-bold text-white'
                     : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-400'
                 }`}
               >
-                All
+                All ({sessions.length})
               </button>
               {allTopics.map((cat) => {
                 const isSelected = selectedTopic === cat;
@@ -739,14 +697,84 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                     dragOverCat === '__uncategorized__'
                       ? 'border border-amber-500 bg-amber-100 text-amber-900 ring-2 ring-amber-400'
                       : selectedTopic === '__uncategorized__'
-                        ? 'bg-slate-700 text-white'
+                        ? 'bg-amber-500 font-bold text-white'
                         : 'border border-slate-200 bg-white text-slate-500 hover:border-slate-400'
                   }`}
                 >
                   Uncategorized
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setShowNewTopicInput((v) => !v)}
+                className={`inline-flex items-center gap-0.5 rounded-full border border-dashed px-2 py-0.5 text-[10px] font-semibold transition ${
+                  showNewTopicInput
+                    ? 'border-amber-500 bg-amber-50 text-amber-700'
+                    : 'border-slate-300 bg-white text-slate-500 hover:border-amber-400 hover:text-amber-700'
+                }`}
+                title="Add new topic"
+              >
+                <Plus className="h-2.5 w-2.5" />
+                Topic
+              </button>
             </div>
+
+            {showNewTopicInput && (
+              <form onSubmit={handleAddCategory} className="flex items-center gap-1">
+                <input
+                  type="text"
+                  autoFocus
+                  value={newCategoryInput}
+                  onChange={(e) => setNewCategoryInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setShowNewTopicInput(false);
+                      setNewCategoryInput('');
+                    }
+                  }}
+                  placeholder="New topic..."
+                  className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!newCategoryInput.trim()}
+                  className="rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-white hover:bg-amber-600 disabled:opacity-40"
+                  title="Add Topic"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNewTopicInput(false);
+                    setNewCategoryInput('');
+                  }}
+                  className="rounded-md border border-slate-200 bg-white p-1 text-slate-400 hover:text-slate-600"
+                  title="Cancel"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </form>
+            )}
+
+            {allTags.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {allTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setSelectedTag(selectedTag === tag ? null : tag)}
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                      selectedTag === tag
+                        ? 'bg-amber-500 text-white'
+                        : 'border border-slate-200 bg-white text-slate-600 hover:border-amber-400'
+                    }`}
+                  >
+                    #{tag}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1065,6 +1093,9 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                     placeholder="NoteSync (default) or paste shared Drive folder URL"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-amber-500 focus:outline-none"
                   />
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    All NoteSync sessions &amp; reports are grouped inside a single &quot;NoteSync&quot; subfolder.
+                  </span>
                 </label>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">

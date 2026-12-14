@@ -19,8 +19,24 @@ const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const TEAM_FOLDER_STORAGE_KEY = 'notesync_team_folder';
 const TEAM_FOLDER_NAME_STORAGE_KEY = 'notesync_team_folder_name';
-const CACHED_ROOT_FOLDER_KEY = 'notesync_cached_root_folder_v1';
+const NOTESYNC_ROOT_FOLDER_NAME = 'NoteSync';
+const CACHED_ROOT_FOLDER_KEY = 'notesync_cached_root_folder_v2';
+const LEGACY_CACHED_ROOT_FOLDER_KEY = 'notesync_cached_root_folder_v1';
 const CACHED_PERSONAL_ROOT_FOLDER_KEY = 'notesync_cached_personal_root_folder_v1';
+const KNOWN_REPORT_ENTRIES = new Set([
+  'current.deck.json',
+  'templates.json',
+  'panel-guides.json',
+  'topic-notebooks.json',
+  'deep-analyses.json',
+  'local-deep-analyses.json',
+  'local-sops.json',
+  'ai-reports-index.json',
+  'comparisons-index.json',
+  'ai-reports',
+  'comparisons',
+]);
+const migratedParentIds = new Set<string>();
 const CLIENT_ID_STORAGE_KEY = 'linelog_google_client_id';
 const ANDROID_CLIENT_ID_STORAGE_KEY = 'linelog_google_android_client_id';
 const IOS_CLIENT_ID_STORAGE_KEY = 'linelog_google_ios_client_id';
@@ -629,7 +645,7 @@ async function findFolder(
   const q = `name = '${escapeDriveQuery(
     name
   )}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false${parentClause}`;
-  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&orderBy=createdTime&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`;
   const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
   const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
   return data.files?.[0]?.id ?? null;
@@ -685,12 +701,200 @@ async function listChildFolders(
   const q = `'${escapeDriveQuery(
     parentId
   )}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-  const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-  const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
-  const data = (await res.json()) as {
-    files?: Array<{ id: string; name: string; modifiedTime?: string }>;
-  };
-  return data.files ?? [];
+  const results: Array<{ id: string; name: string; modifiedTime?: string }> = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 5; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime),nextPageToken&orderBy=modifiedTime%20desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true${tokenParam}`;
+    const res = await driveFetch(url, token, {}, DRIVE_JSON_TIMEOUT_MS, signal);
+    const data = (await res.json()) as {
+      files?: Array<{ id: string; name: string; modifiedTime?: string }>;
+      nextPageToken?: string;
+    };
+    if (data.files) results.push(...data.files);
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return results;
+}
+
+async function getDriveFolderMeta(
+  token: string,
+  folderId: string,
+  signal?: AbortSignal
+): Promise<{ id: string; name: string; targetId?: string } | null> {
+  try {
+    const res = await driveFetch(
+      `${DRIVE_API}/files/${encodeURIComponent(folderId)}?fields=id,name,mimeType,shortcutDetails(targetId,targetMimeType)&supportsAllDrives=true`,
+      token,
+      {},
+      DRIVE_JSON_TIMEOUT_MS,
+      signal
+    );
+    const data = (await res.json()) as {
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      shortcutDetails?: { targetId?: string; targetMimeType?: string };
+    };
+    if (data.id && data.name) {
+      const targetId =
+        data.mimeType === 'application/vnd.google-apps.shortcut'
+          ? data.shortcutDetails?.targetId
+          : undefined;
+      return { id: data.id, name: data.name, ...(targetId ? { targetId } : {}) };
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof SyncCancelledError || err instanceof AuthRequiredError) {
+      throw err;
+    }
+    return null;
+  }
+}
+
+async function moveDriveItemToFolder(
+  token: string,
+  itemId: string,
+  fromParentId: string,
+  toParentId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const url = `${DRIVE_API}/files/${encodeURIComponent(itemId)}?addParents=${encodeURIComponent(toParentId)}&removeParents=${encodeURIComponent(fromParentId)}&supportsAllDrives=true&fields=id,parents`;
+  await driveFetch(
+    url,
+    token,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
+}
+
+async function trashDriveItem(
+  token: string,
+  itemId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  await driveFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
+    token,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trashed: true }),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
+}
+
+async function migrateLegacyNoteSyncFolders(
+  token: string,
+  parentId: string,
+  noteSyncFolderId: string,
+  signal?: AbortSignal,
+  onProgress?: (msg: string) => void
+): Promise<void> {
+  if (!parentId || !noteSyncFolderId || parentId === noteSyncFolderId || migratedParentIds.has(parentId)) {
+    return;
+  }
+
+  const [parentChildFolders, targetChildFolders, remoteJsonFiles] = await Promise.all([
+    listChildFolders(token, parentId, signal),
+    listChildFolders(token, noteSyncFolderId, signal),
+    listRemoteSessionJsonFiles(token, signal),
+  ]);
+
+  const targetFolderByName = new Map(targetChildFolders.map((f) => [f.name, f.id]));
+  const sessionJsonParentIds = new Set<string>();
+  for (const jf of remoteJsonFiles) {
+    for (const p of jf.parents || []) {
+      sessionJsonParentIds.add(p);
+    }
+  }
+
+  const candidates: Array<{ id: string; name: string }> = [];
+  for (const rf of parentChildFolders) {
+    if (signal?.aborted) throw new SyncCancelledError();
+    if (rf.id === noteSyncFolderId || rf.name.trim().toLowerCase() === 'notesync') {
+      continue;
+    }
+
+    if (sessionJsonParentIds.has(rf.id)) {
+      candidates.push({ id: rf.id, name: rf.name });
+      continue;
+    }
+
+    if (/^\d{4}-\d{2}-\d{2}_\d{4}_/.test(rf.name)) {
+      const hasJson = Boolean(await findFileInFolder(token, 'session.json', rf.id, signal));
+      if (hasJson) {
+        candidates.push({ id: rf.id, name: rf.name });
+      }
+      continue;
+    }
+
+    if (rf.name === '_reports') {
+      const children = await listFilesInFolder(token, rf.id, signal);
+      if (children.length === 0 || children.some((c) => KNOWN_REPORT_ENTRIES.has(c.name))) {
+        candidates.push({ id: rf.id, name: rf.name });
+      }
+      continue;
+    }
+
+    if (rf.name === '_NotebookLM') {
+      candidates.push({ id: rf.id, name: rf.name });
+    }
+  }
+
+  if (candidates.length > 0) {
+    onProgress?.(`Moving ${candidates.length} folder(s) into NoteSync/...`);
+  }
+
+  let failedCount = 0;
+  await runWithConcurrency(candidates, 3, async (rf) => {
+    if (signal?.aborted) throw new SyncCancelledError();
+    try {
+      const existingTargetId = targetFolderByName.get(rf.name);
+      if (!existingTargetId) {
+        await moveDriveItemToFolder(token, rf.id, parentId, noteSyncFolderId, signal);
+        return;
+      }
+
+      if (rf.name === '_reports' || rf.name === '_NotebookLM') {
+        const [sourceFiles, targetFiles] = await Promise.all([
+          listFilesInFolder(token, rf.id, signal),
+          listFilesInFolder(token, existingTargetId, signal),
+        ]);
+        const targetNames = new Set(targetFiles.map((f) => f.name));
+        let allMoved = true;
+        for (const sf of sourceFiles) {
+          if (!targetNames.has(sf.name)) {
+            await moveDriveItemToFolder(token, sf.id, rf.id, existingTargetId, signal);
+            targetNames.add(sf.name);
+          } else {
+            allMoved = false;
+          }
+        }
+        if (allMoved) {
+          await trashDriveItem(token, rf.id, signal);
+        }
+      }
+    } catch (err) {
+      if (err instanceof SyncCancelledError || err instanceof AuthRequiredError) {
+        throw err;
+      }
+      failedCount++;
+      console.warn('[NoteSync] Failed to move legacy folder:', rf.name, err);
+    }
+  });
+
+  if (failedCount === 0) {
+    migratedParentIds.add(parentId);
+  }
 }
 
 async function listFilesInFolder(
@@ -1819,6 +2023,7 @@ export function getTeamFolderDisplayName(): string {
 let cachedRootFolder: {
   setting: string;
   id: string;
+  parentId?: string;
   label: string;
   teamLabel?: string;
 } | null = null;
@@ -1827,7 +2032,9 @@ let cachedPersonalRootFolder: string | null = null;
 function clearCachedRootFolder(): void {
   cachedRootFolder = null;
   cachedPersonalRootFolder = null;
+  migratedParentIds.clear();
   localStorage.removeItem(CACHED_ROOT_FOLDER_KEY);
+  localStorage.removeItem(LEGACY_CACHED_ROOT_FOLDER_KEY);
   localStorage.removeItem(CACHED_PERSONAL_ROOT_FOLDER_KEY);
 }
 
@@ -1887,11 +2094,25 @@ function extractDriveFolderId(raw: string): string | null {
 async function resolveSyncRootFolder(
   token: string,
   signal?: AbortSignal,
-  forceRefresh = false
+  forceRefresh = false,
+  onProgress?: (msg: string) => void,
+  forceMigrationCheck = false
 ): Promise<{ id: string; label: string; teamLabel?: string }> {
   const setting = getTeamFolderSetting();
+  if (forceRefresh || forceMigrationCheck) {
+    migratedParentIds.clear();
+  }
   if (!forceRefresh) {
     if (cachedRootFolder && cachedRootFolder.setting === setting) {
+      if (cachedRootFolder.parentId && cachedRootFolder.parentId !== cachedRootFolder.id) {
+        await migrateLegacyNoteSyncFolders(
+          token,
+          cachedRootFolder.parentId,
+          cachedRootFolder.id,
+          signal,
+          onProgress
+        );
+      }
       return {
         id: cachedRootFolder.id,
         label: cachedRootFolder.label,
@@ -1904,6 +2125,15 @@ async function resolveSyncRootFolder(
         const parsed = JSON.parse(raw) as typeof cachedRootFolder;
         if (parsed && parsed.setting === setting && parsed.id) {
           cachedRootFolder = parsed;
+          if (parsed.parentId && parsed.parentId !== parsed.id) {
+            await migrateLegacyNoteSyncFolders(
+              token,
+              parsed.parentId,
+              parsed.id,
+              signal,
+              onProgress
+            );
+          }
           return { id: parsed.id, label: parsed.label, teamLabel: parsed.teamLabel };
         }
       }
@@ -1912,18 +2142,57 @@ async function resolveSyncRootFolder(
     }
   }
 
-  let resolved: { id: string; label: string; teamLabel?: string };
-  if (!setting) {
-    const id = await ensureFolder(token, 'NoteSync', undefined, signal);
+  let resolved: { id: string; parentId?: string; label: string; teamLabel?: string };
+  if (!setting || setting.trim().toLowerCase() === 'notesync') {
+    const id = await ensureFolder(token, NOTESYNC_ROOT_FOLDER_NAME, undefined, signal);
     resolved = { id, label: '/NoteSync' };
   } else {
     const directId = extractDriveFolderId(setting);
     if (directId) {
-      const display = getTeamFolderDisplayName() || 'Team';
-      resolved = { id: directId, label: display, teamLabel: display };
+      const meta = await getDriveFolderMeta(token, directId, signal);
+      const effectiveDirectId = meta?.targetId || directId;
+      const effectiveMeta = meta?.targetId
+        ? (await getDriveFolderMeta(token, effectiveDirectId, signal)) || meta
+        : meta;
+      const savedName = (localStorage.getItem(TEAM_FOLDER_NAME_STORAGE_KEY) || '').trim();
+      if (effectiveMeta?.name?.trim() && (!savedName || savedName === 'Team')) {
+        localStorage.setItem(TEAM_FOLDER_NAME_STORAGE_KEY, effectiveMeta.name.trim());
+      }
+      const display = effectiveMeta?.name?.trim() || getTeamFolderDisplayName() || 'Team';
+      if ((effectiveMeta?.name || '').trim().toLowerCase() === 'notesync') {
+        resolved = { id: effectiveDirectId, label: display, teamLabel: display };
+      } else {
+        const id = await ensureFolder(token, NOTESYNC_ROOT_FOLDER_NAME, effectiveDirectId, signal);
+        await migrateLegacyNoteSyncFolders(token, effectiveDirectId, id, signal, onProgress);
+        resolved = {
+          id,
+          parentId: effectiveDirectId,
+          label: `${display}/NoteSync`,
+          teamLabel: display,
+        };
+      }
     } else {
-      const id = await ensureFolder(token, setting, undefined, signal);
-      resolved = { id, label: `/${setting}`, teamLabel: setting };
+      const existingInRoot = await findFolder(token, setting, undefined, signal);
+      if (existingInRoot) {
+        const id = await ensureFolder(token, NOTESYNC_ROOT_FOLDER_NAME, existingInRoot, signal);
+        await migrateLegacyNoteSyncFolders(token, existingInRoot, id, signal, onProgress);
+        resolved = {
+          id,
+          parentId: existingInRoot,
+          label: `/${setting}/NoteSync`,
+          teamLabel: setting,
+        };
+      } else {
+        const personalRootId = await resolvePersonalRootFolder(token, signal, forceRefresh);
+        const teamContainerId = await ensureFolder(token, setting, personalRootId, signal);
+        const id = await ensureFolder(token, NOTESYNC_ROOT_FOLDER_NAME, teamContainerId, signal);
+        resolved = {
+          id,
+          parentId: teamContainerId,
+          label: `/NoteSync/${setting}/NoteSync`,
+          teamLabel: setting,
+        };
+      }
     }
   }
 
@@ -1933,7 +2202,7 @@ async function resolveSyncRootFolder(
   } catch {
     // Ignore storage error
   }
-  return resolved;
+  return { id: resolved.id, label: resolved.label, teamLabel: resolved.teamLabel };
 }
 
 async function clearStaleDriveIdsForPending(): Promise<void> {
@@ -1994,12 +2263,28 @@ export async function syncSessionToDrive(
       const batchSignal = batchAbort.signal;
       const activeTarget = (await db.sessions.get(session.session_id)) || session;
       onProgress?.('Locating Google Drive sync folder...');
+      const forceMigrationCheck = Boolean(options?.interactiveAuth);
       const [{ id: primaryRootId, teamLabel }, personalRootId] = getTeamFolderSetting()
         ? await Promise.all([
-            resolveSyncRootFolder(token, batchSignal, forceRootRefresh),
+            resolveSyncRootFolder(
+              token,
+              batchSignal,
+              forceRootRefresh,
+              onProgress,
+              forceMigrationCheck
+            ),
             resolvePersonalRootFolder(token, batchSignal, forceRootRefresh),
           ])
-        : [await resolveSyncRootFolder(token, batchSignal, forceRootRefresh), ''];
+        : [
+            await resolveSyncRootFolder(
+              token,
+              batchSignal,
+              forceRootRefresh,
+              onProgress,
+              forceMigrationCheck
+            ),
+            '',
+          ];
       const hasDualRoots = Boolean(teamLabel && personalRootId && personalRootId !== primaryRootId);
       const targetRootForSession = (s: LocalSession) =>
         hasDualRoots && !s.shared_team ? personalRootId : primaryRootId;
@@ -2164,7 +2449,14 @@ export async function createTeamDriveFolder(
 ): Promise<{ id: string; name: string; shareUrl: string }> {
   const token = await requestGoogleAccessToken(true);
   const cleanName = folderName.trim() || 'NoteSync-Team';
-  const id = await ensureFolder(token, cleanName);
+  const personalRootId = await resolvePersonalRootFolder(token);
+  const id =
+    cleanName.toLowerCase() === 'notesync'
+      ? personalRootId
+      : await ensureFolder(token, cleanName, personalRootId);
+  if (id !== personalRootId) {
+    await ensureFolder(token, NOTESYNC_ROOT_FOLDER_NAME, id);
+  }
   const shareUrl = `https://drive.google.com/drive/folders/${id}`;
   setTeamFolderSetting(shareUrl, cleanName);
   return { id, name: cleanName, shareUrl };
@@ -2206,10 +2498,15 @@ export async function listSharedTeamFolders(): Promise<SharedTeamFolder[]> {
 
 async function resolveFolderIdForTeam(token: string, folderInput?: string): Promise<string> {
   const raw = (folderInput ?? getTeamFolderSetting()).trim();
-  if (!raw) return ensureFolder(token, 'NoteSync');
+  if (!raw || raw.toLowerCase() === 'notesync') {
+    return resolvePersonalRootFolder(token);
+  }
   const direct = extractDriveFolderId(raw);
   if (direct) return direct;
-  return ensureFolder(token, raw);
+  const existingInRoot = await findFolder(token, raw, undefined);
+  if (existingInRoot) return existingInRoot;
+  const personalRootId = await resolvePersonalRootFolder(token);
+  return ensureFolder(token, raw, personalRootId);
 }
 
 export async function listTeamDriveMembers(
