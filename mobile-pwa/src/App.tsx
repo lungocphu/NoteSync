@@ -76,10 +76,26 @@ import { SharedNoteViewer } from './components/SharedNoteViewer';
 import { ShareNoteModal } from './components/ShareNoteModal';
 import { SyncStatusPill } from './components/SyncStatusPill';
 import { TableNoteModal } from './components/TableNoteModal';
+import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import { VideoNoteModal } from './components/VideoNoteModal';
 import { ReplaceImageModal } from './components/ReplaceImageModal';
 import { EmbeddedVideoPlayer } from './components/EmbeddedVideoPlayer';
 import { extractImageFromDropMobile } from './services/imageImportMobile';
+import {
+  cleanupSharedVideoCacheMobile,
+  consumePendingShareMobile,
+  type IncomingSharePayload,
+  loadSharedVideoAsFileMobile,
+  readClipboardTextMobile,
+  subscribeToIncomingSharesMobile,
+} from './services/shareIntentMobile';
+import {
+  extractVideoUrlFromText,
+  isGooglePhotosUrl,
+  isLikelyVideoLink,
+  parseVideoLink,
+} from './services/videoLinkService';
 import {
   checkMobileOtaUpdate,
   downloadAndApplyMobileOta,
@@ -179,6 +195,21 @@ export function App() {
   const [showShareModal, setShowShareModal] = useState(false);
   const [showNewSessionDialog, setShowNewSessionDialog] = useState(false);
   const [showVideoModal, setShowVideoModal] = useState(false);
+  const [videoModalPreset, setVideoModalPreset] = useState<{
+    mode?: 'file' | 'link';
+    url?: string;
+    caption?: string;
+    file?: File | null;
+    sourceBanner?: string | null;
+    sharedCachePath?: string;
+  } | null>(null);
+  const [clipboardVideoSuggestion, setClipboardVideoSuggestion] = useState<{
+    url: string;
+    label: string;
+  } | null>(null);
+  const dismissedClipboardUrlRef = useRef<string>('');
+  const showVideoModalRef = useRef<boolean>(false);
+  showVideoModalRef.current = showVideoModal;
   const [replacingEntry, setReplacingEntry] = useState<{
     id: string;
     imageUrl?: string;
@@ -637,6 +668,8 @@ export function App() {
     () => sessions.find((s) => s.session_id === activeSessionId) || null,
     [sessions, activeSessionId]
   );
+  const activeSessionRef = useRef<LocalSession | null>(activeSession);
+  activeSessionRef.current = activeSession;
 
   // Filtered notes in Drawer
   const filteredSessions = useMemo(() => {
@@ -1310,12 +1343,153 @@ export function App() {
     mimeType?: string;
     videoUrl?: string;
     caption: string;
+    targetSessionId?: string;
   }) => {
-    if (!activeSession) return;
-    await addVideoNote(activeSession.session_id, opts);
+    const targetId = opts.targetSessionId || activeSession?.session_id;
+    if (!targetId) return;
+    await addVideoNote(targetId, opts);
+    if (opts.videoUrl) {
+      dismissedClipboardUrlRef.current = opts.videoUrl.trim();
+      setClipboardVideoSuggestion(null);
+    }
+    if (targetId !== activeSession?.session_id) {
+      setActiveSessionId(targetId);
+      localStorage.setItem(ACTIVE_SESSION_KEY, targetId);
+    }
     await loadSessions();
-    void triggerAutoSync(activeSession.session_id);
+    void triggerAutoSync(targetId);
   };
+
+  const closeVideoModal = useCallback(() => {
+    const cachePath = videoModalPreset?.sharedCachePath;
+    setShowVideoModal(false);
+    setVideoModalPreset(null);
+    if (cachePath) {
+      void cleanupSharedVideoCacheMobile(cachePath);
+    }
+  }, [videoModalPreset]);
+
+  const handleIncomingShare = useCallback(
+    async (payload: IncomingSharePayload) => {
+      if (!payload) return;
+      if (payload.kind === 'error') {
+        showToast(payload.error || 'Không đọc được nội dung chia sẻ.');
+        return;
+      }
+
+      const rawText = [payload.url, payload.text].filter(Boolean).join(' ');
+      const extractedUrl = extractVideoUrlFromText(rawText);
+
+      if (extractedUrl) {
+        dismissedClipboardUrlRef.current = extractedUrl;
+        setClipboardVideoSuggestion(null);
+        setVideoModalPreset({
+          mode: 'link',
+          url: extractedUrl,
+          caption: payload.subject || '',
+          sourceBanner: isGooglePhotosUrl(extractedUrl)
+            ? 'Nhận link trực tiếp từ Google Photos'
+            : `Nhận link ${parseVideoLink(extractedUrl).label} từ Chia sẻ`,
+        });
+        setShowVideoModal(true);
+        return;
+      }
+
+      if (payload.kind === 'video' && payload.filePath) {
+        try {
+          const sharedFile = await loadSharedVideoAsFileMobile(payload);
+          setVideoModalPreset({
+            mode: 'file',
+            file: sharedFile,
+            caption: payload.subject || '',
+            sourceBanner: payload.sourceApp
+              ? `Nhận video trực tiếp từ ${payload.sourceApp}`
+              : 'Nhận video từ Chia sẻ',
+            sharedCachePath: payload.filePath,
+          });
+          setShowVideoModal(true);
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Không đọc được video được chia sẻ.'
+          );
+          void cleanupSharedVideoCacheMobile(payload.filePath);
+        }
+        return;
+      }
+
+      if (payload.text?.trim()) {
+        setTextNoteInput(payload.text.trim());
+        setShowTextComposer(true);
+      }
+    },
+    [showToast]
+  );
+
+  // Listen for Android Share Sheet / PWA Web Share Target payloads
+  useEffect(() => {
+    void consumePendingShareMobile().then((pending) => {
+      if (pending) {
+        void handleIncomingShare(pending);
+      }
+    });
+    return subscribeToIncomingSharesMobile((payload) => {
+      void handleIncomingShare(payload);
+    });
+  }, [handleIncomingShare]);
+
+  // Silently detect newly copied Google Photos / Drive / video links when returning to NoteSync
+  useEffect(() => {
+    const checkClipboard = async () => {
+      if (showVideoModalRef.current || !activeSessionIdRef.current) return;
+      const text = await readClipboardTextMobile({ silent: true });
+      if (!text) return;
+      const extracted = extractVideoUrlFromText(text);
+      if (!extracted || !isLikelyVideoLink(extracted)) return;
+      if (extracted === dismissedClipboardUrlRef.current) return;
+      const alreadyInSession = activeSessionRef.current?.entries.some(
+        (entry) => entry.type === 'video_note' && entry.video_url?.trim() === extracted
+      );
+      if (alreadyInSession) {
+        dismissedClipboardUrlRef.current = extracted;
+        return;
+      }
+      setClipboardVideoSuggestion({
+        url: extracted,
+        label: parseVideoLink(extracted).label,
+      });
+    };
+
+    const onFocus = () => {
+      void checkClipboard();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkClipboard();
+      }
+    };
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let capRemove: (() => Promise<void>) | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void CapApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          window.setTimeout(() => void checkClipboard(), 260);
+        }
+      })
+        .then((h) => {
+          capRemove = h.remove;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (capRemove) void capRemove().catch(() => {});
+    };
+  }, []);
 
   const renderNotesSidebarBody = (showCloseButton: boolean) => (
     <>
@@ -2596,7 +2770,10 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setShowVideoModal(true)}
+              onClick={() => {
+                setVideoModalPreset(null);
+                setShowVideoModal(true);
+              }}
               className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-purple-500/40 bg-purple-500/15 py-2.5 text-[10px] font-bold text-purple-700 active:scale-[0.98] dark:text-purple-300"
             >
               <Video className="h-4 w-4" />
@@ -2839,9 +3016,79 @@ export function App() {
       {/* Video Note Modal */}
       {showVideoModal && (
         <VideoNoteModal
-          onClose={() => setShowVideoModal(false)}
+          initialMode={videoModalPreset?.mode}
+          initialUrl={videoModalPreset?.url}
+          initialCaption={videoModalPreset?.caption}
+          initialFile={videoModalPreset?.file}
+          sourceBanner={videoModalPreset?.sourceBanner}
+          sessions={videoModalPreset ? sessions : undefined}
+          selectedSessionId={activeSession?.session_id}
+          onClose={closeVideoModal}
           onSave={handleSaveVideoNote}
         />
+      )}
+
+      {/* Floating 1-Tap Clipboard Video Link Suggestion Banner */}
+      {clipboardVideoSuggestion && activeSession && !showVideoModal && (
+        <div className="fixed bottom-24 left-3 right-3 z-40 mx-auto max-w-md rounded-2xl border border-blue-200 bg-white p-2.5 text-slate-900 shadow-xl">
+          <div className="flex items-center gap-2">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+              <Video className="h-4 w-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-[11px] font-bold text-slate-900">
+                Phát hiện link {clipboardVideoSuggestion.label} vừa copy
+              </div>
+              <div className="truncate text-[10px] text-slate-500">
+                {clipboardVideoSuggestion.url}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                dismissedClipboardUrlRef.current = clipboardVideoSuggestion.url;
+                setClipboardVideoSuggestion(null);
+              }}
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              title="Đóng"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-2 flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const url = clipboardVideoSuggestion.url;
+                dismissedClipboardUrlRef.current = url;
+                setClipboardVideoSuggestion(null);
+                setVideoModalPreset({
+                  mode: 'link',
+                  url,
+                  sourceBanner: `Đã nhận link ${clipboardVideoSuggestion.label} từ Clipboard`,
+                });
+                setShowVideoModal(true);
+              }}
+              className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700"
+            >
+              Thêm ghi chú...
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const url = clipboardVideoSuggestion.url;
+                const label = clipboardVideoSuggestion.label;
+                dismissedClipboardUrlRef.current = url;
+                setClipboardVideoSuggestion(null);
+                await handleSaveVideoNote({ videoUrl: url, caption: '' });
+                showToast(`Đã chèn link ${label} vào ghi chú!`);
+              }}
+              className="rounded-xl bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 shadow-2xs active:scale-[0.98]"
+            >
+              Chèn ngay
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Replace Image Modal */}

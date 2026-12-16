@@ -14,6 +14,7 @@ import {
   fetchDriveVideoBlobUrl,
   formatBytesCompact,
   getDrivePreviewIframeUrl,
+  isPrivateGooglePhotosUrl,
   parseVideoLink,
   type ResolvedVideoMetadata,
   resolveExternalVideoLink,
@@ -147,7 +148,9 @@ export const EmbeddedVideoPlayer: React.FC<EmbeddedVideoPlayerProps> = ({
       setResolving(false);
       if (fresh.streamUrls.length === 0) {
         setStreamError(
-          'Không trích xuất được luồng MP4 trực tiếp (link có thể đang riêng tư hoặc chưa bật chia sẻ).'
+          isPrivateGooglePhotosUrl(parsed.rawUrl)
+            ? 'Link Google Photos riêng tư (từ thanh địa chỉ). Hãy dùng Chia sẻ → Tạo đường liên kết (photos.app.goo.gl) để xem trực tiếp, hoặc bấm Mở Google Photos.'
+            : 'Không trích xuất được luồng MP4 trực tiếp (link có thể đang riêng tư hoặc chưa bật chia sẻ).'
         );
       }
     }

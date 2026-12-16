@@ -2596,6 +2596,46 @@ Write-Output "EMPTY"
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[tauri::command]
+async fn read_clipboard_text() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let output = Command::new("pbpaste")
+                .output()
+                .map_err(|e| format!("Không đọc được Clipboard macOS: {e}"))?;
+            if !output.status.success() {
+                return Ok(String::new());
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let ps_script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  Write-Output ([System.Windows.Forms.Clipboard]::GetText())
+}
+"#;
+            let output = no_window_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script])
+                .output()
+                .map_err(|e| format!("Không đọc được Clipboard Windows: {e}"))?;
+            if !output.status.success() {
+                return Ok(String::new());
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(String::new())
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 fn curl_fetch_bytes(
     target_url: &str,
     user_agent: Option<&str>,
@@ -3048,6 +3088,7 @@ pub fn run() {
             resolve_video_link,
             read_local_image_data_url,
             read_clipboard_image,
+            read_clipboard_text,
             fetch_remote_image,
             drive_resumable_upload_curl
         ])

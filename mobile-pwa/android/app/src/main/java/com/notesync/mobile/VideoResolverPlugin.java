@@ -358,47 +358,16 @@ public class VideoResolverPlugin extends Plugin {
         }
 
         String currentUrl = rawUrl;
-        HttpURLConnection conn = null;
-        for (int hop = 0; hop < 6; hop++) {
-            URL u = new URL(currentUrl);
-            conn = (HttpURLConnection) u.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(12000);
-            String curLower = currentUrl.toLowerCase(Locale.US);
-            boolean useCrawlerUa = curLower.contains("photos.app.goo.gl") || curLower.contains("photos.google.com");
-            conn.setRequestProperty("User-Agent", useCrawlerUa ? CRAWLER_USER_AGENT : USER_AGENT);
-            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9,vi;q=0.8");
-            int code = conn.getResponseCode();
-            if (code >= 300 && code < 400) {
-                String loc = conn.getHeaderField("Location");
-                conn.disconnect();
-                if (loc == null || loc.isEmpty()) break;
-                URL nextUrl = new URL(u, loc);
-                currentUrl = nextUrl.toString();
-                continue;
-            }
-            break;
-        }
-
-        String html = "";
-        if (conn != null) {
-            try (InputStream is = conn.getResponseCode() < 400 ? conn.getInputStream() : conn.getErrorStream()) {
-                if (is != null) {
-                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    byte[] buf = new byte[8192];
-                    int total = 0;
-                    int read;
-                    while (total < 1_500_000 && (read = is.read(buf)) != -1) {
-                        bos.write(buf, 0, read);
-                        total += read;
-                    }
-                    html = bos.toString(StandardCharsets.UTF_8.name());
-                }
-            } finally {
-                conn.disconnect();
-            }
-        }
+        boolean isGooglePhotos =
+            lower.contains("photos.app.goo.gl") || lower.contains("photos.google.com");
+        FetchedResponse pageRes = fetchBytesWithRedirects(
+            currentUrl,
+            isGooglePhotos ? CRAWLER_USER_AGENT : USER_AGENT,
+            null,
+            1_500_000
+        );
+        currentUrl = pageRes.finalUrl;
+        String html = new String(pageRes.body, StandardCharsets.UTF_8);
 
         String title = extractMetaContent(html, "og:title");
         String ogImage = extractMetaContent(html, "og:image");
@@ -409,6 +378,21 @@ public class VideoResolverPlugin extends Plugin {
 
         Set<String> streamSet = new LinkedHashSet<>();
         collectMatchingUrls(html, "https://video-downloads.googleusercontent.com/", streamSet);
+
+        if (isGooglePhotos && ogImage == null && ogVideo == null && streamSet.isEmpty()) {
+            try {
+                FetchedResponse retryRes = fetchBytesWithRedirects(rawUrl, USER_AGENT, null, 1_500_000);
+                currentUrl = retryRes.finalUrl;
+                html = new String(retryRes.body, StandardCharsets.UTF_8);
+                title = extractMetaContent(html, "og:title");
+                ogImage = extractMetaContent(html, "og:image");
+                ogVideo = extractMetaContent(html, "og:video");
+                if (ogVideo == null) {
+                    ogVideo = extractMetaContent(html, "og:video:secure_url");
+                }
+                collectMatchingUrls(html, "https://video-downloads.googleusercontent.com/", streamSet);
+            } catch (Exception ignored) {}
+        }
 
         String thumbnailUrl = ogImage;
         String mediaBaseUrl = null;

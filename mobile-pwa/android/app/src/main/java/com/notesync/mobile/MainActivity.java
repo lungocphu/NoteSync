@@ -16,6 +16,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(VoiceInputPlugin.class);
         registerPlugin(NetworkMonitorPlugin.class);
         registerPlugin(VideoResolverPlugin.class);
+        registerPlugin(ShareIntentPlugin.class);
         super.onCreate(savedInstanceState);
 
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);

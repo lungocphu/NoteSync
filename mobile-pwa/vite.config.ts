@@ -31,6 +31,15 @@ export default defineConfig({
         background_color: '#f8fafc',
         display: 'standalone',
         orientation: 'any',
+        share_target: {
+          action: './',
+          method: 'GET',
+          params: {
+            title: 'share_title',
+            text: 'share_text',
+            url: 'share_url',
+          },
+        },
         icons: [
           {
             src: 'icon.svg',

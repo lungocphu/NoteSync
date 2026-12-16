@@ -2877,3 +2877,37 @@ export async function upsertMobileLivingGoogleDoc(opts: {
     sheetUrl: sheetRes?.webViewLink,
   };
 }
+
+/**
+ * Uploads a shared video (e.g. from the Google Photos Android app) directly into
+ * `<NoteSyncRoot>/_SharedVideos/` on Google Drive and returns a clean Drive link
+ * so the note stays lightweight while streaming natively in NoteSync.
+ */
+export async function uploadSharedVideoToDrive(
+  blob: Blob,
+  fileName: string,
+  mimeType = 'video/mp4',
+  signal?: AbortSignal
+): Promise<{ fileId: string; viewUrl: string }> {
+  const token = await requestGoogleAccessToken(true, signal);
+  const root = await resolveSyncRootFolder(token, signal);
+  const videosFolderId = await ensureFolder(token, '_SharedVideos', root.id, signal);
+  const safeBase = (fileName || 'shared_video.mp4')
+    .replace(/[^\w.-]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'shared_video.mp4';
+  const stampedName = `${Date.now()}_${safeBase}`;
+  const uploaded = await uploadMultipartFile(
+    token,
+    {
+      name: stampedName,
+      mimeType: mimeType || blob.type || 'video/mp4',
+      blob,
+      folderId: videosFolderId,
+    },
+    signal
+  );
+  return {
+    fileId: uploaded.id,
+    viewUrl: `https://drive.google.com/file/d/${uploaded.id}/view`,
+  };
+}

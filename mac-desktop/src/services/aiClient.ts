@@ -708,8 +708,9 @@ async function invokeOpenAICompatible(
   }
 
   if (isLocal) {
+    const schemaInstruction = `\n\nSTRICT JSON SCHEMA REQUIREMENT:\nReturn ONLY a single valid JSON object matching this exact JSON Schema (use exact property names and nesting; every string field must be a JSON string, never a raw number):\n${JSON.stringify(jsonSchema)}`;
     const messages = [
-      { role: 'system' as const, content: systemPrompt },
+      { role: 'system' as const, content: `${systemPrompt}${schemaInstruction}` },
       { role: 'user' as const, content: contentParts },
     ];
     try {
@@ -718,17 +719,35 @@ async function invokeOpenAICompatible(
         model: cfg.openaiModel,
         messages,
         temperature,
-        responseFormat: { type: 'json_object' },
+        responseFormat: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'notesync_structured_output',
+            strict: false,
+            schema: jsonSchema,
+          },
+        },
       });
       return res.content;
     } catch {
-      const fallback = await callLocalOllamaChat({
-        baseUrl,
-        model: cfg.openaiModel,
-        messages,
-        temperature,
-      });
-      return fallback.content;
+      try {
+        const res = await callLocalOllamaChat({
+          baseUrl,
+          model: cfg.openaiModel,
+          messages,
+          temperature,
+          responseFormat: { type: 'json_object' },
+        });
+        return res.content;
+      } catch {
+        const fallback = await callLocalOllamaChat({
+          baseUrl,
+          model: cfg.openaiModel,
+          messages,
+          temperature,
+        });
+        return fallback.content;
+      }
     }
   }
 
@@ -874,7 +893,7 @@ export async function callStructuredAI<T>(opts: {
             ...opts.parts,
             {
               type: 'text',
-              text: `\n[SYSTEM REPAIR NOTE]: Your previous JSON output failed validation (${issueMsg}). Return ONLY a valid JSON object matching the exact schema without markdown fences or extra commentary.`,
+              text: `\n[SYSTEM REPAIR NOTE]: Your previous JSON output failed validation (${issueMsg}). Return ONLY a valid JSON object matching this exact schema (all string values must be quoted JSON strings, not bare numbers; keep exact nested object structure):\n${JSON.stringify(opts.jsonSchema)}`,
             },
           ];
         }

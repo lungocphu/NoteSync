@@ -11,14 +11,12 @@ import {
   Download,
   FilePlus2,
   FileSpreadsheet,
-  Film,
   Folder,
   FunctionSquare,
   GripVertical,
   Image as ImageIcon,
   ImagePlus,
   Languages,
-  Link2,
   Loader2,
   MessageSquareText,
   PanelLeftOpen,
@@ -30,7 +28,6 @@ import {
   Share2,
   Sigma,
   Trash2,
-  Upload,
   Users,
   Video,
   X,
@@ -45,12 +42,19 @@ import { ResizableTable } from './ResizableTable';
 import { ShareNoteModal } from './ShareNoteModal';
 import { translateViToEn } from '../utils/translateViToEn';
 import { EmbeddedVideoPlayer } from './EmbeddedVideoPlayer';
+import { readDesktopClipboardText, VideoNoteModal } from './VideoNoteModal';
 import {
   extractImageFromPasteEvent,
   extractImagesFromHtmlDrop,
+  fetchRemoteImageAsBlob,
   isImagePathLike,
   readLocalImageAsBlob,
 } from '../services/imageImportDesktop';
+import {
+  extractVideoUrlFromText,
+  isLikelyVideoLink,
+  parseVideoLink,
+} from '../services/videoLinkService';
 import {
   appendTotalColumn,
   appendTotalRow,
@@ -159,12 +163,22 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
   const [dragOverPosition, setDragOverPosition] = useState<'before' | 'after'>('before');
   const [showVideoModal, setShowVideoModal] = useState(false);
-  const [videoMode, setVideoMode] = useState<'file' | 'link'>('file');
-  const [videoFile, setVideoFile] = useState<File | null>(null);
-  const [videoLinkInput, setVideoLinkInput] = useState('');
-  const [videoCaption, setVideoCaption] = useState('');
-  const [videoError, setVideoError] = useState<string | null>(null);
-  const [savingVideo, setSavingVideo] = useState(false);
+  const [videoModalPreset, setVideoModalPreset] = useState<{
+    mode?: 'file' | 'link';
+    url?: string;
+    caption?: string;
+    sourceBanner?: string | null;
+  } | null>(null);
+  const [clipboardVideoSuggestion, setClipboardVideoSuggestion] = useState<{
+    url: string;
+    label: string;
+    canAlsoBeImage: boolean;
+  } | null>(null);
+  const dismissedClipboardUrlRef = useRef<string>('');
+  const showVideoModalRef = useRef<boolean>(false);
+  showVideoModalRef.current = showVideoModal;
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
   const [videoUrls, setVideoUrls] = useState<Record<string, string>>({});
   const [gridCoordsMap, setGridCoordsMap] = useState<Record<string, boolean>>({});
   const viewerSectionRef = useRef<HTMLElement | null>(null);
@@ -321,6 +335,35 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
       }
 
       if (!isEditableTarget) {
+        const pastedHtml = e.clipboardData?.getData('text/html') || '';
+        const hasHtmlImg = /<img[^>]+src=/i.test(pastedHtml);
+        const pastedText = e.clipboardData?.getData('text/plain') || '';
+        const pastedVideoUrl = !hasHtmlImg ? extractVideoUrlFromText(pastedText) : null;
+
+        // If user pasted a Google Photos / Drive / YouTube / video URL, handle cleanly as video
+        // (prevents accidentally downloading a Google Photos video thumbnail as a static image)
+        if (pastedVideoUrl && isLikelyVideoLink(pastedVideoUrl)) {
+          e.preventDefault();
+          const parsed = parseVideoLink(pastedVideoUrl);
+          dismissedClipboardUrlRef.current = pastedVideoUrl;
+          if (parsed.kind === 'youtube' || parsed.kind === 'direct_video') {
+            setClipboardVideoSuggestion(null);
+            setVideoModalPreset({
+              mode: 'link',
+              url: pastedVideoUrl,
+              sourceBanner: `Đã dán link ${parsed.label}`,
+            });
+            setShowVideoModal(true);
+          } else {
+            setClipboardVideoSuggestion({
+              url: pastedVideoUrl,
+              label: parsed.label,
+              canAlsoBeImage: parsed.kind === 'google_photos' || parsed.kind === 'google_drive',
+            });
+          }
+          return;
+        }
+
         try {
           const pastedImg = await extractImageFromPasteEvent(e, false);
           if (pastedImg) {
@@ -338,7 +381,6 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
           );
           return;
         }
-        const pastedText = e.clipboardData?.getData('text/plain') || '';
         if (pastedText.trim()) {
           e.preventDefault();
           setQuickNote((prev) => (prev ? `${prev}\n${pastedText}` : pastedText));
@@ -350,6 +392,37 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     window.addEventListener('paste', onWindowPaste);
     return () => window.removeEventListener('paste', onWindowPaste);
   });
+
+  // Silently detect newly copied Google Photos / Drive / video links when returning to NoteSync Desktop
+  useEffect(() => {
+    const checkClipboard = async () => {
+      if (showVideoModalRef.current || !activeSessionRef.current) return;
+      const text = await readDesktopClipboardText();
+      if (!text) return;
+      const extracted = extractVideoUrlFromText(text);
+      if (!extracted || !isLikelyVideoLink(extracted)) return;
+      if (extracted === dismissedClipboardUrlRef.current) return;
+      const alreadyInSession = activeSessionRef.current.entries.some(
+        (entry) => entry.type === 'video_note' && entry.video_url?.trim() === extracted
+      );
+      if (alreadyInSession) {
+        dismissedClipboardUrlRef.current = extracted;
+        return;
+      }
+      const parsed = parseVideoLink(extracted);
+      setClipboardVideoSuggestion({
+        url: extracted,
+        label: parsed.label,
+        canAlsoBeImage: parsed.kind === 'google_photos' || parsed.kind === 'google_drive',
+      });
+    };
+
+    const onFocus = () => {
+      void checkClipboard();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
 
   const handleReplaceCardWithBlob = async (entryId: string, blob: Blob) => {
     if (!activeSession) return;
@@ -531,6 +604,26 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     if (!activeSession || replacingEntry) return;
     if (draggedEntryId || e.dataTransfer.types.includes('application/x-notesync-entry')) return;
     if (Date.now() - lastDropHandledAtRef.current < 250) return;
+
+    // Check for dragged video link (YouTube / direct video) before image drop fallback
+    if (e.dataTransfer.files.length === 0) {
+      const uriList = e.dataTransfer.getData('text/uri-list') || '';
+      const plain = e.dataTransfer.getData('text/plain') || '';
+      const droppedUrl = extractVideoUrlFromText(uriList) || extractVideoUrlFromText(plain);
+      if (droppedUrl) {
+        const parsed = parseVideoLink(droppedUrl);
+        if (parsed.kind === 'youtube' || parsed.kind === 'direct_video') {
+          setVideoModalPreset({
+            mode: 'link',
+            url: droppedUrl,
+            sourceBanner: `Đã nhận link ${parsed.label} kéo thả`,
+          });
+          setShowVideoModal(true);
+          return;
+        }
+      }
+    }
+
     try {
       const res = await extractImagesFromHtmlDrop(e.dataTransfer);
       if (res.blobs.length > 0) {
@@ -946,14 +1039,11 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
             <button
               type="button"
               onClick={() => {
-                setVideoFile(null);
-                setVideoLinkInput('');
-                setVideoCaption('');
-                setVideoError(null);
+                setVideoModalPreset(null);
                 setShowVideoModal(true);
               }}
               className="flex shrink-0 items-center gap-1 rounded-lg border border-purple-300 bg-purple-50 px-2 py-1.5 text-[11px] font-semibold text-purple-800 hover:bg-purple-100"
-              title="Add short video from file or Google Photos link"
+              title="Chèn link video từ Google Photos / Drive hoặc chọn file video"
             >
               <Video className="h-3.5 w-3.5" />
               Video
@@ -1749,156 +1839,116 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
 
       {/* Add Video Note Modal */}
       {showVideoModal && activeSession && (
-        <div
-          onClick={() => setShowVideoModal(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setVideoError(null);
-              if (videoMode === 'file' && !videoFile) {
-                setVideoError('Please select a short video file.');
-                return;
-              }
-              if (videoMode === 'link' && !videoLinkInput.trim()) {
-                setVideoError('Please paste a Google Photos or video link.');
-                return;
-              }
-              setSavingVideo(true);
-              try {
-                await addVideoNote(activeSession.session_path, {
-                  videoFile: videoMode === 'file' ? videoFile || undefined : undefined,
-                  videoUrl: videoMode === 'link' ? videoLinkInput.trim() : undefined,
-                  caption: videoCaption,
+        <VideoNoteModal
+          initialMode={videoModalPreset?.mode}
+          initialUrl={videoModalPreset?.url}
+          initialCaption={videoModalPreset?.caption}
+          sourceBanner={videoModalPreset?.sourceBanner}
+          onClose={() => {
+            setShowVideoModal(false);
+            setVideoModalPreset(null);
+          }}
+          onSave={async (opts) => {
+            await addVideoNote(activeSession.session_path, opts);
+            if (opts.videoUrl) {
+              dismissedClipboardUrlRef.current = opts.videoUrl.trim();
+              setClipboardVideoSuggestion(null);
+            }
+          }}
+        />
+      )}
+
+      {/* Floating 1-Click Clipboard Video Link Suggestion Banner */}
+      {clipboardVideoSuggestion && activeSession && !showVideoModal && (
+        <div className="fixed bottom-4 right-4 z-40 w-[min(420px,calc(100vw-2rem))] rounded-2xl border border-blue-200 bg-white p-3 text-slate-900 shadow-2xl">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+              <Video className="h-4 w-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-bold text-slate-900">
+                Phát hiện link {clipboardVideoSuggestion.label} trong Clipboard
+              </div>
+              <div className="truncate text-[11px] text-slate-500">
+                {clipboardVideoSuggestion.url}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                dismissedClipboardUrlRef.current = clipboardVideoSuggestion.url;
+                setClipboardVideoSuggestion(null);
+              }}
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              title="Đóng"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+            {clipboardVideoSuggestion.canAlsoBeImage && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const url = clipboardVideoSuggestion.url;
+                  dismissedClipboardUrlRef.current = url;
+                  setClipboardVideoSuggestion(null);
+                  try {
+                    const res = await fetchRemoteImageAsBlob(url);
+                    queueImagesForCaption([res.blob]);
+                  } catch (err) {
+                    setReplaceErrorToast(
+                      err instanceof Error
+                        ? err.message
+                        : 'Không tải được ảnh từ link này.'
+                    );
+                  }
+                }}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                Chèn như ảnh
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const url = clipboardVideoSuggestion.url;
+                const label = clipboardVideoSuggestion.label;
+                dismissedClipboardUrlRef.current = url;
+                setClipboardVideoSuggestion(null);
+                setVideoModalPreset({
+                  mode: 'link',
+                  url,
+                  sourceBanner: `Đã nhận link ${label} từ Clipboard`,
                 });
-                setShowVideoModal(false);
-              } catch (err) {
-                setVideoError(err instanceof Error ? err.message : String(err));
-              } finally {
-                setSavingVideo(false);
-              }
-            }}
-            className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-900 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Video className="h-4 w-4 text-purple-600" />
-                <h3 className="text-sm font-bold">Add Short Video</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowVideoModal(false)}
-                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setVideoMode('file');
-                  setVideoError(null);
-                }}
-                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-bold ${
-                  videoMode === 'file'
-                    ? 'border-purple-500 bg-purple-50 text-purple-800'
-                    : 'border-slate-200 bg-slate-50 text-slate-600'
-                }`}
-              >
-                <Upload className="h-3.5 w-3.5" />
-                From Computer
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setVideoMode('link');
-                  setVideoError(null);
-                }}
-                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-bold ${
-                  videoMode === 'link'
-                    ? 'border-blue-500 bg-blue-50 text-blue-800'
-                    : 'border-slate-200 bg-slate-50 text-slate-600'
-                }`}
-              >
-                <Link2 className="h-3.5 w-3.5" />
-                Drive / Photos / Link
-              </button>
-            </div>
-
-            {videoMode === 'file' ? (
-              <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-4 text-center hover:border-purple-400">
-                <Film className="h-5 w-5 text-purple-600" />
-                <span className="font-semibold text-slate-700">
-                  {videoFile
-                    ? `${videoFile.name} (${(videoFile.size / (1024 * 1024)).toFixed(1)} MB)`
-                    : 'Choose short video (≤ 50 MB)'}
-                </span>
-                <input
-                  type="file"
-                  accept="video/*"
-                  onChange={(e) => {
-                    setVideoError(null);
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    if (f.size > 50 * 1024 * 1024) {
-                      setVideoError('Video quá lớn (> 50 MB). Hãy chọn video ngắn hơn hoặc dán link Google Photos.');
-                      return;
-                    }
-                    setVideoFile(f);
-                  }}
-                  className="hidden"
-                />
-              </label>
-            ) : (
-              <div className="space-y-2">
-                <input
-                  type="url"
-                  value={videoLinkInput}
-                  onChange={(e) => setVideoLinkInput(e.target.value)}
-                  placeholder="https://drive.google.com/file/d/... hoặc https://photos.app.goo.gl/..."
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-                />
-                {videoLinkInput.trim().startsWith('http') && (
-                  <EmbeddedVideoPlayer url={videoLinkInput.trim()} compact />
-                )}
-              </div>
-            )}
-
-            <textarea
-              rows={2}
-              value={videoCaption}
-              onChange={(e) => setVideoCaption(e.target.value)}
-              placeholder="Caption / ghi chú cho video..."
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
-            />
-
-            {videoError && (
-              <div className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
-                {videoError}
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowVideoModal(false)}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-semibold text-slate-700"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={savingVideo || (videoMode === 'file' ? !videoFile : !videoLinkInput.trim())}
-                className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-bold text-slate-950 disabled:opacity-40"
-              >
-                {savingVideo ? 'Saving...' : 'Add Video'}
-              </button>
-            </div>
-          </form>
+                setShowVideoModal(true);
+              }}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              Thêm ghi chú...
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const url = clipboardVideoSuggestion.url;
+                dismissedClipboardUrlRef.current = url;
+                setClipboardVideoSuggestion(null);
+                try {
+                  await addVideoNote(activeSession.session_path, {
+                    videoUrl: url,
+                    caption: '',
+                  });
+                } catch (err) {
+                  setReplaceErrorToast(
+                    err instanceof Error ? err.message : 'Không thể chèn link video.'
+                  );
+                }
+              }}
+              className="rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-bold text-slate-950 shadow-2xs hover:bg-amber-400"
+            >
+              Chèn video ngay
+            </button>
+          </div>
         </div>
       )}
 

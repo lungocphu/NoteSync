@@ -73,8 +73,76 @@ export function extractYouTubeId(url: string): string | null {
   return null;
 }
 
+export function isGooglePhotosUrl(url: string): boolean {
+  const lower = (url || '').trim().toLowerCase();
+  return (
+    lower.includes('photos.app.goo.gl') ||
+    lower.includes('photos.google.com') ||
+    lower.startsWith('https://lh3.googleusercontent.com/')
+  );
+}
+
+/**
+ * Returns true if the URL is a private Google Photos library URL from the browser
+ * address bar (e.g. https://photos.google.com/photo/AF1Qip... or /u/0/photo/...)
+ * rather than a shared link (photos.app.goo.gl/... or photos.google.com/share/...).
+ */
+export function isPrivateGooglePhotosUrl(url: string): boolean {
+  const lower = (url || '').trim().toLowerCase();
+  if (!lower.includes('photos.google.com')) return false;
+  if (lower.includes('/share/') || lower.includes('?key=')) return false;
+  return /photos\.google\.com\/(?:u\/\d+\/)?(?:photo|lr\/photo|album|search)\//i.test(lower);
+}
+
+export function isLikelyVideoLink(url: string): boolean {
+  const trimmed = (url || '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  const kind = parseVideoLink(trimmed).kind;
+  return kind !== 'generic';
+}
+
+function cleanTrailingUrlPunctuation(raw: string): string {
+  return raw.replace(/[),.;!?'"<>\]}]+$/g, '');
+}
+
+/**
+ * Extracts the best video/Google Photos/Drive URL from arbitrary copied or shared text.
+ * Google Photos app often shares text like: "Check out this video https://photos.app.goo.gl/abc123"
+ */
+export function extractVideoUrlFromText(text: string): string | null {
+  const raw = (text || '').trim();
+  if (!raw) return null;
+
+  const matches = raw.match(/https?:\/\/[^\s"'<>]+/gi);
+  if (!matches || matches.length === 0) return null;
+
+  const cleaned = matches
+    .map((m) => cleanTrailingUrlPunctuation(m.trim()))
+    .filter((m) => /^https?:\/\/[^/\s]+/i.test(m));
+
+  if (cleaned.length === 0) return null;
+
+  // Prefer Google Photos > Google Drive > YouTube > direct video > first URL
+  const photosMatch = cleaned.find((u) => isGooglePhotosUrl(u));
+  if (photosMatch) return photosMatch;
+
+  const knownVideoMatch = cleaned.find((u) => isLikelyVideoLink(u));
+  if (knownVideoMatch) return knownVideoMatch;
+
+  return cleaned[0];
+}
+
+export function normalizeVideoLinkInput(input: string): string {
+  const trimmed = (input || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\/\S+$/i.test(trimmed)) {
+    return cleanTrailingUrlPunctuation(trimmed);
+  }
+  return extractVideoUrlFromText(trimmed) || trimmed;
+}
+
 export function parseVideoLink(url: string): ParsedVideoLink {
-  const rawUrl = (url || '').trim();
+  const rawUrl = normalizeVideoLinkInput(url);
   const lower = rawUrl.toLowerCase();
 
   if (lower.includes('drive.google.com') || lower.includes('docs.google.com')) {

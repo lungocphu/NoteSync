@@ -75,76 +75,314 @@ function formatSessionLogsForPrompt(session: SessionDetail): string {
 }
 
 // ============================================================================
+// Resilient Zod Coercion Helpers (for local/small models like gemma4:e4b)
+// ============================================================================
+
+function coerceToString(v: unknown, fallback = ''): string {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return fallback;
+  }
+}
+
+const looseString = (fallback = '') =>
+  z.preprocess((v) => coerceToString(v, fallback), z.string()).default(fallback);
+
+const looseNullableString = () =>
+  z
+    .preprocess((v) => {
+      if (v === null || v === undefined) return null;
+      return coerceToString(v, '');
+    }, z.string().nullable())
+    .default(null);
+
+const looseNumber = (fallback = 0) =>
+  z
+    .preprocess((v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && v.trim()) {
+        const parsed = Number(v.trim());
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return fallback;
+    }, z.number())
+    .default(fallback);
+
+const looseNullableNumber = () =>
+  z
+    .preprocess((v) => {
+      if (v === null || v === undefined || v === '') return null;
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && v.trim()) {
+        const parsed = Number(v.trim());
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return null;
+    }, z.number().nullable())
+    .default(null);
+
+const looseStringArray = () =>
+  z
+    .preprocess((v) => {
+      if (Array.isArray(v)) {
+        return v
+          .map((item) => coerceToString(item, '').trim())
+          .filter((s) => s.length > 0);
+      }
+      if (typeof v === 'string' && v.trim()) {
+        return v
+          .split(/\r?\n/)
+          .map((s) => s.replace(/^[-•*]\s*/, '').trim())
+          .filter(Boolean);
+      }
+      return [];
+    }, z.array(z.string()))
+    .default([]);
+
+function looseEnum<T extends [string, ...string[]]>(
+  values: T,
+  fallback: T[number],
+  aliases: Record<string, T[number]> = {}
+) {
+  return z
+    .preprocess((v) => {
+      if (typeof v !== 'string') return fallback;
+      const upper = v.trim().toUpperCase().replace(/[\s-]+/g, '_');
+      if ((values as readonly string[]).includes(upper)) return upper;
+      if (aliases[upper]) return aliases[upper];
+      return fallback;
+    }, z.enum(values))
+    .default(fallback);
+}
+
+function asArray(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+// ============================================================================
 // Module 1: Daily Test Report Summarization Pipeline
 // ============================================================================
 
-const AIDailyReportResponseZod = z.object({
-  recommendedTemplateId: z.string().default('daily_trial_line'),
-  templateSelectionReason: z.string().default(''),
-  metadata: z.object({
-    reportTitle: z.string().default('Báo cáo Thử nghiệm Kỹ thuật'),
-    project: z.string().default('General'),
-    testDate: z.string().default(''),
-    lineOrEquipment: z.string().default(''),
-    versionOrBatch: z.string().default(''),
-    preparedBy: z.string().default(''),
-    verdict: z.enum(['PASS', 'FAIL', 'PENDING']).default('PENDING'),
-    verdictNote: z.string().default(''),
-  }),
-  executiveSummary: z.object({
-    objective: z.string().default(''),
-    keyOutcome: z.string().default(''),
-    highlights: z.array(z.string()).default([]),
-  }),
-  parameters: z
-    .array(
-      z.object({
-        group: z.string().default('General'),
-        name: z.string(),
-        unit: z.string().default(''),
-        target: z.string().default(''),
-        actual: z.string().default(''),
-        status: z.enum(['OK', 'WARN', 'NG', 'INFO']).default('INFO'),
-        note: z.string().default(''),
-      })
-    )
-    .default([]),
-  issuesAndAdjustments: z
-    .array(
-      z.object({
-        timestamp: z.string().default(''),
-        symptom: z.string().default(''),
-        rootCause: z.string().default(''),
-        adjustment: z.string().default(''),
-        result: z.string().default(''),
-        status: z.enum(['RESOLVED', 'MONITORING', 'OPEN']).default('OPEN'),
-      })
-    )
-    .default([]),
-  customSections: z
-    .array(
-      z.object({
-        sectionId: z.string(),
-        title: z.string(),
-        kind: z.enum(['table', 'bullets', 'narrative', 'key_value']).default('table'),
-        rows: z.array(z.array(z.string())).optional(),
-        bullets: z.array(z.string()).optional(),
-        narrative: z.string().optional(),
-        kvPairs: z.array(z.object({ label: z.string(), value: z.string() })).optional(),
-      })
-    )
-    .default([]),
-  nextActions: z
-    .array(
-      z.object({
-        action: z.string(),
-        owner: z.string().default(''),
-        dueDate: z.string().default(''),
-        priority: z.enum(['HIGH', 'MEDIUM', 'LOW']).default('MEDIUM'),
-      })
-    )
-    .default([]),
+const ReportMetadataZod = z
+  .object({
+    reportTitle: looseString('Báo cáo Thử nghiệm Kỹ thuật'),
+    project: looseString('General'),
+    testDate: looseString(''),
+    lineOrEquipment: looseString(''),
+    versionOrBatch: looseString(''),
+    preparedBy: looseString(''),
+    verdict: looseEnum(['PASS', 'FAIL', 'PENDING'], 'PENDING', {
+      PASSED: 'PASS',
+      OK: 'PASS',
+      SUCCESS: 'PASS',
+      DAT: 'PASS',
+      ĐẠT: 'PASS',
+      FAILED: 'FAIL',
+      NG: 'FAIL',
+      REJECT: 'FAIL',
+      IN_PROGRESS: 'PENDING',
+      UNKNOWN: 'PENDING',
+      MONITORING: 'PENDING',
+    }),
+    verdictNote: looseString(''),
+  })
+  .default({
+    reportTitle: 'Báo cáo Thử nghiệm Kỹ thuật',
+    project: 'General',
+    testDate: '',
+    lineOrEquipment: '',
+    versionOrBatch: '',
+    preparedBy: '',
+    verdict: 'PENDING',
+    verdictNote: '',
+  });
+
+const ExecutiveSummaryZod = z.preprocess(
+  (v) => {
+    if (typeof v === 'string') {
+      return { objective: '', keyOutcome: v.trim(), highlights: [] };
+    }
+    if (Array.isArray(v)) {
+      const items = v.map((x) => coerceToString(x, '').trim()).filter(Boolean);
+      return { objective: '', keyOutcome: items[0] || '', highlights: items };
+    }
+    if (isPlainRecord(v)) return v;
+    return { objective: '', keyOutcome: '', highlights: [] };
+  },
+  z.object({
+    objective: looseString(''),
+    keyOutcome: looseString(''),
+    highlights: looseStringArray(),
+  })
+);
+
+const DailyParameterRowZod = z.preprocess(
+  (v) => {
+    if (!isPlainRecord(v)) return { name: coerceToString(v, 'Parameter') };
+    return {
+      ...v,
+      name: v.name ?? v.parameterName ?? v.parameter ?? v.label ?? 'Parameter',
+      actual: v.actual ?? v.value ?? v.measured ?? v.reading ?? '',
+    };
+  },
+  z.object({
+    group: looseString('General'),
+    name: looseString('Parameter'),
+    unit: looseString(''),
+    target: looseString(''),
+    actual: looseString(''),
+    status: looseEnum(['OK', 'WARN', 'NG', 'INFO'], 'INFO', {
+      PASS: 'OK',
+      PASSED: 'OK',
+      GOOD: 'OK',
+      NORMAL: 'OK',
+      WARNING: 'WARN',
+      CAUTION: 'WARN',
+      ALERT: 'WARN',
+      FAIL: 'NG',
+      FAILED: 'NG',
+      ERROR: 'NG',
+      CRITICAL: 'NG',
+      OUT_OF_SPEC: 'NG',
+      NOTE: 'INFO',
+      NA: 'INFO',
+    }),
+    note: looseString(''),
+  })
+);
+
+const IssueAdjustmentRowZod = z.preprocess(
+  (v) => (isPlainRecord(v) ? v : { symptom: coerceToString(v, '') }),
+  z.object({
+    timestamp: looseString(''),
+    symptom: looseString(''),
+    rootCause: looseString(''),
+    adjustment: looseString(''),
+    result: looseString(''),
+    status: looseEnum(['RESOLVED', 'MONITORING', 'OPEN'], 'OPEN', {
+      FIXED: 'RESOLVED',
+      CLOSED: 'RESOLVED',
+      DONE: 'RESOLVED',
+      OK: 'RESOLVED',
+      WATCH: 'MONITORING',
+      IN_PROGRESS: 'MONITORING',
+      PENDING: 'OPEN',
+      UNRESOLVED: 'OPEN',
+    }),
+  })
+);
+
+const CustomSectionZod = z.preprocess(
+  (v) => (isPlainRecord(v) ? v : { sectionId: 'sec_custom', title: 'Custom Section' }),
+  z.object({
+    sectionId: looseString('sec_custom'),
+    title: looseString('Section'),
+    kind: looseEnum(['table', 'bullets', 'narrative', 'key_value'], 'table', {
+      TABLE: 'table',
+      BULLETS: 'bullets',
+      LIST: 'bullets',
+      NARRATIVE: 'narrative',
+      TEXT: 'narrative',
+      KEY_VALUE: 'key_value',
+      KV: 'key_value',
+    }),
+    rows: z
+      .preprocess(
+        (v) =>
+          Array.isArray(v)
+            ? v.map((row) =>
+                Array.isArray(row)
+                  ? row.map((cell) => coerceToString(cell, ''))
+                  : [coerceToString(row, '')]
+              )
+            : undefined,
+        z.array(z.array(z.string())).optional()
+      )
+      .optional(),
+    bullets: z
+      .preprocess((v) => (v === undefined || v === null ? undefined : asArray(v).map((x) => coerceToString(x, ''))), z.array(z.string()).optional())
+      .optional(),
+    narrative: z
+      .preprocess((v) => (v === undefined || v === null ? undefined : coerceToString(v, '')), z.string().optional())
+      .optional(),
+    kvPairs: z
+      .preprocess(
+        (v) =>
+          Array.isArray(v)
+            ? v
+                .filter((item) => isPlainRecord(item))
+                .map((item) => ({
+                  label: coerceToString((item as Record<string, unknown>).label, ''),
+                  value: coerceToString((item as Record<string, unknown>).value, ''),
+                }))
+            : undefined,
+        z.array(z.object({ label: z.string(), value: z.string() })).optional()
+      )
+      .optional(),
+  })
+);
+
+const NextActionRowZod = z.preprocess(
+  (v) => (isPlainRecord(v) ? v : { action: coerceToString(v, '') }),
+  z.object({
+    action: looseString(''),
+    owner: looseString(''),
+    dueDate: looseString(''),
+    priority: looseEnum(['HIGH', 'MEDIUM', 'LOW'], 'MEDIUM', {
+      URGENT: 'HIGH',
+      CRITICAL: 'HIGH',
+      P0: 'HIGH',
+      P1: 'HIGH',
+      NORMAL: 'MEDIUM',
+      MED: 'MEDIUM',
+      P2: 'MEDIUM',
+      MINOR: 'LOW',
+      P3: 'LOW',
+    }),
+  })
+);
+
+function normalizeDailyReportRaw(raw: unknown): Record<string, unknown> {
+  if (!isPlainRecord(raw)) return {};
+  const obj: Record<string, unknown> = { ...raw };
+  if (!isPlainRecord(obj.metadata)) {
+    obj.metadata = {
+      reportTitle: obj.reportTitle ?? obj.title ?? 'Báo cáo Thử nghiệm Kỹ thuật',
+      project: obj.project ?? 'General',
+      testDate: obj.testDate ?? obj.date ?? '',
+      lineOrEquipment: obj.lineOrEquipment ?? obj.equipment ?? '',
+      versionOrBatch: obj.versionOrBatch ?? obj.batch ?? '',
+      preparedBy: obj.preparedBy ?? obj.author ?? '',
+      verdict: obj.verdict ?? 'PENDING',
+      verdictNote: obj.verdictNote ?? '',
+    };
+  }
+  return obj;
+}
+
+const AIDailyReportBaseObjectZod = z.object({
+  recommendedTemplateId: looseString('daily_trial_line'),
+  templateSelectionReason: looseString(''),
+  metadata: ReportMetadataZod,
+  executiveSummary: ExecutiveSummaryZod,
+  parameters: z.preprocess(asArray, z.array(DailyParameterRowZod)).default([]),
+  issuesAndAdjustments: z.preprocess(asArray, z.array(IssueAdjustmentRowZod)).default([]),
+  customSections: z.preprocess(asArray, z.array(CustomSectionZod)).default([]),
+  nextActions: z.preprocess(asArray, z.array(NextActionRowZod)).default([]),
 });
+
+const AIDailyReportResponseZod = z.preprocess(
+  normalizeDailyReportRaw,
+  AIDailyReportBaseObjectZod
+);
 
 const DAILY_REPORT_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -763,7 +1001,7 @@ ${formatSessionLogsForPrompt(session)}`,
     ? `
 6. MANDATORY HMI READING GUIDE COMPLIANCE:
    - Use the attached annotated reference HMI image (#1..#${guide.regions.length}) and its coordinates/hints to locate and read EVERY guided field from today's control panel photos (and logs).
-   - Output the "parameters" array in the EXACT order #1..#${guide.regions.length} using the EXACT "parameterName", "unit", and "target" defined in the guide.
+   - Output the "parameters" array in the EXACT order #1..#${guide.regions.length} using the EXACT "name", "unit", and "target" defined in the guide.
    - If a guided parameter is obscured or absent in today's photos/logs, still include its row with actual="—" and status="INFO" (note="Không hiển thị trên ảnh/log").
    - Evaluate status ("OK" | "WARN" | "NG") against the guide's "target" when a numeric reading is available.
    - Append any extra non-HMI measurements found in text/table logs AFTER the guided #1..#${guide.regions.length} rows.`
@@ -873,16 +1111,22 @@ Rules:
   });
 }
 
-const AIRefineReportResponseZod = AIDailyReportResponseZod.extend({
-  visualCaptions: z
-    .array(
-      z.object({
-        id: z.string(),
-        caption: z.string(),
-      })
-    )
-    .default([]),
-});
+const AIRefineReportResponseZod = z.preprocess(
+  normalizeDailyReportRaw,
+  AIDailyReportBaseObjectZod.extend({
+    visualCaptions: z
+      .preprocess(
+        asArray,
+        z.array(
+          z.object({
+            id: looseString(''),
+            caption: looseString(''),
+          })
+        )
+      )
+      .default([]),
+  })
+);
 
 const REFINE_REPORT_JSON_SCHEMA: Record<string, unknown> = {
   ...DAILY_REPORT_JSON_SCHEMA,
@@ -984,101 +1228,161 @@ ${JSON.stringify(editablePayload, null, 2)}`,
 // Module 4: Multi-Day Cross-Session Analysis Engine
 // ============================================================================
 
-const AIMultiDayResponseZod = z.object({
-  title: z.string(),
-  project: z.string().default('General'),
-  sessionVerdicts: z
-    .array(
-      z.object({
-        dayIndex: z.number(),
-        verdict: z.enum(['PASS', 'FAIL', 'PENDING']).default('PENDING'),
-      })
-    )
-    .default([]),
-  adjustmentTimeline: z
-    .array(
-      z.object({
-        dayIndex: z.number(),
-        date: z.string(),
-        sessionTitle: z.string().default(''),
-        changesMade: z.array(z.string()).default([]),
-        intent: z.string().default(''),
-        observedImpact: z.string().default(''),
-        trend: z.enum(['IMPROVED', 'REGRESSED', 'NEUTRAL']).default('NEUTRAL'),
-      })
-    )
-    .default([]),
-  parameterMatrix: z
-    .array(
-      z.object({
-        parameterName: z.string(),
-        unit: z.string().default(''),
-        target: z.string().default(''),
-        valuesByDay: z
-          .array(
-            z.object({
-              dayIndex: z.number(),
-              rawValue: z.string().default('—'),
-              numericValue: z.number().nullable().default(null),
-              status: z.enum(['OK', 'WARN', 'NG', 'INFO']).default('INFO'),
-              deltaFromPrev: z.string().nullable().default(null),
-              deltaDirection: z
-                .enum([
-                  'UP_BETTER',
-                  'DOWN_BETTER',
-                  'UP_WORSE',
-                  'DOWN_WORSE',
-                  'CHANGED',
-                  'NONE',
-                ])
-                .default('NONE'),
-            })
-          )
-          .default([]),
-      })
-    )
-    .default([]),
-  visualComparisonStrip: z
-    .array(
-      z.object({
-        groupTitle: z.string(),
-        items: z
-          .array(
-            z.object({
-              dayIndex: z.number(),
-              sessionPath: z.string(),
-              entryId: z.string(),
-              caption: z.string().default(''),
-              bounding_box: z
-                .object({
-                  x: z.number().min(0).max(1000).default(0),
-                  y: z.number().min(0).max(1000).default(0),
-                  width: z.number().min(50).max(1000).default(1000),
-                  height: z.number().min(50).max(1000).default(1000),
-                })
-                .default({ x: 0, y: 0, width: 1000, height: 1000 }),
-            })
-          )
-          .default([]),
-      })
-    )
-    .default([]),
-  synthesis: z.object({
-    executiveSummary: z.string().default(''),
-    convergedFindings: z.array(z.string()).default([]),
-    openIssues: z.array(z.string()).default([]),
-    recommendedOptimalParameters: z
-      .array(
-        z.object({
-          name: z.string(),
-          recommendedValue: z.string(),
-          confidence: z.enum(['HIGH', 'MEDIUM', 'LOW']).default('MEDIUM'),
-          rationale: z.string().default(''),
-        })
+const AIMultiDayResponseZod = z.preprocess(
+  (raw) => (isPlainRecord(raw) ? raw : {}),
+  z.object({
+    title: looseString('So sánh Thử nghiệm Đa ngày'),
+    project: looseString('General'),
+    sessionVerdicts: z
+      .preprocess(
+        asArray,
+        z.array(
+          z.object({
+            dayIndex: looseNumber(1),
+            verdict: looseEnum(['PASS', 'FAIL', 'PENDING'], 'PENDING', {
+              PASSED: 'PASS',
+              OK: 'PASS',
+              FAILED: 'FAIL',
+              NG: 'FAIL',
+            }),
+          })
+        )
       )
       .default([]),
-  }),
-});
+    adjustmentTimeline: z
+      .preprocess(
+        asArray,
+        z.array(
+          z.object({
+            dayIndex: looseNumber(1),
+            date: looseString(''),
+            sessionTitle: looseString(''),
+            changesMade: looseStringArray(),
+            intent: looseString(''),
+            observedImpact: looseString(''),
+            trend: looseEnum(['IMPROVED', 'REGRESSED', 'NEUTRAL'], 'NEUTRAL', {
+              BETTER: 'IMPROVED',
+              UP: 'IMPROVED',
+              WORSE: 'REGRESSED',
+              DOWN: 'REGRESSED',
+              STABLE: 'NEUTRAL',
+              SAME: 'NEUTRAL',
+            }),
+          })
+        )
+      )
+      .default([]),
+    parameterMatrix: z
+      .preprocess(
+        asArray,
+        z.array(
+          z.preprocess(
+            (v) =>
+              isPlainRecord(v)
+                ? { ...v, parameterName: v.parameterName ?? v.name ?? 'Parameter' }
+                : { parameterName: coerceToString(v, 'Parameter') },
+            z.object({
+              parameterName: looseString('Parameter'),
+              unit: looseString(''),
+              target: looseString(''),
+              valuesByDay: z
+                .preprocess(
+                  asArray,
+                  z.array(
+                    z.object({
+                      dayIndex: looseNumber(1),
+                      rawValue: looseString('—'),
+                      numericValue: looseNullableNumber(),
+                      status: looseEnum(['OK', 'WARN', 'NG', 'INFO'], 'INFO', {
+                        PASS: 'OK',
+                        WARNING: 'WARN',
+                        FAIL: 'NG',
+                      }),
+                      deltaFromPrev: looseNullableString(),
+                      deltaDirection: looseEnum(
+                        [
+                          'UP_BETTER',
+                          'DOWN_BETTER',
+                          'UP_WORSE',
+                          'DOWN_WORSE',
+                          'CHANGED',
+                          'NONE',
+                        ],
+                        'NONE'
+                      ),
+                    })
+                  )
+                )
+                .default([]),
+            })
+          )
+        )
+      )
+      .default([]),
+    visualComparisonStrip: z
+      .preprocess(
+        asArray,
+        z.array(
+          z.object({
+            groupTitle: looseString('Comparison'),
+            items: z
+              .preprocess(
+                asArray,
+                z.array(
+                  z.object({
+                    dayIndex: looseNumber(1),
+                    sessionPath: looseString(''),
+                    entryId: looseString(''),
+                    caption: looseString(''),
+                    bounding_box: z
+                      .object({
+                        x: looseNumber(0),
+                        y: looseNumber(0),
+                        width: looseNumber(1000),
+                        height: looseNumber(1000),
+                      })
+                      .default({ x: 0, y: 0, width: 1000, height: 1000 }),
+                  })
+                )
+              )
+              .default([]),
+          })
+        )
+      )
+      .default([]),
+    synthesis: z.preprocess(
+      (v) => {
+        if (typeof v === 'string') {
+          return {
+            executiveSummary: v.trim(),
+            convergedFindings: [],
+            openIssues: [],
+            recommendedOptimalParameters: [],
+          };
+        }
+        return isPlainRecord(v) ? v : {};
+      },
+      z.object({
+        executiveSummary: looseString(''),
+        convergedFindings: looseStringArray(),
+        openIssues: looseStringArray(),
+        recommendedOptimalParameters: z
+          .preprocess(
+            asArray,
+            z.array(
+              z.object({
+                name: looseString('Parameter'),
+                recommendedValue: looseString(''),
+                confidence: looseEnum(['HIGH', 'MEDIUM', 'LOW'], 'MEDIUM'),
+                rationale: looseString(''),
+              })
+            )
+          )
+          .default([]),
+      })
+    ),
+  })
+);
 
 const MULTIDAY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',

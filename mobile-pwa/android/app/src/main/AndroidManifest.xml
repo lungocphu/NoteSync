@@ -30,6 +30,20 @@
                 <data android:scheme="com.notesync.mobile" android:path="/oauth2redirect" />
             </intent-filter>
 
+            <!-- Receive shared Google Photos / Drive / video links from Google Photos app & browsers -->
+            <intent-filter android:label="Chèn link vào NoteSync">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <!-- Receive videos shared directly from Google Photos app / Gallery -->
+            <intent-filter android:label="Chèn video vào NoteSync">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+
         </activity>
 
         <provider
@@ -42,6 +56,11 @@
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
     </application>
+
+    <!-- Allow launching Google Photos app directly on Android 11+ -->
+    <queries>
+        <package android:name="com.google.android.apps.photos" />
+    </queries>
 
     <!-- Permissions -->
 
