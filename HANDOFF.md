@@ -1,32 +1,30 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-16 20:38
-- **Current Goal:** Released NoteSync v1.2.2 (Fast Google Photos video link insertion on Mobile & Desktop + Local Ollama `gemma4:e4b` structured JSON report reliability fix).
+- **Last Updated:** 2026-12-18 18:27
+- **Current Goal:** Added inline text/caption & timestamp editing for text, image, and video notes (`v1.2.3`), installed `/Applications/NoteSync.app`, and triggered Mac + Windows OTA release (`v1.2.3`).
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Version Bump to v1.2.2:** Bumped `mac-desktop` (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`) and `mobile-pwa` (`package.json`, `android/app/build.gradle` -> `versionCode 2`, `versionName "1.2.2"`).
-- **Android APK Built & Verified:** Built `mobile-pwa` (`VITE_BASE_PATH=/`), ran `npx cap sync android`, and compiled `mobile-pwa/android/app/build/outputs/apk/debug/app-debug.apk` (6.6 MB) using Homebrew OpenJDK 21 (`/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home`) and `ANDROID_HOME=/Users/luphu/Library/Android/sdk` — 0 Java/Gradle errors for new `ShareIntentPlugin.java`, `VideoResolverPlugin.java`, and `AndroidManifest.xml` Share Sheet intent filters.
-- **macOS Desktop Built & Installed Locally:** Built Tauri release bundle `NoteSync.app` (v1.2.2, 18.07 MiB) and installed directly to `/Applications/NoteSync.app`.
-- **Git Release Pushed (`v1.2.2`):** Committed (`33f9f74`), tagged `v1.2.2`, and pushed `main` + `v1.2.2` to `origin`, triggering:
-  - `deploy-pages.yml` (GitHub Pages PWA + Mobile Native OTA bundle & `mobile-ota.json`).
-  - `release-desktop-ota.yml` (Signed macOS & Windows Tauri OTA release `v1.2.2`).
+- **Inline Editing for Text, Image & Video Notes (`mac-desktop`):**
+  - Added Rust helper `update_entry_text_in_session_dir` and Tauri command `update_entry_text_desktop` in `mac-desktop/src-tauri/src/lib.rs` (updates `content`/`caption`/`title`, optional `timestamp`, `author`, `updated_at`, and rejects empty `text_note` content; covered by unit test).
+  - Added `updateEntryText` optimistic action + `queueAutoPush` sync trigger in `mac-desktop/src/store/useAppStore.ts`.
+  - Added inline editor in `mac-desktop/src/components/FieldLogViewer.tsx`: `Edit` button in card header, click-to-edit on text/caption (and `+ Thêm ghi chú...` on image/video entries without captions), editable `HH:MM:SS` timestamp, `Cmd/Ctrl+Enter` save, `Esc` cancel, and Light Mode styling.
+- **Google Photos Extraction & Shareable Photo Link Fallback (`mac-desktop` & `mobile-pwa`):**
+  - Included all `image_url` dual-mode image note support, `AddImageModal`, `ReplaceImageModal`, and `mobile-pwa` link cards.
+- **Release `v1.2.3` (macOS & Windows OTA):**
+  - Bumped desktop version to `1.2.3`, verified `mac-desktop` (`npm run build`), `cargo test` (3 passed), and `mobile-pwa` (`npm run build`).
+  - Rebuilt and installed `/Applications/NoteSync.app` (18.16 MiB) locally and pushed tag `v1.2.3` for `.github/workflows/release-desktop-ota.yml`.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mac-desktop/package.json`, `mac-desktop/src-tauri/tauri.conf.json`, `mac-desktop/src-tauri/Cargo.toml`: Bumped Desktop version `1.2.1` -> `1.2.2`.
-- `mobile-pwa/package.json`, `mobile-pwa/android/app/build.gradle`: Bumped Mobile version to `1.2.2` (`versionCode 2`).
-- `mobile-pwa/android/app/build/outputs/apk/debug/app-debug.apk`: Freshly compiled Android APK (gitignored build output) with Share Sheet & `ShareIntentPlugin`.
-- `/Applications/NoteSync.app`: Replaced with newly built macOS v1.2.2 app bundle.
+- `mac-desktop/src-tauri/src/lib.rs`: Added `update_entry_text_desktop` command, handler registration, and unit test.
+- `mac-desktop/src/store/useAppStore.ts`: Added `updateEntryText` action with optimistic UI update and Drive auto-push.
+- `mac-desktop/src/components/FieldLogViewer.tsx`: Added inline note & timestamp editing UI for `text_note`, `image_note`, and `video_note`.
+- `mac-desktop/package.json`, `mac-desktop/src-tauri/tauri.conf.json`, `mac-desktop/src-tauri/Cargo.toml`, `mac-desktop/src-tauri/Cargo.lock`: Bumped version to `1.2.3`.
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- **Local Android Build Toolchain:** Use `JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home` and `ANDROID_HOME=/Users/luphu/Library/Android/sdk` with `/Users/luphu/Library/Android/sdk/platform-tools/adb`.
-- **OTA vs Native APK:** `minNativeSchema` remains `1` so existing APKs can still pull web UI updates over OTA cleanly, while reinstalling the v1.2.2 APK activates the new native Android Share Sheet (`ACTION_SEND`) and `ShareIntentPlugin`.
-- **Desktop OTA Signing:** Local `tauri build --bundles app` produces `/Applications/NoteSync.app` cleanly without `TAURI_SIGNING_PRIVATE_KEY`; signed `.tar.gz`/Windows updater bundles are built and published automatically by `release-desktop-ota.yml` on `v*` tags.
+- **Monotonic `updated_at` on Edits:** `updateEntryText` uses `nextMonotonicLocalIso` so Google Drive 2-way sync always recognizes inline edits as newer than previously synced revisions.
+- **Light-First Inline Editor:** Uses `bg-amber-50/40`, `border-amber-200`, and `bg-white` inputs in keeping with the Light-First theme rule.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] Connect Android phone (S26 Ultra) via USB/wireless ADB and install the freshly built APK:
-      `/Users/luphu/Library/Android/sdk/platform-tools/adb install -r mobile-pwa/android/app/build/outputs/apk/debug/app-debug.apk`
-      (or copy `app-debug.apk` to phone and install directly).
-- [ ] Verify `Deploy mobile-pwa to GitHub Pages & Native OTA` and `Release Desktop OTA (macOS & Windows)` finish green on GitHub Actions.
-- [ ] Smoke-test Share from Google Photos -> NoteSync on Android, clipboard video banner on Desktop/Mobile, and local Ollama (`gemma4:e4b`) daily report generation.
+- [ ] Verify GitHub Actions workflow `Release Desktop OTA (macOS & Windows)` succeeds for `v1.2.3` and Windows receives the auto-update.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
-- No Android device was attached to ADB during this update run (`adb devices` returned empty), so APK installation onto the phone still needs to be run once the device is connected.
+- Local `tauri build --bundles app` stops at the updater signature check when `TAURI_SIGNING_PRIVATE_KEY` is unset locally, after producing `NoteSync.app`; CI signs both macOS & Windows OTA bundles using GitHub Secrets.

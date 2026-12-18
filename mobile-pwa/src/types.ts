@@ -4,7 +4,8 @@ export interface ImageNoteEntry {
   id: string;
   timestamp: string;
   type: 'image_note';
-  image_file: string;
+  image_file?: string;
+  image_url?: string;
   caption: string;
   sync_status: SyncStatus;
   author?: string;

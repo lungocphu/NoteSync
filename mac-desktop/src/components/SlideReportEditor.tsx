@@ -40,6 +40,7 @@ import type {
 } from '../types';
 import { buildPptxBlob, exportSlideDeckToPptx } from '../utils/exportPptx';
 import { exportPptxToGoogleSlides } from '../services/driveSyncDesktop';
+import { extractImagesFromHtmlDrop, isExternalImageDrag } from '../services/imageImportDesktop';
 import { translateViToEn } from '../utils/translateViToEn';
 import {
   BUILTIN_SLIDE_TEMPLATES,
@@ -469,10 +470,20 @@ export const SlideReportEditor: React.FC<SlideReportEditorProps> = ({
   };
 
   const handleCanvasDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isExternalImageDrag(e.dataTransfer)) return;
     e.preventDefault();
+    e.stopPropagation();
     setIsDraggingFile(false);
-    const file = Array.from(e.dataTransfer.files || []).find((f) => f.type.startsWith('image/'));
-    if (file) await handleInsertImageBlob(file);
+    try {
+      const res = await extractImagesFromHtmlDrop(e.dataTransfer);
+      for (const blob of res.blobs) {
+        await handleInsertImageBlob(blob);
+      }
+    } catch {
+      // Fallback to direct image file check if remote fetch fails
+      const file = Array.from(e.dataTransfer.files || []).find((f) => f.type.startsWith('image/'));
+      if (file) await handleInsertImageBlob(file);
+    }
   };
 
   const handleDuplicateElement = () => {
@@ -1180,10 +1191,16 @@ export const SlideReportEditor: React.FC<SlideReportEditorProps> = ({
             <div
               ref={canvasRef}
               onDragOver={(e) => {
+                if (!isExternalImageDrag(e.dataTransfer)) return;
                 e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
                 setIsDraggingFile(true);
               }}
-              onDragLeave={() => setIsDraggingFile(false)}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setIsDraggingFile(false);
+                }
+              }}
               onDrop={(e) => void handleCanvasDrop(e)}
               onClick={(e) => e.stopPropagation()}
               style={{

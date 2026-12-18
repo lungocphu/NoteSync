@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowRight,
   Check,
+  CheckCircle2,
   ClipboardPaste,
   ExternalLink,
   ImagePlus,
@@ -12,13 +13,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  extractDropImageOrLink,
   extractImageFromPasteEvent,
-  extractImagesFromHtmlDrop,
   fetchRemoteImageAsBlob,
+  isExternalImageDrag,
   isImageFileLike,
+  labelForImageUrl,
   normalizeBrowserFileToBlob,
   readClipboardImageAsBlob,
-  readLocalImageAsBlob,
+  readClipboardImageSnapshot,
+  resolveClipboardSnapshotToImage,
 } from '../services/imageImportDesktop';
 
 const IMAGE_SIZES = [
@@ -32,10 +36,13 @@ interface ReplaceImageModalProps {
   currentImageSrc?: string;
   initialCaption: string;
   initialMaxWidth: number;
-  droppedFileTrigger?: { seq: number; path: string } | null;
-  isNativeDraggingOver?: boolean;
   onCancel: () => void;
-  onConfirm: (blob: Blob, caption: string, maxWidth: number) => Promise<void>;
+  onConfirm: (payload: {
+    blob?: Blob;
+    imageUrl?: string;
+    caption: string;
+    maxWidth: number;
+  }) => Promise<void>;
 }
 
 function formatErrorMessage(err: unknown, fallback: string): string {
@@ -48,12 +55,11 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
   currentImageSrc,
   initialCaption,
   initialMaxWidth,
-  droppedFileTrigger,
-  isNativeDraggingOver = false,
   onCancel,
   onConfirm,
 }) => {
   const [replacementBlob, setReplacementBlob] = useState<Blob | null>(null);
+  const [replacementUrl, setReplacementUrl] = useState<string | null>(null);
   const [replacementPreview, setReplacementPreview] = useState<string | null>(null);
   const [sourceLabel, setSourceLabel] = useState<string>('');
   const [caption, setCaption] = useState(initialCaption);
@@ -62,6 +68,8 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
   const [loadingSource, setLoadingSource] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [autoNotice, setAutoNotice] = useState<string | null>(null);
+  const [waitingGooglePhotos, setWaitingGooglePhotos] = useState(false);
   const [isHtmlDraggingOver, setIsHtmlDraggingOver] = useState(false);
 
   const isMac =
@@ -72,6 +80,12 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const captionInputRef = useRef<HTMLInputElement | null>(null);
+  const waitingGooglePhotosRef = useRef(false);
+  const clipboardBaselineRef = useRef<string>('empty');
+  const loadingSourceRef = useRef(false);
+  loadingSourceRef.current = loadingSource;
+  const savingRef = useRef(false);
+  savingRef.current = saving;
 
   useEffect(() => {
     if (!replacementBlob) {
@@ -83,31 +97,58 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
     return () => URL.revokeObjectURL(url);
   }, [replacementBlob]);
 
-  // Handle OS file drop forwarded from FieldLogViewer's Tauri onDragDropEvent
-  useEffect(() => {
-    if (!droppedFileTrigger?.path) return;
-    let cancelled = false;
-    setLoadingSource(true);
+  const handleOpenGooglePhotos = async () => {
     setError(null);
-    void (async () => {
+    setAutoNotice(null);
+    const snap = await readClipboardImageSnapshot();
+    clipboardBaselineRef.current = snap.fingerprint;
+    waitingGooglePhotosRef.current = true;
+    setWaitingGooglePhotos(true);
+    void invoke('open_external_url', { url: 'https://photos.google.com' });
+  };
+
+  useEffect(() => {
+    const onFocus = async () => {
+      if (!waitingGooglePhotosRef.current || savingRef.current || loadingSourceRef.current) {
+        return;
+      }
+      const snap = await readClipboardImageSnapshot();
+      if (snap.fingerprint === 'empty' || snap.fingerprint === clipboardBaselineRef.current) {
+        return;
+      }
+      setLoadingSource(true);
+      setError(null);
       try {
-        const res = await readLocalImageAsBlob(droppedFileTrigger.path);
-        if (!cancelled) {
+        const res = await resolveClipboardSnapshotToImage(snap);
+        clipboardBaselineRef.current = snap.fingerprint;
+        if (res) {
+          waitingGooglePhotosRef.current = false;
+          setWaitingGooglePhotos(false);
           setReplacementBlob(res.blob);
+          setReplacementUrl(null);
           setSourceLabel(res.sourceLabel);
+          setAutoNotice('Đã tự động nhận ảnh từ Google Photos / Clipboard');
         }
       } catch (err) {
-        if (!cancelled) {
-          setError(formatErrorMessage(err, 'Không đọc được file ảnh đã thả.'));
+        clipboardBaselineRef.current = snap.fingerprint;
+        const fallbackUrl = snap.raw.kind === 'url' ? snap.raw.url?.trim() : '';
+        if (fallbackUrl && (fallbackUrl.startsWith('https://') || fallbackUrl.startsWith('http://'))) {
+          waitingGooglePhotosRef.current = false;
+          setWaitingGooglePhotos(false);
+          setReplacementBlob(null);
+          setReplacementUrl(fallbackUrl);
+          setSourceLabel(`${labelForImageUrl(fallbackUrl)} (Link chia sẻ)`);
+          setAutoNotice('Đã nhận link ảnh chia sẻ từ Google Photos — sẵn sàng thay thế');
+        } else {
+          setError(formatErrorMessage(err, 'Không tải được ảnh từ Google Photos.'));
         }
       } finally {
-        if (!cancelled) setLoadingSource(false);
+        setLoadingSource(false);
       }
-    })();
-    return () => {
-      cancelled = true;
     };
-  }, [droppedFileTrigger]);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
 
   const handleLoadUrl = async (rawUrl?: string) => {
     const target = (rawUrl ?? urlInput).trim();
@@ -120,9 +161,17 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
     try {
       const res = await fetchRemoteImageAsBlob(target);
       setReplacementBlob(res.blob);
+      setReplacementUrl(null);
       setSourceLabel(res.sourceLabel);
     } catch (err) {
-      setError(formatErrorMessage(err, 'Không tải được ảnh từ đường dẫn này.'));
+      if (target.startsWith('https://') || target.startsWith('http://')) {
+        setReplacementBlob(null);
+        setReplacementUrl(target);
+        setSourceLabel(`${labelForImageUrl(target)} (Link chia sẻ)`);
+        setAutoNotice('Ảnh riêng tư/chưa tải trực tiếp được — đã chuyển sang lưu dạng link chia sẻ');
+      } else {
+        setError(formatErrorMessage(err, 'Không tải được ảnh từ đường dẫn này.'));
+      }
     } finally {
       setLoadingSource(false);
     }
@@ -140,6 +189,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
         return;
       }
       setReplacementBlob(res.blob);
+      setReplacementUrl(null);
       setSourceLabel(res.sourceLabel);
     } catch (err) {
       setError(formatErrorMessage(err, 'Không đọc được ảnh từ Clipboard.'));
@@ -199,6 +249,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
           return;
         }
         setReplacementBlob(res.blob);
+        setReplacementUrl(null);
         setSourceLabel(res.sourceLabel);
       } catch (err) {
         setError(formatErrorMessage(err, 'Không dán được ảnh từ Clipboard.'));
@@ -222,12 +273,18 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
     setLoadingSource(true);
     setError(null);
     try {
-      const res = await extractImagesFromHtmlDrop(e.dataTransfer);
+      const res = await extractDropImageOrLink(e.dataTransfer);
       if (res.blobs.length > 0) {
         setReplacementBlob(res.blobs[0]);
+        setReplacementUrl(null);
         setSourceLabel(res.sourceLabel || 'Kéo thả từ ứng dụng');
+      } else if (res.linkUrl) {
+        setReplacementBlob(null);
+        setReplacementUrl(res.linkUrl);
+        setSourceLabel(`${res.sourceLabel || 'Ảnh'} (Link chia sẻ)`);
+        setAutoNotice('Đã nhận link ảnh chia sẻ — sẵn sàng thay thế');
       } else {
-        setError('Không nhận diện được hình ảnh được kéo thả.');
+        setError('Không nhận diện được hình ảnh hoặc link được kéo thả.');
       }
     } catch (err) {
       setError(formatErrorMessage(err, 'Không tải được ảnh được kéo thả.'));
@@ -245,6 +302,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
     try {
       const blob = await normalizeBrowserFileToBlob(file);
       setReplacementBlob(blob);
+      setReplacementUrl(null);
       setSourceLabel('File trên máy');
     } catch (err) {
       setError(formatErrorMessage(err, 'Không đọc được file ảnh đã chọn.'));
@@ -255,39 +313,48 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
 
   const handleConfirmSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!replacementBlob || saving) return;
+    if ((!replacementBlob && !replacementUrl) || saving) return;
     setSaving(true);
     setError(null);
     try {
-      await onConfirm(replacementBlob, caption, maxWidth);
+      await onConfirm({
+        blob: replacementBlob || undefined,
+        imageUrl: replacementUrl || undefined,
+        caption,
+        maxWidth,
+      });
     } catch (err) {
       setError(formatErrorMessage(err, 'Không thể lưu ảnh thay thế.'));
       setSaving(false);
     }
   };
 
-  const isDragHighlight = isHtmlDraggingOver || isNativeDraggingOver;
+  const isDragHighlight = isHtmlDraggingOver;
 
   return (
     <div
       onClick={() => {
         if (!saving) onCancel();
       }}
+      onDragOver={(e) => {
+        if (!isExternalImageDrag(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'copy';
+        setIsHtmlDraggingOver(true);
+      }}
+      onDragLeave={(e) => {
+        e.stopPropagation();
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setIsHtmlDraggingOver(false);
+        }
+      }}
+      onDrop={handleHtmlDrop}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs"
     >
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={handleConfirmSubmit}
-        onDragOver={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setIsHtmlDraggingOver(true);
-        }}
-        onDragLeave={(e) => {
-          e.stopPropagation();
-          setIsHtmlDraggingOver(false);
-        }}
-        onDrop={handleHtmlDrop}
         className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl"
       >
         {/* Header */}
@@ -323,6 +390,20 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
             className="hidden"
           />
 
+          {waitingGooglePhotos && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+              Đang chờ ảnh từ Google Photos: chuột phải ảnh → <strong>Copy Image</strong> (hoặc{' '}
+              <strong>Share → Create link</strong>) rồi quay lại NoteSync — ảnh sẽ tự động nạp.
+            </div>
+          )}
+
+          {autoNotice && !error && (
+            <div className="flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-semibold text-emerald-800">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <span className="truncate">{autoNotice}</span>
+            </div>
+          )}
+
           {/* Dropzone & Preview */}
           <div
             className={`rounded-xl border-2 border-dashed p-3 transition ${
@@ -336,7 +417,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
                 <Loader2 className="h-6 w-6 animate-spin" />
                 <span>Đang nạp hình ảnh...</span>
               </div>
-            ) : replacementPreview ? (
+            ) : replacementPreview || replacementUrl ? (
               <div className="space-y-2.5">
                 <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
                   <div className="flex flex-col items-center gap-1 rounded-lg border border-slate-200 bg-white p-2">
@@ -367,11 +448,20 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
                         </span>
                       )}
                     </div>
-                    <img
-                      src={replacementPreview}
-                      alt="Ảnh thay thế"
-                      className="h-28 w-full rounded bg-slate-100 object-contain"
-                    />
+                    {replacementPreview ? (
+                      <img
+                        src={replacementPreview}
+                        alt="Ảnh thay thế"
+                        className="h-28 w-full rounded bg-slate-100 object-contain"
+                      />
+                    ) : (
+                      <div className="flex h-28 w-full flex-col items-center justify-center gap-1 rounded bg-amber-50 px-2 text-center">
+                        <Link2 className="h-4 w-4 text-amber-700" />
+                        <span className="line-clamp-2 break-all font-mono text-[10px] text-slate-700">
+                          {replacementUrl}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -382,6 +472,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
                     type="button"
                     onClick={() => {
                       setReplacementBlob(null);
+                      setReplacementUrl(null);
                       setSourceLabel('');
                     }}
                     className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
@@ -428,9 +519,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      void invoke('open_external_url', { url: 'https://photos.google.com' })
-                    }
+                    onClick={() => void handleOpenGooglePhotos()}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
                     title="Mở Google Photos trên trình duyệt để kéo thả hoặc Copy Image / lấy link Share"
                   >
@@ -527,7 +616,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={!replacementBlob || saving || loadingSource}
+              disabled={(!replacementBlob && !replacementUrl) || saving || loadingSource}
               className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-1.5 text-xs font-bold text-slate-950 shadow-2xs transition hover:bg-amber-400 disabled:opacity-40"
             >
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}

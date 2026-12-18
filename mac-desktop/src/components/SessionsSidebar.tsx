@@ -844,6 +844,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                         key={s.session_path}
                         draggable
                         onDragStart={(e) => {
+                          e.dataTransfer.setData('application/x-notesync-note', s.session_path);
                           e.dataTransfer.setData('text/plain', s.session_path);
                           e.dataTransfer.effectAllowed = 'move';
                           setDraggedNotePath(s.session_path);

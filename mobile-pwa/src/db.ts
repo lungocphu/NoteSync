@@ -114,6 +114,16 @@ export function formatLocalIsoWithOffset(date: Date): string {
   return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}${sign}${offH}:${offM}`;
 }
 
+function nextMonotonicLocalIso(prevIso?: string): string {
+  const nowMs = Date.now();
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  const targetMs =
+    Number.isFinite(prevMs) && Math.floor(nowMs / 1000) <= Math.floor(prevMs / 1000)
+      ? Math.floor(prevMs / 1000) * 1000 + 1000
+      : nowMs;
+  return formatLocalIsoWithOffset(new Date(targetMs));
+}
+
 export function formatTimeHMS(date: Date): string {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
@@ -495,13 +505,13 @@ export async function replaceImageNote(
     const target = session.entries.find((e) => e.id === entryId && e.type === 'image_note');
     if (!target || target.type !== 'image_note') throw new Error('Image entry not found');
 
-    const oldImgKey = `${sessionId}::${target.image_file}`;
+    const oldImgKey = target.image_file ? `${sessionId}::${target.image_file}` : null;
     const nextImageFile = `${entryId}_annot.${imageExtFromBlob(blob)}`;
     const nextImgKey = `${sessionId}::${nextImageFile}`;
-    const sameFileName = target.image_file === nextImageFile;
-    const existingImg = sameFileName ? await db.images.get(oldImgKey) : undefined;
+    const sameFileName = Boolean(target.image_file && target.image_file === nextImageFile);
+    const existingImg = sameFileName && oldImgKey ? await db.images.get(oldImgKey) : undefined;
 
-    if (!sameFileName) {
+    if (!sameFileName && oldImgKey) {
       await db.images.delete(oldImgKey);
     }
 
@@ -520,6 +530,7 @@ export async function replaceImageNote(
       return {
         ...e,
         image_file: nextImageFile,
+        image_url: undefined,
         caption: caption !== undefined ? caption.trim() : e.caption,
         sync_status: 'pending' as const,
         ...(author ? { author } : {}),
@@ -616,7 +627,7 @@ export async function reorderSessionEntries(
     }
     await db.sessions.update(sessionId, {
       entries: reordered,
-      updated_at: formatLocalIsoWithOffset(new Date()),
+      updated_at: nextMonotonicLocalIso(session.updated_at),
       local_dirty: true,
     });
   });
@@ -630,7 +641,7 @@ export async function deleteSessionEntry(sessionId: string, entryId: string): Pr
     const remaining = session.entries.filter((e) => e.id !== entryId);
     const deletedIds = Array.from(new Set([...(session.deleted_ids || []), entryId]));
 
-    if (target?.type === 'image_note') {
+    if (target?.type === 'image_note' && target.image_file) {
       await db.images.delete(`${sessionId}::${target.image_file}`);
     } else if (target?.type === 'video_note' && target.video_file) {
       await db.images.delete(`${sessionId}::${target.video_file}`);

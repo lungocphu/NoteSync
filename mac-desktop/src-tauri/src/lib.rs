@@ -24,6 +24,8 @@ pub struct SessionEntry {
     #[serde(default)]
     pub image_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_url: Option<String>,
@@ -89,6 +91,7 @@ pub struct ResolvedEntry {
     pub entry_type: String,
     pub image_file: Option<String>,
     pub image_path: Option<String>,
+    pub image_url: Option<String>,
     pub video_file: Option<String>,
     pub video_path: Option<String>,
     pub video_url: Option<String>,
@@ -607,6 +610,7 @@ async fn load_session_detail(session_path: String) -> Result<SessionDetail, Stri
                     entry_type: entry.entry_type,
                     image_file: entry.image_file,
                     image_path,
+                    image_url: entry.image_url,
                     video_file: entry.video_file,
                     video_path,
                     video_url: entry.video_url,
@@ -748,6 +752,7 @@ async fn add_text_entry_desktop(
             timestamp: timestamp_hms,
             entry_type: "text_note".to_string(),
             image_file: None,
+            image_url: None,
             video_file: None,
             video_url: None,
             mime_type: None,
@@ -792,6 +797,7 @@ async fn add_table_entry_desktop(
             timestamp: timestamp_hms,
             entry_type: "table_note".to_string(),
             image_file: None,
+            image_url: None,
             video_file: None,
             video_url: None,
             mime_type: None,
@@ -851,37 +857,146 @@ async fn update_table_entry_desktop(
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+fn update_entry_text_in_session_dir(
+    dir: &Path,
+    entry_id: &str,
+    text: &str,
+    timestamp_hms: Option<&str>,
+    iso_now: &str,
+    author: Option<&str>,
+) -> Result<(), String> {
+    let mut parsed = read_session_file(dir)?;
+
+    let target = parsed
+        .entries
+        .iter_mut()
+        .find(|e| e.id == entry_id)
+        .ok_or_else(|| format!("Entry not found: {entry_id}"))?;
+
+    let trimmed = text.trim();
+    match target.entry_type.as_str() {
+        "text_note" => {
+            if trimmed.is_empty() {
+                return Err("Text note cannot be empty".to_string());
+            }
+            target.content = Some(trimmed.to_string());
+        }
+        "image_note" | "video_note" => {
+            target.caption = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        "table_note" => {
+            target.title = Some(if trimmed.is_empty() {
+                "Standard Table".to_string()
+            } else {
+                trimmed.to_string()
+            });
+        }
+        _ => {
+            if target.content.is_some() {
+                target.content = Some(trimmed.to_string());
+            } else {
+                target.caption = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+        }
+    }
+
+    if let Some(ts) = timestamp_hms {
+        let ts_trimmed = ts.trim();
+        if !ts_trimmed.is_empty() {
+            target.timestamp = ts_trimmed.to_string();
+        }
+    }
+
+    target.sync_status = Some("synced".to_string());
+    if let Some(a) = author.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
+    }) {
+        target.author = Some(a);
+    }
+    target.updated_at = Some(iso_now.to_string());
+    parsed.updated_at = iso_now.to_string();
+    write_session_file(dir, &parsed)
+}
+
+#[tauri::command]
+async fn update_entry_text_desktop(
+    session_path: String,
+    entry_id: String,
+    text: String,
+    timestamp_hms: Option<String>,
+    iso_now: String,
+    author: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_entry_text_in_session_dir(
+            Path::new(&session_path),
+            &entry_id,
+            &text,
+            timestamp_hms.as_deref(),
+            &iso_now,
+            author.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 #[tauri::command]
 async fn add_image_entry_desktop(
     session_path: String,
-    image_base64: String,
+    image_base64: Option<String>,
+    image_url: Option<String>,
     caption: String,
     timestamp_hms: String,
     iso_now: String,
     author: Option<String>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let image_bytes = STANDARD
-            .decode(&image_base64)
-            .map_err(|e| format!("Failed to decode image base64: {e}"))?;
         let dir = Path::new(&session_path);
         let mut parsed = read_session_file(dir)?;
         let next_id = generate_entry_id();
-        let image_file = format!("{next_id}_annot.png");
-        let dest_path = dir.join(&image_file);
         let clean_author = author.and_then(|a| {
             let t = a.trim().to_string();
             if t.is_empty() { None } else { Some(t) }
         });
+        let clean_url = image_url.and_then(|u| {
+            let t = u.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
 
-        fs::write(&dest_path, &image_bytes)
-            .map_err(|e| format!("Failed to save image {image_file}: {e}"))?;
+        let mut saved_image_file: Option<String> = None;
+        let mut saved_path: Option<String> = None;
+        if let Some(b64) = image_base64 {
+            let image_bytes = STANDARD
+                .decode(&b64)
+                .map_err(|e| format!("Failed to decode image base64: {e}"))?;
+            let image_file = format!("{next_id}_annot.png");
+            let dest_path = dir.join(&image_file);
+            fs::write(&dest_path, &image_bytes)
+                .map_err(|e| format!("Failed to save image {image_file}: {e}"))?;
+            saved_path = Some(dest_path.to_string_lossy().to_string());
+            saved_image_file = Some(image_file);
+        }
+
+        if saved_image_file.is_none() && clean_url.is_none() {
+            return Err("Image file or image URL is required".to_string());
+        }
 
         parsed.entries.push(SessionEntry {
             id: next_id,
             timestamp: timestamp_hms,
             entry_type: "image_note".to_string(),
-            image_file: Some(image_file),
+            image_file: saved_image_file,
+            image_url: clean_url,
             video_file: None,
             video_url: None,
             mime_type: None,
@@ -896,7 +1011,7 @@ async fn add_image_entry_desktop(
         });
         parsed.updated_at = iso_now;
         write_session_file(dir, &parsed)?;
-        Ok(dest_path.to_string_lossy().to_string())
+        Ok(saved_path)
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))?
@@ -906,44 +1021,73 @@ async fn add_image_entry_desktop(
 async fn overwrite_image_entry_desktop(
     session_path: String,
     entry_id: String,
-    image_base64: String,
+    image_base64: Option<String>,
+    image_url: Option<String>,
     caption: String,
     iso_now: String,
     author: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let image_bytes = STANDARD
-            .decode(&image_base64)
-            .map_err(|e| format!("Failed to decode image base64: {e}"))?;
         let dir = Path::new(&session_path);
         let mut parsed = read_session_file(dir)?;
-
-        let target = parsed
-            .entries
-            .iter_mut()
-            .find(|e| e.id == entry_id)
-            .ok_or_else(|| format!("Entry not found: {entry_id}"))?;
-
-        let image_file = target
-            .image_file
-            .clone()
-            .unwrap_or_else(|| format!("{entry_id}_annot.png"));
-        let dest_path = dir.join(&image_file);
-        fs::write(&dest_path, &image_bytes)
-            .map_err(|e| format!("Failed to overwrite image {image_file}: {e}"))?;
-
-        target.image_file = Some(image_file);
-        target.caption = Some(caption);
-        target.sync_status = Some("synced".to_string());
-        if let Some(a) = author.and_then(|s| {
-            let t = s.trim().to_string();
+        let clean_url = image_url.and_then(|u| {
+            let t = u.trim().to_string();
             if t.is_empty() { None } else { Some(t) }
-        }) {
-            target.author = Some(a);
+        });
+        if image_base64.is_none() && clean_url.is_none() {
+            return Err("Image file or image URL is required".to_string());
         }
-        target.updated_at = Some(iso_now.clone());
+
+        let mut old_file_to_maybe_remove: Option<String> = None;
+        {
+            let target = parsed
+                .entries
+                .iter_mut()
+                .find(|e| e.id == entry_id)
+                .ok_or_else(|| format!("Entry not found: {entry_id}"))?;
+
+            if let Some(b64) = image_base64 {
+                let image_bytes = STANDARD
+                    .decode(&b64)
+                    .map_err(|e| format!("Failed to decode image base64: {e}"))?;
+                let image_file = target
+                    .image_file
+                    .clone()
+                    .unwrap_or_else(|| format!("{entry_id}_annot.png"));
+                let dest_path = dir.join(&image_file);
+                fs::write(&dest_path, &image_bytes)
+                    .map_err(|e| format!("Failed to overwrite image {image_file}: {e}"))?;
+                target.image_file = Some(image_file);
+                target.image_url = clean_url;
+            } else if let Some(url) = clean_url {
+                old_file_to_maybe_remove = target.image_file.take();
+                target.image_url = Some(url);
+            }
+
+            target.caption = Some(caption);
+            target.sync_status = Some("synced".to_string());
+            if let Some(a) = author.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }) {
+                target.author = Some(a);
+            }
+            target.updated_at = Some(iso_now.clone());
+        }
+
         parsed.updated_at = iso_now;
-        write_session_file(dir, &parsed)
+        write_session_file(dir, &parsed)?;
+
+        if let Some(old_file) = old_file_to_maybe_remove {
+            let still_referenced = parsed.entries.iter().any(|e| {
+                e.image_file.as_deref() == Some(old_file.as_str())
+                    || e.video_file.as_deref() == Some(old_file.as_str())
+            });
+            if !still_referenced {
+                let _ = fs::remove_file(dir.join(&old_file));
+            }
+        }
+        Ok(())
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))?
@@ -1003,6 +1147,7 @@ async fn add_video_entry_desktop(
             timestamp: timestamp_hms,
             entry_type: "video_note".to_string(),
             image_file: None,
+            image_url: None,
             video_file: saved_video_file,
             video_url: clean_url,
             mime_type,
@@ -2313,6 +2458,21 @@ async fn read_local_image_data_url(file_path: String) -> Result<String, String> 
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[tauri::command]
+async fn normalize_image_bytes_base64(
+    image_base64: String,
+    hint_ext: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = STANDARD
+            .decode(image_base64.trim())
+            .map_err(|e| format!("Dữ liệu ảnh không hợp lệ: {e}"))?;
+        normalize_image_bytes_to_data_url(bytes, hint_ext.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn parse_clipboard_script_output(
     raw_stdout: &str,
@@ -2775,8 +2935,7 @@ async fn fetch_remote_image(url: String, bearer_token: Option<String>) -> Result
             || lower.starts_with("http://lh3.googleusercontent.com/")
         {
             let base = strip_lh3_size_suffix(&trimmed);
-            let high_res = format!("{base}=w2048");
-            let mut candidates = vec![high_res];
+            let mut candidates = vec![format!("{base}=w2048"), format!("{base}=s0")];
             if !candidates.contains(&trimmed) {
                 candidates.push(trimmed.clone());
             }
@@ -3062,6 +3221,7 @@ pub fn run() {
             set_session_shared_team,
             update_note_meta,
             add_text_entry_desktop,
+            update_entry_text_desktop,
             add_table_entry_desktop,
             update_table_entry_desktop,
             add_image_entry_desktop,
@@ -3087,6 +3247,7 @@ pub fn run() {
             ollama_chat_proxy,
             resolve_video_link,
             read_local_image_data_url,
+            normalize_image_bytes_base64,
             read_clipboard_image,
             read_clipboard_text,
             fetch_remote_image,
@@ -3154,5 +3315,117 @@ mod tests {
         assert!(pptx_file.is_file());
 
         let _ = fs::remove_dir_all(&team_dir);
+    }
+
+    #[test]
+    fn update_entry_text_in_session_dir_updates_text_and_image_entries() {
+        let dir = make_temp_dir("update_entry_text");
+        let session = SessionJson {
+            session_id: "s1".to_string(),
+            title: "Test Session".to_string(),
+            created_at: "2026-12-18T10:00:00+07:00".to_string(),
+            updated_at: "2026-12-18T10:00:00+07:00".to_string(),
+            tags: vec![],
+            pinned: false,
+            topic: None,
+            shared_team: None,
+            deleted_ids: vec![],
+            entries: vec![
+                SessionEntry {
+                    id: "e_text".to_string(),
+                    timestamp: "10:00:00".to_string(),
+                    entry_type: "text_note".to_string(),
+                    image_file: None,
+                    image_url: None,
+                    video_file: None,
+                    video_url: None,
+                    mime_type: None,
+                    caption: None,
+                    content: Some("Old text".to_string()),
+                    title: None,
+                    rows: None,
+                    formulas: None,
+                    sync_status: Some("synced".to_string()),
+                    author: None,
+                    updated_at: None,
+                },
+                SessionEntry {
+                    id: "e_img".to_string(),
+                    timestamp: "10:05:00".to_string(),
+                    entry_type: "image_note".to_string(),
+                    image_file: Some("e_img.jpg".to_string()),
+                    image_url: None,
+                    video_file: None,
+                    video_url: None,
+                    mime_type: None,
+                    caption: Some("Trần cân".to_string()),
+                    content: None,
+                    title: None,
+                    rows: None,
+                    formulas: None,
+                    sync_status: Some("synced".to_string()),
+                    author: None,
+                    updated_at: None,
+                },
+            ],
+        };
+        write_session_file(&dir, &session).unwrap();
+
+        // Reject empty text_note
+        assert!(update_entry_text_in_session_dir(
+            &dir,
+            "e_text",
+            "   ",
+            None,
+            "2026-12-18T10:10:00+07:00",
+            Some("Phu"),
+        )
+        .is_err());
+
+        // Update text_note content and timestamp
+        update_entry_text_in_session_dir(
+            &dir,
+            "e_text",
+            "  Updated text content  ",
+            Some("10:01:30"),
+            "2026-12-18T10:11:00+07:00",
+            Some("Phu"),
+        )
+        .unwrap();
+
+        // Update image_note caption and timestamp
+        update_entry_text_in_session_dir(
+            &dir,
+            "e_img",
+            "  Trần cân khu vực A  ",
+            Some("16:35:00"),
+            "2026-12-18T10:12:00+07:00",
+            None,
+        )
+        .unwrap();
+
+        let after_update = read_session_file(&dir).unwrap();
+        assert_eq!(after_update.entries[0].content.as_deref(), Some("Updated text content"));
+        assert_eq!(after_update.entries[0].timestamp, "10:01:30");
+        assert_eq!(after_update.entries[0].author.as_deref(), Some("Phu"));
+        assert_eq!(after_update.entries[1].caption.as_deref(), Some("Trần cân khu vực A"));
+        assert_eq!(after_update.entries[1].timestamp, "16:35:00");
+        assert_eq!(after_update.updated_at, "2026-12-18T10:12:00+07:00");
+
+        // Clear image_note caption to None
+        update_entry_text_in_session_dir(
+            &dir,
+            "e_img",
+            "   ",
+            None,
+            "2026-12-18T10:13:00+07:00",
+            None,
+        )
+        .unwrap();
+        let after_clear = read_session_file(&dir).unwrap();
+        assert_eq!(after_clear.entries[1].caption, None);
+        assert_eq!(after_clear.entries[1].timestamp, "16:35:00");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,6 +18,7 @@ export interface ResolvedEntry {
   type: 'image_note' | 'text_note' | 'table_note' | 'video_note' | string;
   image_file?: string | null;
   image_path?: string | null;
+  image_url?: string | null;
   video_file?: string | null;
   video_path?: string | null;
   video_url?: string | null;

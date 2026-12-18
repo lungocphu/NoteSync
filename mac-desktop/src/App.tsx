@@ -212,6 +212,27 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleCompactSplit]);
 
+  // Prevent WKWebView from navigating away when external files/images are dropped outside drop zones
+  useEffect(() => {
+    const preventWindowFileDrop = (e: DragEvent) => {
+      if (e.defaultPrevented) return;
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (
+        types.includes('Files') &&
+        !types.includes('application/x-notesync-note') &&
+        !types.includes('application/x-notesync-entry')
+      ) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventWindowFileDrop);
+    window.addEventListener('drop', preventWindowFileDrop);
+    return () => {
+      window.removeEventListener('dragover', preventWindowFileDrop);
+      window.removeEventListener('drop', preventWindowFileDrop);
+    };
+  }, []);
+
   const deckLoadedFromFileRef = useRef(false);
   const lastSavedDeckRef = useRef<SlideDeck | null>(deck);
 
@@ -525,6 +546,47 @@ export function App() {
           };
         });
         if (createdId) setActiveSlideId(createdId);
+      } else if (entry.type === 'image_note' && entry.image_url) {
+        const text = `${entry.caption ? `${entry.caption}\n` : ''}${entry.image_url}`;
+        const newSlide: SlideItem = {
+          id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          layout: 'content',
+          elements: [
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 6,
+              y: 8,
+              w: 88,
+              h: 12,
+              text: `Shared Photo (${entry.timestamp})`,
+              fontSize: 18,
+              bold: true,
+              color: '#0F172A',
+            },
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 6,
+              y: 25,
+              w: 88,
+              h: 55,
+              text,
+              fontSize: 13,
+              color: '#1E293B',
+            },
+          ],
+          bgColor: '#FFFFFF',
+          accentColor: '#F59E0B',
+        };
+        setDeck((prev) => {
+          const idx = prev.slides.findIndex((s) => s.id === activeSlideId);
+          const insertAt = idx >= 0 ? idx + 1 : prev.slides.length;
+          const slides = [...prev.slides];
+          slides.splice(insertAt, 0, newSlide);
+          return { ...prev, slides };
+        });
+        setActiveSlideId(newSlide.id);
       } else if (entry.type === 'table_note' && entry.rows && entry.rows.length > 0) {
         const newSlide: SlideItem = {
           id: `slide_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -764,6 +826,38 @@ export function App() {
           id: `slide_${Date.now()}_${entry.id}`,
           layout: 'media_caption',
           elements: els,
+          bgColor: '#FFFFFF',
+          accentColor: '#F59E0B',
+        });
+      } else if (entry.type === 'image_note' && entry.image_url) {
+        generated.push({
+          id: `slide_${Date.now()}_${entry.id}`,
+          layout: 'content',
+          elements: [
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 6,
+              y: 8,
+              w: 88,
+              h: 12,
+              text: entry.caption || `Shared Photo (${entry.timestamp})`,
+              fontSize: 18,
+              bold: true,
+              color: '#0F172A',
+            },
+            {
+              id: makeElementId(),
+              kind: 'text',
+              x: 6,
+              y: 25,
+              w: 88,
+              h: 55,
+              text: `${entry.caption ? `${entry.caption}\n` : ''}${entry.image_url}`,
+              fontSize: 13,
+              color: '#1E293B',
+            },
+          ],
           bgColor: '#FFFFFF',
           accentColor: '#F59E0B',
         });
@@ -1070,13 +1164,13 @@ export function App() {
               : ''}
           </p>
           <div className="mt-6 space-y-4">
-            {activeSession.entries.map((entry) => (
+            {activeSession.entries.map((entry, idx) => (
               <div
                 key={entry.id}
                 className="break-inside-avoid rounded-lg border border-slate-200 p-3"
               >
                 <div className="mb-1.5 text-[11px] font-semibold text-slate-500">
-                  {entry.timestamp}
+                  #{idx + 1} • {entry.timestamp}
                 </div>
                 {entry.type === 'text_note' && (
                   <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
@@ -1085,13 +1179,17 @@ export function App() {
                 )}
                 {entry.type === 'image_note' && (
                   <div>
-                    {entry.image_path && imageCache[entry.image_path] && (
+                    {entry.image_path && imageCache[entry.image_path] ? (
                       <img
                         src={imageCache[entry.image_path]}
                         alt={entry.caption || entry.image_file || ''}
                         className="max-h-[480px] w-auto rounded border border-slate-200 object-contain"
                       />
-                    )}
+                    ) : entry.image_url ? (
+                      <div className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                        Link ảnh chia sẻ: <span className="font-mono break-all">{entry.image_url}</span>
+                      </div>
+                    ) : null}
                     {entry.caption && (
                       <p className="mt-2 text-xs font-medium text-slate-700">{entry.caption}</p>
                     )}

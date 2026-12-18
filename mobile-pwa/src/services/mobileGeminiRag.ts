@@ -29,7 +29,7 @@ function buildFallbackTopicContext(sessions: LocalSession[], maxChars = 24_000):
           .join('\n  ');
         line = `\n- Bảng "${e.title}":\n  ${previewRows}`;
       } else if (e.type === 'image_note' && e.caption) {
-        line = `\n- Ảnh (${e.image_file}): ${e.caption}`;
+        line = `\n- Ảnh (${e.image_file || e.image_url || 'image'}): ${e.caption}`;
       }
       if (line) {
         if (total + line.length > maxChars) break;

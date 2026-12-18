@@ -1109,7 +1109,7 @@ function entriesSignature(entries: SessionJson['entries']): string {
     .map((e) => {
       const media =
         e.type === 'image_note'
-          ? e.image_file
+          ? `${e.image_file || ''}:${e.image_url || ''}`
           : e.type === 'video_note'
             ? e.video_file || ''
             : '';
@@ -1275,7 +1275,7 @@ async function cleanupDeletedImages(
   const localImgs = await db.images.where('session_id').equals(sessionId).toArray();
   const activeMediaFiles = new Set<string>();
   for (const e of entries) {
-    if (e.type === 'image_note') activeMediaFiles.add(e.image_file);
+    if (e.type === 'image_note' && e.image_file) activeMediaFiles.add(e.image_file);
     else if (e.type === 'video_note' && e.video_file) activeMediaFiles.add(e.video_file);
   }
   for (const img of localImgs) {
@@ -1365,6 +1365,46 @@ function reconcileSyncedWithCurrentDb(
     (id) => !(syncedSnapshot.deleted_ids || []).includes(id)
   );
   const localMetaNewer = (currentInDb.updated_at || '') > (syncedSnapshot.updated_at || '');
+  const syncedCommonOrder = syncedSnapshot.entries
+    .filter((e) => !deletedSet.has(e.id) && currentInDb.entries.some((ce) => ce.id === e.id))
+    .map((e) => e.id)
+    .join('|');
+  const localCommonOrder = currentInDb.entries
+    .filter((e) => !deletedSet.has(e.id) && syncedSnapshot.entries.some((se) => se.id === e.id))
+    .map((e) => e.id)
+    .join('|');
+  const localReordered =
+    syncedCommonOrder !== localCommonOrder &&
+    (Boolean(currentInDb.local_dirty) || localMetaNewer);
+
+  if (localReordered) {
+    const syncedById = new Map(syncedSnapshot.entries.map((e) => [e.id, e]));
+    const reorderedEntries: LocalSession['entries'] = [];
+    for (const ce of currentInDb.entries) {
+      if (deletedSet.has(ce.id)) continue;
+      const se = syncedById.get(ce.id);
+      if (!se) {
+        reorderedEntries.push(ce);
+        if (ce.sync_status !== 'synced') hasRemainingLocalChanges = true;
+        continue;
+      }
+      if (ce.sync_status !== 'synced') {
+        const uploadedVersion = uploadedEntryVersions.get(ce.id);
+        const changedSinceUpload =
+          !uploadedEntryVersions.has(ce.id) || (ce.updated_at || '') !== (uploadedVersion || '');
+        if (changedSinceUpload) {
+          reorderedEntries.push(ce);
+          hasRemainingLocalChanges = true;
+          continue;
+        }
+      }
+      reorderedEntries.push({ ...se, sync_status: 'synced' as const });
+    }
+    finalEntries.length = 0;
+    finalEntries.push(...reorderedEntries);
+    hasRemainingLocalChanges = true;
+  }
+
   if (localMetaNewer || localHasNewerDeletions) {
     hasRemainingLocalChanges = true;
   }
@@ -1472,7 +1512,7 @@ async function uploadSessionPending(
 
     for (const entry of entriesToProcess) {
       if (signal?.aborted) throw new SyncCancelledError();
-      if (entry.type === 'image_note') {
+      if (entry.type === 'image_note' && entry.image_file) {
         const imgKey = `${workingSession.session_id}::${entry.image_file}`;
         const imgRecord = await db.images.get(imgKey);
         if (imgRecord) {
@@ -2802,8 +2842,9 @@ export async function upsertMobileLivingGoogleDoc(opts: {
         });
         chunks.push('</table>');
       } else if (e.type === 'image_note') {
+        const label = e.image_file || e.image_url || 'image';
         chunks.push(
-          `<p><strong>Ảnh [${escapeHtmlMobile(ts)}]:</strong> ${escapeHtmlMobile(e.image_file)}${e.caption ? ` — ${escapeHtmlMobile(e.caption)}` : ''}</p>`
+          `<p><strong>Ảnh [${escapeHtmlMobile(ts)}]:</strong> ${escapeHtmlMobile(label)}${e.caption ? ` — ${escapeHtmlMobile(e.caption)}` : ''}</p>`
         );
       }
     }

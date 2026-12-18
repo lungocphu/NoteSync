@@ -131,6 +131,16 @@ function formatLocalIso(d: Date): string {
   )}`;
 }
 
+function nextMonotonicLocalIso(prevIso?: string | null): string {
+  const nowMs = Date.now();
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  const targetMs =
+    Number.isFinite(prevMs) && Math.floor(nowMs / 1000) <= Math.floor(prevMs / 1000)
+      ? Math.floor(prevMs / 1000) * 1000 + 1000
+      : nowMs;
+  return formatLocalIso(new Date(targetMs));
+}
+
 function slugify(title: string): string {
   return (
     title
@@ -297,6 +307,12 @@ interface AppState {
   ) => Promise<void>;
   setSessionSharedTeam: (sessionPath: string, sharedTeam: string | null) => Promise<void>;
   addTextNote: (sessionPath: string, content: string) => Promise<void>;
+  updateEntryText: (
+    sessionPath: string,
+    entryId: string,
+    text: string,
+    timestampHms?: string | null
+  ) => Promise<void>;
   addTableNote: (
     sessionPath: string,
     title: string,
@@ -316,6 +332,11 @@ interface AppState {
     caption: string,
     maxWidth?: number
   ) => Promise<void>;
+  addImageLinkNote: (
+    sessionPath: string,
+    imageUrl: string,
+    caption: string
+  ) => Promise<void>;
   overwriteImageNote: (
     sessionPath: string,
     entryId: string,
@@ -330,6 +351,13 @@ interface AppState {
     imageBlob: Blob,
     caption: string,
     maxWidth?: number
+  ) => Promise<void>;
+  replaceImageLinkNote: (
+    sessionPath: string,
+    entryId: string,
+    imagePath: string | null | undefined,
+    imageUrl: string,
+    caption: string
   ) => Promise<void>;
   addVideoNote: (
     sessionPath: string,
@@ -850,6 +878,55 @@ export const useAppStore = create<AppState>((set, get) => {
       queueAutoPush(sessionPath);
     },
 
+    updateEntryText: async (sessionPath, entryId, text, timestampHms) => {
+      const currentActive = get().activeSession;
+      const prevUpdatedAt =
+        currentActive?.session_path === sessionPath
+          ? currentActive.updated_at
+          : get().sessions.find((s) => s.session_path === sessionPath)?.updated_at;
+      const isoNow = nextMonotonicLocalIso(prevUpdatedAt);
+      const trimmedText = text.trim();
+      const trimmedTs = timestampHms?.trim() || null;
+
+      if (currentActive && currentActive.session_path === sessionPath) {
+        const nextEntries = currentActive.entries.map((entry) => {
+          if (entry.id !== entryId) return entry;
+          const next = { ...entry, updated_at: isoNow };
+          if (trimmedTs) next.timestamp = trimmedTs;
+          if (entry.type === 'text_note') {
+            next.content = trimmedText;
+          } else if (entry.type === 'image_note' || entry.type === 'video_note') {
+            next.caption = trimmedText || null;
+          } else if (entry.type === 'table_note') {
+            next.title = trimmedText || 'Standard Table';
+          } else if (entry.content !== undefined) {
+            next.content = trimmedText;
+          } else {
+            next.caption = trimmedText || null;
+          }
+          return next;
+        });
+        set({
+          activeSession: {
+            ...currentActive,
+            entries: nextEntries,
+            updated_at: isoNow,
+          },
+        });
+      }
+
+      await invoke('update_entry_text_desktop', {
+        sessionPath,
+        entryId,
+        text: trimmedText,
+        timestampHms: trimmedTs,
+        isoNow,
+        author: getDesktopAuthorName() || null,
+      });
+      await get().refreshSessions({ forceReloadDetail: true });
+      queueAutoPush(sessionPath);
+    },
+
     addTableNote: async (sessionPath, title, rows, formulas) => {
       const now = new Date();
       const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
@@ -886,9 +963,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const imgBytes = await convertBlobToOptimizedBytes(imageBlob, maxWidth);
       const now = new Date();
       const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-      const imagePath = await invoke<string>('add_image_entry_desktop', {
+      const imagePath = await invoke<string | null>('add_image_entry_desktop', {
         sessionPath,
         imageBase64: uint8ArrayToBase64(imgBytes),
+        imageUrl: null,
         caption: caption.trim(),
         timestampHms: hms,
         isoNow: formatLocalIso(now),
@@ -911,11 +989,34 @@ export const useAppStore = create<AppState>((set, get) => {
       queueAutoPush(sessionPath, sid);
     },
 
+    addImageLinkNote: async (sessionPath, imageUrl, caption) => {
+      const cleanUrl = imageUrl.trim();
+      if (!cleanUrl) return;
+      const now = new Date();
+      const hms = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+      await invoke<string | null>('add_image_entry_desktop', {
+        sessionPath,
+        imageBase64: null,
+        imageUrl: cleanUrl,
+        caption: caption.trim(),
+        timestampHms: hms,
+        isoNow: formatLocalIso(now),
+        author: getDesktopAuthorName() || null,
+      });
+      const sid =
+        get().activeSession?.session_path === sessionPath
+          ? get().activeSession?.session_id
+          : get().sessions.find((s) => s.session_path === sessionPath)?.session_id;
+      await get().refreshSessions();
+      queueAutoPush(sessionPath, sid);
+    },
+
     overwriteImageNote: async (sessionPath, entryId, imagePath, pngBytes, caption) => {
       await invoke('overwrite_image_entry_desktop', {
         sessionPath,
         entryId,
         imageBase64: uint8ArrayToBase64(pngBytes),
+        imageUrl: null,
         caption: caption.trim(),
         isoNow: formatLocalIso(new Date()),
         author: getDesktopAuthorName() || null,
@@ -946,6 +1047,34 @@ export const useAppStore = create<AppState>((set, get) => {
     ) => {
       const imgBytes = await convertBlobToOptimizedBytes(imageBlob, maxWidth);
       await get().overwriteImageNote(sessionPath, entryId, imagePath, imgBytes, caption);
+    },
+
+    replaceImageLinkNote: async (sessionPath, entryId, imagePath, imageUrl, caption) => {
+      const cleanUrl = imageUrl.trim();
+      if (!cleanUrl) return;
+      await invoke('overwrite_image_entry_desktop', {
+        sessionPath,
+        entryId,
+        imageBase64: null,
+        imageUrl: cleanUrl,
+        caption: caption.trim(),
+        isoNow: formatLocalIso(new Date()),
+        author: getDesktopAuthorName() || null,
+      });
+      const sid =
+        get().activeSession?.session_path === sessionPath
+          ? get().activeSession?.session_id
+          : get().sessions.find((s) => s.session_path === sessionPath)?.session_id;
+      if (imagePath) {
+        set((state) => {
+          if (!(imagePath in state.imageCache)) return state;
+          const nextCache = { ...state.imageCache };
+          delete nextCache[imagePath];
+          return { imageCache: nextCache };
+        });
+      }
+      await get().refreshSessions();
+      queueAutoPush(sessionPath, sid);
     },
 
     addVideoNote: async (sessionPath, opts) => {
@@ -982,12 +1111,36 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     reorderEntries: async (sessionPath, orderedIds) => {
+      const currentActive = get().activeSession;
+      const prevUpdatedAt =
+        currentActive?.session_path === sessionPath
+          ? currentActive.updated_at
+          : get().sessions.find((s) => s.session_path === sessionPath)?.updated_at;
+      const isoNow = nextMonotonicLocalIso(prevUpdatedAt);
+
+      if (currentActive && currentActive.session_path === sessionPath) {
+        const byId = new Map(currentActive.entries.map((e) => [e.id, e]));
+        const nextEntries = orderedIds
+          .map((id) => byId.get(id))
+          .filter((e): e is NonNullable<typeof e> => Boolean(e));
+        for (const e of currentActive.entries) {
+          if (!orderedIds.includes(e.id)) nextEntries.push(e);
+        }
+        set({
+          activeSession: {
+            ...currentActive,
+            entries: nextEntries,
+            updated_at: isoNow,
+          },
+        });
+      }
+
       await invoke('reorder_entries_desktop', {
         sessionPath,
         entryIds: orderedIds,
-        isoNow: formatLocalIso(new Date()),
+        isoNow,
       });
-      await get().refreshSessions();
+      await get().refreshSessions({ forceReloadDetail: true });
       queueAutoPush(sessionPath);
     },
 

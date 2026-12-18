@@ -12,6 +12,7 @@ import {
   Cloud,
   Crop,
   Download,
+  ExternalLink,
   Folder,
   FolderPlus,
   FunctionSquare,
@@ -19,6 +20,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   ImagePlus,
+  Link2,
   MessageSquarePlus,
   MessageSquareText,
   Mic,
@@ -221,9 +223,17 @@ export function App() {
   const [otaApplying, setOtaApplying] = useState(false);
   const [otaPercent, setOtaPercent] = useState<number>(0);
   const [otaBannerError, setOtaBannerError] = useState<string | null>(null);
-  const [draggedEntryId, setDraggedEntryId] = useState<string | null>(null);
   const [dragOverEntryId, setDragOverEntryId] = useState<string | null>(null);
   const [dragOverPosition, setDragOverPosition] = useState<'before' | 'after'>('before');
+  const [pointerDragEntry, setPointerDragEntry] = useState<{
+    entryId: string;
+    entryIndex: number;
+    startY: number;
+    clientX: number;
+    clientY: number;
+    active: boolean;
+  } | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   const [sortMode, setSortMode] = useState<NoteSortMode>(() => {
     const saved = localStorage.getItem(NOTE_SORT_MODE_KEY);
     return saved === 'date_asc' || saved === 'updated_desc' || saved === 'custom'
@@ -1101,7 +1111,7 @@ export function App() {
     const entry = activeSession.entries.find(
       (e) => e.id === entryId && e.type === 'image_note'
     );
-    if (!entry || entry.type !== 'image_note') return;
+    if (!entry || entry.type !== 'image_note' || !entry.image_file) return;
     const rec = await db.images.get(`${activeSession.session_id}::${entry.image_file}`);
     if (!rec?.blob) {
       setSyncError('Chưa tải xong file ảnh này để chỉnh sửa.');
@@ -1299,6 +1309,32 @@ export function App() {
     void triggerAutoSync(activeSession.session_id);
   };
 
+  const applyOptimisticEntryOrder = useCallback((sessionId: string, nextIds: string[]) => {
+    setSessions((prev) =>
+      prev.map((s) => {
+        if (s.session_id !== sessionId) return s;
+        const byId = new Map(s.entries.map((e) => [e.id, e]));
+        const nextEntries = nextIds
+          .map((id) => byId.get(id))
+          .filter((e): e is SessionEntry => Boolean(e));
+        for (const e of s.entries) {
+          if (!nextIds.includes(e.id)) nextEntries.push(e);
+        }
+        return { ...s, entries: nextEntries, local_dirty: true };
+      })
+    );
+  }, []);
+
+  const commitEntryOrder = useCallback(
+    async (sessionId: string, nextIds: string[]) => {
+      applyOptimisticEntryOrder(sessionId, nextIds);
+      await reorderSessionEntries(sessionId, nextIds);
+      await loadSessions();
+      void triggerAutoSync(sessionId);
+    },
+    [applyOptimisticEntryOrder, loadSessions, triggerAutoSync]
+  );
+
   const handleMoveEntry = async (entryId: string, delta: -1 | 1) => {
     if (!activeSession) return;
     const ids = activeSession.entries.map((e) => e.id);
@@ -1308,34 +1344,160 @@ export function App() {
     const next = [...ids];
     const [moved] = next.splice(idx, 1);
     next.splice(nextIdx, 0, moved);
-    await reorderSessionEntries(activeSession.session_id, next);
-    await loadSessions();
-    void triggerAutoSync(activeSession.session_id);
+    await commitEntryOrder(activeSession.session_id, next);
   };
 
-  const handleDropEntry = async (
-    targetEntryId: string,
-    position: 'before' | 'after' = dragOverPosition,
-    explicitFromId?: string
-  ) => {
-    const fromId = explicitFromId || draggedEntryId;
-    setDraggedEntryId(null);
-    setDragOverEntryId(null);
-    if (!activeSession || !fromId || fromId === targetEntryId) {
-      return;
-    }
+  const handleMoveEntryToIndex = async (entryId: string, targetIdx: number) => {
+    if (!activeSession) return;
     const ids = activeSession.entries.map((e) => e.id);
-    const fromIdx = ids.indexOf(fromId);
-    if (fromIdx < 0 || !ids.includes(targetEntryId)) return;
+    const idx = ids.indexOf(entryId);
+    const clamped = Math.max(0, Math.min(ids.length - 1, targetIdx));
+    if (idx < 0 || clamped === idx) return;
     const next = [...ids];
-    const [moved] = next.splice(fromIdx, 1);
-    const targetIdx = next.indexOf(targetEntryId);
-    const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
-    next.splice(insertIdx, 0, moved);
-    await reorderSessionEntries(activeSession.session_id, next);
-    await loadSessions();
-    void triggerAutoSync(activeSession.session_id);
+    const [moved] = next.splice(idx, 1);
+    next.splice(clamped, 0, moved);
+    await commitEntryOrder(activeSession.session_id, next);
   };
+
+  const handleDropEntry = useCallback(
+    async (
+      targetEntryId: string,
+      position: 'before' | 'after' = dragOverPosition,
+      explicitFromId?: string
+    ) => {
+      const fromId = explicitFromId;
+      setDragOverEntryId(null);
+      const current = activeSessionRef.current;
+      if (!current || !fromId || fromId === targetEntryId) {
+        return;
+      }
+      const ids = current.entries.map((e) => e.id);
+      const fromIdx = ids.indexOf(fromId);
+      if (fromIdx < 0 || !ids.includes(targetEntryId)) return;
+      const next = [...ids];
+      const [moved] = next.splice(fromIdx, 1);
+      const targetIdx = next.indexOf(targetEntryId);
+      const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+      next.splice(insertIdx, 0, moved);
+      await commitEntryOrder(current.session_id, next);
+    },
+    [commitEntryOrder, dragOverPosition]
+  );
+
+  const pointerDragEntryRef = useRef(pointerDragEntry);
+  pointerDragEntryRef.current = pointerDragEntry;
+  const mobileDragOverRef = useRef<{ id: string | null; pos: 'before' | 'after' }>({
+    id: dragOverEntryId,
+    pos: dragOverPosition,
+  });
+  mobileDragOverRef.current = { id: dragOverEntryId, pos: dragOverPosition };
+  const handleDropEntryRef = useRef(handleDropEntry);
+  handleDropEntryRef.current = handleDropEntry;
+
+  useEffect(() => {
+    if (!pointerDragEntry) return;
+    let rafId = 0;
+
+    const updateHoverTarget = (clientY: number) => {
+      const container = mainScrollRef.current;
+      if (!container) return;
+      const cards = Array.from(container.querySelectorAll<HTMLElement>('[data-entry-id]'));
+      let nextId: string | null = null;
+      let nextPos: 'before' | 'after' = 'before';
+      for (const card of cards) {
+        const rect = card.getBoundingClientRect();
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          nextId = card.dataset.entryId || null;
+          nextPos = clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+          break;
+        }
+      }
+      if (!nextId && cards.length > 0) {
+        const firstRect = cards[0].getBoundingClientRect();
+        const lastRect = cards[cards.length - 1].getBoundingClientRect();
+        if (clientY < firstRect.top) {
+          nextId = cards[0].dataset.entryId || null;
+          nextPos = 'before';
+        } else if (clientY > lastRect.bottom) {
+          nextId = cards[cards.length - 1].dataset.entryId || null;
+          nextPos = 'after';
+        }
+      }
+      mobileDragOverRef.current = { id: nextId, pos: nextPos };
+      setDragOverEntryId(nextId);
+      setDragOverPosition(nextPos);
+    };
+
+    const tickScroll = () => {
+      const current = pointerDragEntryRef.current;
+      const container = mainScrollRef.current;
+      if (!current?.active || !container) {
+        rafId = 0;
+        return;
+      }
+      const rect = container.getBoundingClientRect();
+      const edge = 60;
+      let delta = 0;
+      if (current.clientY < rect.top + edge) {
+        delta = -Math.max(4, Math.round(((rect.top + edge - current.clientY) / edge) * 14));
+      } else if (current.clientY > rect.bottom - edge) {
+        delta = Math.max(4, Math.round(((current.clientY - (rect.bottom - edge)) / edge) * 14));
+      }
+      if (delta !== 0) {
+        container.scrollTop += delta;
+        updateHoverTarget(current.clientY);
+      }
+      rafId = window.requestAnimationFrame(tickScroll);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const current = pointerDragEntryRef.current;
+      if (!current) return;
+      const becameActive = current.active || Math.abs(e.clientY - current.startY) > 4;
+      if (becameActive && !current.active) {
+        document.body.style.userSelect = 'none';
+        document.body.style.cursor = 'grabbing';
+        if (!rafId) rafId = window.requestAnimationFrame(tickScroll);
+      }
+      const nextDrag = {
+        ...current,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        active: becameActive,
+      };
+      pointerDragEntryRef.current = nextDrag;
+      setPointerDragEntry(nextDrag);
+      if (becameActive) {
+        updateHoverTarget(e.clientY);
+      }
+    };
+
+    const finishDrag = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      const current = pointerDragEntryRef.current;
+      const hover = mobileDragOverRef.current;
+      pointerDragEntryRef.current = null;
+      setPointerDragEntry(null);
+      setDragOverEntryId(null);
+      if (current?.active && hover.id && hover.id !== current.entryId) {
+        void handleDropEntryRef.current(hover.id, hover.pos, current.entryId);
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+    };
+  }, [Boolean(pointerDragEntry)]);
 
   const handleSaveVideoNote = async (opts: {
     blob?: Blob;
@@ -2224,7 +2386,10 @@ export function App() {
       </header>
 
       {/* Main Chronological Timeline */}
-      <main className="mx-auto min-h-0 w-full max-w-2xl flex-1 overflow-y-auto px-3 py-4">
+      <main
+        ref={mainScrollRef}
+        className="mx-auto min-h-0 w-full max-w-2xl flex-1 overflow-y-auto px-3 py-4"
+      >
         {activeSession && (
           <div className="mb-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span className="truncate font-mono">{activeSession.folder_name}</span>
@@ -2276,37 +2441,31 @@ export function App() {
         ) : (
           <div className="space-y-3">
             {activeSession.entries.map((entry, entryIdx) => {
-              const isDropTarget = dragOverEntryId === entry.id && draggedEntryId !== entry.id;
+              const isDraggingThis = Boolean(
+                pointerDragEntry?.active && pointerDragEntry.entryId === entry.id
+              );
+              const isDropTarget = Boolean(
+                pointerDragEntry?.active &&
+                  dragOverEntryId === entry.id &&
+                  pointerDragEntry.entryId !== entry.id
+              );
               return (
                 <article
                   key={entry.id}
                   data-entry-id={entry.id}
-                  draggable
-                  onDragStart={(e) => {
-                    e.dataTransfer.setData('text/plain', entry.id);
-                    e.dataTransfer.effectAllowed = 'move';
-                    setDraggedEntryId(entry.id);
-                  }}
                   onDragOver={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
                     const isExternalImageDrag =
-                      !draggedEntryId &&
                       entry.type === 'image_note' &&
                       (e.dataTransfer.types.includes('Files') ||
                         e.dataTransfer.types.includes('text/uri-list') ||
                         e.dataTransfer.types.includes('text/html'));
                     if (isExternalImageDrag) {
+                      e.preventDefault();
+                      e.stopPropagation();
                       setReplaceDropTargetId(entry.id);
-                      return;
                     }
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-                    setDragOverEntryId(entry.id);
-                    setDragOverPosition(pos);
                   }}
                   onDragLeave={(e) => {
-                    if (dragOverEntryId === entry.id) setDragOverEntryId(null);
                     if (
                       replaceDropTargetId === entry.id &&
                       !e.currentTarget.contains(e.relatedTarget as Node | null)
@@ -2315,9 +2474,15 @@ export function App() {
                     }
                   }}
                   onDrop={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (replaceDropTargetId === entry.id || (!draggedEntryId && entry.type === 'image_note' && (e.dataTransfer.files.length > 0 || e.dataTransfer.types.includes('text/uri-list') || e.dataTransfer.types.includes('text/html')))) {
+                    if (
+                      replaceDropTargetId === entry.id ||
+                      (entry.type === 'image_note' &&
+                        (e.dataTransfer.files.length > 0 ||
+                          e.dataTransfer.types.includes('text/uri-list') ||
+                          e.dataTransfer.types.includes('text/html')))
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
                       setReplaceDropTargetId(null);
                       void (async () => {
                         setReplacingCardId(entry.id);
@@ -2332,21 +2497,11 @@ export function App() {
                           setReplacingCardId(null);
                         }
                       })();
-                      return;
                     }
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pos = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-                    const fromId = e.dataTransfer.getData('text/plain') || undefined;
-                    void handleDropEntry(entry.id, pos, fromId);
-                  }}
-                  onDragEnd={() => {
-                    setDraggedEntryId(null);
-                    setDragOverEntryId(null);
-                    setReplaceDropTargetId(null);
                   }}
                   className={`overflow-hidden rounded-2xl border bg-white shadow-sm transition dark:bg-slate-900 ${
-                    draggedEntryId === entry.id
-                      ? 'opacity-50 border-amber-300'
+                    isDraggingThis
+                      ? 'opacity-50 border-amber-400 ring-2 ring-amber-300/60'
                       : replaceDropTargetId === entry.id
                       ? 'border-blue-500 ring-2 ring-blue-400/50'
                       : isDropTarget && dragOverPosition === 'before'
@@ -2358,44 +2513,44 @@ export function App() {
                 >
                   <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-3 py-2 dark:border-slate-800/80 dark:bg-slate-900">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        title="Kéo để sắp xếp lại vị trí"
-                        onTouchStart={() => {
-                          setDraggedEntryId(entry.id);
-                          setDragOverEntryId(null);
+                      <button
+                        type="button"
+                        disabled={activeSession.entries.length <= 1}
+                        onPointerDown={(e) => {
+                          if (e.pointerType === 'mouse' && e.button !== 0) return;
+                          if (activeSession.entries.length <= 1) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setPointerDragEntry({
+                            entryId: entry.id,
+                            entryIndex: entryIdx,
+                            startY: e.clientY,
+                            clientX: e.clientX,
+                            clientY: e.clientY,
+                            active: false,
+                          });
                         }}
-                        onTouchMove={(e) => {
-                          const t = e.touches[0];
-                          if (!t) return;
-                          const el = document
-                            .elementFromPoint(t.clientX, t.clientY)
-                            ?.closest('[data-entry-id]') as HTMLElement | null;
-                          const targetId = el?.dataset.entryId;
-                          if (!targetId || targetId === entry.id) {
-                            setDragOverEntryId(null);
-                            return;
-                          }
-                          const rect = el.getBoundingClientRect();
-                          const pos = t.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-                          setDragOverEntryId(targetId);
-                          setDragOverPosition(pos);
-                        }}
-                        onTouchEnd={() => {
-                          if (draggedEntryId && dragOverEntryId && draggedEntryId !== dragOverEntryId) {
-                            void handleDropEntry(dragOverEntryId, dragOverPosition, draggedEntryId);
-                          } else {
-                            setDraggedEntryId(null);
-                            setDragOverEntryId(null);
-                          }
-                        }}
-                        onTouchCancel={() => {
-                          setDraggedEntryId(null);
-                          setDragOverEntryId(null);
-                        }}
-                        className="inline-flex shrink-0 touch-none cursor-grab items-center rounded p-1 text-slate-400 active:cursor-grabbing active:text-amber-600"
+                        title="Kéo để sắp xếp lại vị trí sự kiện"
+                        className="inline-flex shrink-0 touch-none cursor-grab items-center rounded p-1 text-slate-500 hover:bg-amber-50 hover:text-amber-700 active:cursor-grabbing active:text-amber-600 disabled:cursor-default disabled:opacity-35"
                       >
                         <GripVertical className="h-4 w-4" />
-                      </span>
+                      </button>
+                      <select
+                        value={entryIdx + 1}
+                        disabled={activeSession.entries.length <= 1}
+                        onChange={(e) =>
+                          void handleMoveEntryToIndex(entry.id, Number(e.target.value) - 1)
+                        }
+                        aria-label={`Thứ tự sự kiện ${entryIdx + 1}`}
+                        title="Chọn vị trí thứ tự cho sự kiện này"
+                        className="shrink-0 rounded-md border border-amber-200 bg-amber-50 px-1 py-0.5 font-mono text-[11px] font-bold text-amber-800 hover:bg-amber-100 focus:border-amber-500 focus:outline-none disabled:opacity-60 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300"
+                      >
+                        {activeSession.entries.map((_, i) => (
+                          <option key={i + 1} value={i + 1}>
+                            #{i + 1}
+                          </option>
+                        ))}
+                      </select>
                       {entry.type === 'image_note' ? (
                         <ImageIcon className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                       ) : entry.type === 'video_note' ? (
@@ -2438,8 +2593,8 @@ export function App() {
                             type="button"
                             disabled={entryIdx === 0}
                             onClick={() => void handleMoveEntry(entry.id, -1)}
-                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-slate-800"
-                            title="Move up"
+                            className="rounded-lg p-1 text-slate-600 hover:bg-amber-50 hover:text-amber-700 disabled:opacity-25 dark:text-slate-300 dark:hover:bg-slate-800"
+                            title="Đưa lên trên"
                           >
                             <ArrowUp className="h-3.5 w-3.5" />
                           </button>
@@ -2447,8 +2602,8 @@ export function App() {
                             type="button"
                             disabled={entryIdx === activeSession.entries.length - 1}
                             onClick={() => void handleMoveEntry(entry.id, 1)}
-                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-slate-800"
-                            title="Move down"
+                            className="rounded-lg p-1 text-slate-600 hover:bg-amber-50 hover:text-amber-700 disabled:opacity-25 dark:text-slate-300 dark:hover:bg-slate-800"
+                            title="Đưa xuống dưới"
                           >
                             <ArrowDown className="h-3.5 w-3.5" />
                           </button>
@@ -2456,20 +2611,22 @@ export function App() {
                       )}
                       {entry.type === 'image_note' && (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenImageEditor(entry.id, true)}
-                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-amber-600 dark:hover:bg-slate-800"
-                            title="Cắt / Xoay / Vẽ chỉnh sửa ảnh"
-                          >
-                            <Crop className="h-3.5 w-3.5" />
-                          </button>
+                          {entry.image_file && (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenImageEditor(entry.id, true)}
+                              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-amber-600 dark:hover:bg-slate-800"
+                              title="Cắt / Xoay / Vẽ chỉnh sửa ảnh"
+                            >
+                              <Crop className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
                               setReplacingEntry({
                                 id: entry.id,
-                                imageUrl: imageUrls[entry.image_file],
+                                imageUrl: entry.image_file ? imageUrls[entry.image_file] : undefined,
                                 caption: entry.caption || '',
                               });
                             }}
@@ -2526,10 +2683,11 @@ export function App() {
                     </div>
                   ) : entry.type === 'image_note' ? (
                     <div className="relative">
-                      {imageUrls[entry.image_file] ? (
+                      {entry.image_file && imageUrls[entry.image_file] ? (
                         <button
                           type="button"
                           onClick={() => {
+                            if (!entry.image_file) return;
                             setLightboxUrl(imageUrls[entry.image_file]);
                             setLightboxEntryId(entry.id);
                           }}
@@ -2541,6 +2699,27 @@ export function App() {
                             className="max-h-72 w-full object-contain"
                           />
                         </button>
+                      ) : entry.image_url ? (
+                        <div className="border-t border-slate-100 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                              <Link2 className="h-3 w-3" />
+                              Link ảnh chia sẻ
+                            </span>
+                            <a
+                              href={entry.image_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950 shadow-2xs hover:bg-amber-400"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Mở ảnh
+                            </a>
+                          </div>
+                          <p className="mt-1.5 truncate font-mono text-[11px] text-slate-500">
+                            {entry.image_url}
+                          </p>
+                        </div>
                       ) : (
                         <div className="flex h-36 items-center justify-center bg-slate-100 text-xs text-slate-500 dark:bg-slate-950">
                           Loading {entry.image_file}...
@@ -3266,6 +3445,15 @@ export function App() {
             alt="Annotated preview"
             className="max-h-full max-w-full rounded-xl bg-white object-contain p-1 shadow-2xl"
           />
+        </div>
+      )}
+      {pointerDragEntry?.active && (
+        <div
+          style={{ left: pointerDragEntry.clientX + 12, top: pointerDragEntry.clientY + 12 }}
+          className="pointer-events-none fixed z-50 flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-2.5 py-1 text-xs font-bold text-amber-800 shadow-lg"
+        >
+          <GripVertical className="h-3.5 w-3.5 text-amber-600" />
+          Di chuyển sự kiện #{pointerDragEntry.entryIndex + 1}
         </div>
       )}
       </div>

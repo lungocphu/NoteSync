@@ -1052,6 +1052,7 @@ interface RawSessionEntry {
   timestamp: string;
   type: string;
   image_file?: string | null;
+  image_url?: string | null;
   video_file?: string | null;
   video_url?: string | null;
   mime_type?: string | null;
@@ -1080,7 +1081,10 @@ interface RawSessionJson {
 
 function desktopEntriesSignature(entries: RawSessionEntry[]): string {
   return entries
-    .map((e) => `${e.id}:${e.updated_at || ''}:${e.image_file || ''}:${e.video_file || ''}`)
+    .map(
+      (e) =>
+        `${e.id}:${e.updated_at || ''}:${e.image_file || ''}:${e.image_url || ''}:${e.video_file || ''}`
+    )
     .join('|');
 }
 
