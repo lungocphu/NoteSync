@@ -10,8 +10,13 @@ import {
 } from './services/otaUpdaterDesktop';
 import { useAppStore } from './store/useAppStore';
 import {
+  canAutoAuthDesktopDrive,
+  ensureFreshDesktopToken,
+  getDesktopAccountEmail,
   hasEverLinkedDesktopAuth,
-  hasStoredDesktopToken,
+  hasStoredDesktopRefreshToken,
+  hydrateDesktopAuthFromDisk,
+  shouldRefreshDesktopTokenSoon,
 } from './services/driveSyncDesktop';
 import {
   probeDesktopConnectivity,
@@ -305,12 +310,54 @@ export function App() {
     void initWatchFolder();
   }, [initWatchFolder]);
 
+  // Immediately hydrate persisted Google auth from disk on mount (independent of watchFolder)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await hydrateDesktopAuthFromDisk();
+      if (cancelled) return;
+      useAppStore.setState({
+        desktopAccountEmail: getDesktopAccountEmail(),
+        isGoogleLinked: hasEverLinkedDesktopAuth(),
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Proactive keep-alive: silently refresh access token before expiry
+  useEffect(() => {
+    const keepAliveTimer = window.setInterval(() => {
+      const st = useAppStore.getState();
+      if (st.connectivityState === 'offline' || !shouldRefreshDesktopTokenSoon()) return;
+      void ensureFreshDesktopToken().then((token) => {
+        if (!token) return;
+        const curr = useAppStore.getState();
+        if (curr.syncPhase === 'reauth') {
+          useAppStore.setState({
+            syncPhase: curr.dirtySessionIds.length > 0 ? 'pending' : 'idle',
+            isGoogleLinked: hasEverLinkedDesktopAuth(),
+            desktopAccountEmail: getDesktopAccountEmail(),
+          });
+        }
+      });
+    }, 4 * 60 * 1000);
+    return () => window.clearInterval(keepAliveTimer);
+  }, []);
+
   // Startup non-blocking connectivity check + auto-sync once watchFolder is ready
   useEffect(() => {
     if (!watchFolder || startupSyncedFolderRef.current === watchFolder) return;
     startupSyncedFolderRef.current = watchFolder;
     let cancelled = false;
     (async () => {
+      await hydrateDesktopAuthFromDisk();
+      if (cancelled) return;
+      useAppStore.setState({
+        desktopAccountEmail: getDesktopAccountEmail(),
+        isGoogleLinked: hasEverLinkedDesktopAuth(),
+      });
       const reachable = await probeDesktopConnectivity(undefined, 2_500);
       if (cancelled) return;
       const st = useAppStore.getState();
@@ -319,8 +366,22 @@ export function App() {
         return;
       }
       st.setConnectivityState('online');
+      if (hasStoredDesktopRefreshToken() && shouldRefreshDesktopTokenSoon()) {
+        const refreshedToken = await ensureFreshDesktopToken();
+        if (cancelled) return;
+        if (refreshedToken) {
+          const curr = useAppStore.getState();
+          useAppStore.setState({
+            desktopAccountEmail: getDesktopAccountEmail(),
+            isGoogleLinked: hasEverLinkedDesktopAuth(),
+            ...(curr.syncPhase === 'reauth'
+              ? { syncPhase: curr.dirtySessionIds.length > 0 ? 'pending' : 'idle' }
+              : {}),
+          });
+        }
+      }
       if (!st.autoSyncEnabled) return;
-      if (hasStoredDesktopToken()) {
+      if (canAutoAuthDesktopDrive()) {
         void st.triggerDesktopSync({ interactive: false, skipPull: false });
       } else if (hasEverLinkedDesktopAuth()) {
         useAppStore.setState({ syncPhase: 'reauth' });
@@ -358,9 +419,22 @@ export function App() {
             return;
           }
           st.setConnectivityState('online');
-          if (st.autoSyncEnabled && hasStoredDesktopToken()) {
+          if (shouldRefreshDesktopTokenSoon()) {
+            void ensureFreshDesktopToken().then((token) => {
+              if (!token) return;
+              const curr = useAppStore.getState();
+              if (curr.syncPhase === 'reauth') {
+                useAppStore.setState({
+                  syncPhase: curr.dirtySessionIds.length > 0 ? 'pending' : 'idle',
+                  isGoogleLinked: hasEverLinkedDesktopAuth(),
+                  desktopAccountEmail: getDesktopAccountEmail(),
+                });
+              }
+            });
+          }
+          if (st.autoSyncEnabled && canAutoAuthDesktopDrive()) {
             void st.triggerDesktopSync({ interactive: false, skipPull: false });
-          } else if (hasEverLinkedDesktopAuth() && !hasStoredDesktopToken()) {
+          } else if (hasEverLinkedDesktopAuth() && !canAutoAuthDesktopDrive()) {
             useAppStore.setState({ syncPhase: 'reauth' });
           }
         }, 200);
@@ -373,7 +447,20 @@ export function App() {
         reconnectSettleTimerRef.current = window.setTimeout(() => {
           reconnectSettleTimerRef.current = null;
           const st = useAppStore.getState();
-          if (st.autoSyncEnabled && hasStoredDesktopToken()) {
+          if (shouldRefreshDesktopTokenSoon()) {
+            void ensureFreshDesktopToken().then((token) => {
+              if (!token) return;
+              const curr = useAppStore.getState();
+              if (curr.syncPhase === 'reauth') {
+                useAppStore.setState({
+                  syncPhase: curr.dirtySessionIds.length > 0 ? 'pending' : 'idle',
+                  isGoogleLinked: hasEverLinkedDesktopAuth(),
+                  desktopAccountEmail: getDesktopAccountEmail(),
+                });
+              }
+            });
+          }
+          if (st.autoSyncEnabled && canAutoAuthDesktopDrive()) {
             void st.triggerDesktopSync({ interactive: false, skipPull: false });
           }
         }, 150);
@@ -386,8 +473,21 @@ export function App() {
             return;
           }
           st.setConnectivityState('online');
+          if (shouldRefreshDesktopTokenSoon()) {
+            void ensureFreshDesktopToken().then((token) => {
+              if (!token) return;
+              const curr = useAppStore.getState();
+              if (curr.syncPhase === 'reauth') {
+                useAppStore.setState({
+                  syncPhase: curr.dirtySessionIds.length > 0 ? 'pending' : 'idle',
+                  isGoogleLinked: hasEverLinkedDesktopAuth(),
+                  desktopAccountEmail: getDesktopAccountEmail(),
+                });
+              }
+            });
+          }
           if (!st.autoSyncEnabled || st.isDriveSyncing) return;
-          if (!hasStoredDesktopToken()) {
+          if (!canAutoAuthDesktopDrive()) {
             if (hasEverLinkedDesktopAuth()) {
               useAppStore.setState({ syncPhase: 'reauth' });
             }

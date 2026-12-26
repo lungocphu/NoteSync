@@ -46,6 +46,18 @@ const ACCESS_TOKEN_EXP_KEY = 'linelog_google_access_token_exp';
 const ACCOUNT_EMAIL_KEY = 'linelog_google_account_email';
 const AUTH_LINKED_KEY = 'linelog_google_auth_linked';
 const ANDROID_REDIRECT_URI = 'com.notesync.mobile:/oauth2redirect';
+const NOTESYNC_AUTH_BACKUP_DB = 'notesync_auth_backup_v1';
+const NOTESYNC_AUTH_BACKUP_STORE = 'kv';
+const NOTESYNC_AUTH_BACKUP_KEY = 'google_auth';
+
+interface MobileAuthBackup {
+  accessToken?: string;
+  accessTokenExp?: number;
+  refreshToken?: string;
+  email?: string;
+  authLinked?: boolean;
+  updatedAt: number;
+}
 
 const PROBE_TIMEOUT_MS = 4_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 8_000;
@@ -182,7 +194,9 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
+            hint?: string;
             callback: (resp: TokenResponse) => void;
+            error_callback?: (err: { type?: string; message?: string }) => void;
           }) => TokenClient;
           revoke: (token: string, done: () => void) => void;
         };
@@ -194,6 +208,117 @@ declare global {
 let cachedAccessToken: string | null = null;
 let tokenExpiresAt = 0;
 let inFlightRefreshPromise: Promise<string | null> | null = null;
+let inFlightBackupHydratePromise: Promise<boolean> | null = null;
+
+function openAuthBackupDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(NOTESYNC_AUTH_BACKUP_DB, 1);
+    req.onupgradeneeded = () => {
+      const idb = req.result;
+      if (!idb.objectStoreNames.contains(NOTESYNC_AUTH_BACKUP_STORE)) {
+        idb.createObjectStore(NOTESYNC_AUTH_BACKUP_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open auth backup DB'));
+  });
+}
+
+async function persistMobileAuthBackup(): Promise<void> {
+  try {
+    const expRaw = Number(localStorage.getItem(ACCESS_TOKEN_EXP_KEY) || '0');
+    const record: MobileAuthBackup = {
+      accessToken: localStorage.getItem(ACCESS_TOKEN_KEY) || undefined,
+      accessTokenExp: Number.isFinite(expRaw) && expRaw > 0 ? expRaw : undefined,
+      refreshToken: localStorage.getItem(REFRESH_TOKEN_KEY) || undefined,
+      email: localStorage.getItem(ACCOUNT_EMAIL_KEY) || undefined,
+      authLinked: localStorage.getItem(AUTH_LINKED_KEY) === '1',
+      updatedAt: Date.now(),
+    };
+    const idb = await openAuthBackupDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = idb.transaction(NOTESYNC_AUTH_BACKUP_STORE, 'readwrite');
+      tx.objectStore(NOTESYNC_AUTH_BACKUP_STORE).put(record, NOTESYNC_AUTH_BACKUP_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to write auth backup'));
+    });
+    idb.close();
+  } catch {
+    // Ignore backup errors (e.g. private browsing or restricted WebView)
+  }
+}
+
+async function clearMobileAuthBackup(): Promise<void> {
+  try {
+    const idb = await openAuthBackupDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = idb.transaction(NOTESYNC_AUTH_BACKUP_STORE, 'readwrite');
+      tx.objectStore(NOTESYNC_AUTH_BACKUP_STORE).delete(NOTESYNC_AUTH_BACKUP_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to delete auth backup'));
+    });
+    idb.close();
+  } catch {
+    // Ignore backup clear errors
+  }
+}
+
+export async function hydrateMobileAuthFromBackup(): Promise<boolean> {
+  if (inFlightBackupHydratePromise) {
+    return inFlightBackupHydratePromise;
+  }
+  inFlightBackupHydratePromise = (async () => {
+    try {
+      const idb = await openAuthBackupDb();
+      const data = await new Promise<MobileAuthBackup | undefined>((resolve, reject) => {
+        const tx = idb.transaction(NOTESYNC_AUTH_BACKUP_STORE, 'readonly');
+        const req = tx.objectStore(NOTESYNC_AUTH_BACKUP_STORE).get(NOTESYNC_AUTH_BACKUP_KEY);
+        req.onsuccess = () => resolve(req.result as MobileAuthBackup | undefined);
+        req.onerror = () => reject(req.error || new Error('Failed to read auth backup'));
+      });
+      idb.close();
+      if (!data || typeof data !== 'object') return false;
+
+      let changed = false;
+      if (data.refreshToken && !localStorage.getItem(REFRESH_TOKEN_KEY)) {
+        localStorage.setItem(REFRESH_TOKEN_KEY, data.refreshToken);
+        changed = true;
+      }
+      const localExp = Number(localStorage.getItem(ACCESS_TOKEN_EXP_KEY) || '0');
+      const backupExp = Number(data.accessTokenExp || 0);
+      if (data.accessToken && Number.isFinite(backupExp) && backupExp > Date.now() + 30_000) {
+        if (!localStorage.getItem(ACCESS_TOKEN_KEY) || backupExp > localExp) {
+          localStorage.setItem(ACCESS_TOKEN_KEY, data.accessToken);
+          localStorage.setItem(ACCESS_TOKEN_EXP_KEY, String(backupExp));
+          cachedAccessToken = data.accessToken;
+          tokenExpiresAt = backupExp;
+          changed = true;
+        }
+      }
+      if (data.email && !localStorage.getItem(ACCOUNT_EMAIL_KEY)) {
+        localStorage.setItem(ACCOUNT_EMAIL_KEY, data.email);
+        changed = true;
+      }
+      if (data.authLinked && localStorage.getItem(AUTH_LINKED_KEY) !== '1') {
+        localStorage.setItem(AUTH_LINKED_KEY, '1');
+        changed = true;
+      }
+      return changed;
+    } catch {
+      return false;
+    }
+  })();
+
+  try {
+    return await inFlightBackupHydratePromise;
+  } finally {
+    inFlightBackupHydratePromise = null;
+  }
+}
 
 try {
   const storedToken = localStorage.getItem(ACCESS_TOKEN_KEY);
@@ -224,6 +349,7 @@ function persistAccessToken(token: string, expiresInSec?: number): void {
   } catch {
     // Ignore storage quota errors
   }
+  void persistMobileAuthBackup();
 }
 
 function clearAccessToken(): void {
@@ -286,6 +412,16 @@ export function hasValidAccessToken(): boolean {
   return Boolean(cachedAccessToken && Date.now() < tokenExpiresAt - 30_000);
 }
 
+export function shouldRefreshMobileTokenSoon(leadTimeMs = 10 * 60 * 1000): boolean {
+  if (Capacitor.isNativePlatform()) {
+    const hasRefresh = Boolean(localStorage.getItem(REFRESH_TOKEN_KEY));
+    if (!hasRefresh) return false;
+    return !cachedAccessToken || Date.now() >= tokenExpiresAt - leadTimeMs;
+  }
+  if (!hasEverLinkedGoogleAuth()) return false;
+  return !cachedAccessToken || Date.now() >= tokenExpiresAt - leadTimeMs;
+}
+
 export function hasStoredGoogleAuth(): boolean {
   return hasValidAccessToken() || Boolean(localStorage.getItem(REFRESH_TOKEN_KEY));
 }
@@ -316,6 +452,7 @@ async function fetchAndCacheGoogleUserEmail(
     const email = data.user?.emailAddress?.trim() || '';
     if (email) {
       localStorage.setItem(ACCOUNT_EMAIL_KEY, email);
+      void persistMobileAuthBackup();
     }
     return email || getStoredGoogleEmail();
   } catch {
@@ -332,6 +469,7 @@ export function signOutGoogle(): void {
   localStorage.removeItem(ACCOUNT_EMAIL_KEY);
   localStorage.removeItem(AUTH_LINKED_KEY);
   clearCachedRootFolder();
+  void clearMobileAuthBackup();
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -395,6 +533,7 @@ async function refreshNativeAccessToken(
     persistAccessToken(data.access_token, data.expires_in);
     if (data.refresh_token) {
       localStorage.setItem(REFRESH_TOKEN_KEY, data.refresh_token);
+      void persistMobileAuthBackup();
     }
     return data.access_token;
   })();
@@ -546,6 +685,7 @@ async function requestNativeAndroidAccessToken(
     localStorage.setItem(REFRESH_TOKEN_KEY, tokenData.refresh_token);
   }
   localStorage.setItem(AUTH_LINKED_KEY, '1');
+  void persistMobileAuthBackup();
   void fetchAndCacheGoogleUserEmail(tokenData.access_token);
   return tokenData.access_token;
 }
@@ -579,22 +719,116 @@ export function requestGoogleAccessToken(
     );
   }
 
+  const hint = getStoredGoogleEmail() || undefined;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutMs = interactive ? 120_000 : 15_000;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    };
+    const onAbort = () => finishError(new SyncCancelledError());
+    const timer = window.setTimeout(() => {
+      finishError(
+        interactive
+          ? new Error('Google Sign-In timed out.')
+          : new AuthRequiredError('Google session expired — tap Reconnect to sync pending notes.')
+      );
+    }, timeoutMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const client = oauth2.initTokenClient({
       client_id: clientId,
       scope: DRIVE_SCOPE,
+      hint,
       callback: (resp: TokenResponse) => {
+        if (settled) return;
         if (resp.error || !resp.access_token) {
-          reject(new Error(resp.error_description || resp.error || 'OAuth sign-in failed'));
+          finishError(
+            interactive
+              ? new Error(resp.error_description || resp.error || 'OAuth sign-in failed')
+              : new AuthRequiredError(
+                  'Google session expired — tap Reconnect to sync pending notes.'
+                )
+          );
           return;
         }
+        settled = true;
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         persistAccessToken(resp.access_token, resp.expires_in);
         void fetchAndCacheGoogleUserEmail(resp.access_token);
         resolve(resp.access_token);
       },
+      error_callback: (err) => {
+        finishError(
+          interactive
+            ? new Error(err?.message || err?.type || 'OAuth sign-in failed')
+            : new AuthRequiredError(
+                'Google session expired — tap Reconnect to sync pending notes.'
+              )
+        );
+      },
     });
-    client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
+    try {
+      client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
+    } catch (err) {
+      finishError(
+        interactive
+          ? err instanceof Error
+            ? err
+            : new Error('OAuth sign-in failed')
+          : new AuthRequiredError('Google session expired — tap Reconnect to sync pending notes.')
+      );
+    }
   });
+}
+
+async function waitForGoogleGis(timeoutMs = 5_000, signal?: AbortSignal): Promise<boolean> {
+  if (window.google?.accounts?.oauth2) return true;
+  if (signal?.aborted) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+    if (window.google?.accounts?.oauth2) return true;
+  }
+  return Boolean(window.google?.accounts?.oauth2);
+}
+
+export async function refreshMobileSessionSilently(
+  signal?: AbortSignal
+): Promise<string | null> {
+  if (hasValidAccessToken() && !shouldRefreshMobileTokenSoon()) {
+    return cachedAccessToken;
+  }
+  if (Capacitor.isNativePlatform()) {
+    try {
+      return await refreshNativeAccessToken(getGoogleAndroidClientId(), signal);
+    } catch (err) {
+      if (err instanceof SyncCancelledError) throw err;
+      return null;
+    }
+  }
+  if (!hasEverLinkedGoogleAuth()) {
+    return null;
+  }
+  const gisReady = await waitForGoogleGis(5_000, signal);
+  if (signal?.aborted) {
+    throw new SyncCancelledError();
+  }
+  if (!gisReady) {
+    return null;
+  }
+  try {
+    return await requestGoogleAccessToken(false, signal);
+  } catch (err) {
+    if (err instanceof SyncCancelledError) throw err;
+    return null;
+  }
 }
 
 async function driveFetch(

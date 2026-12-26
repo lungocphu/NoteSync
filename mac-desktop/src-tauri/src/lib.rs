@@ -1542,6 +1542,170 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn desktop_google_auth_store_path() -> Result<PathBuf, String> {
+    let base = dirs::config_dir().ok_or_else(|| "Could not determine config directory".to_string())?;
+    Ok(base.join("NoteSync").join("google_auth.json"))
+}
+
+#[tauri::command]
+fn load_desktop_google_auth_store() -> Result<Option<String>, String> {
+    let path = desktop_google_auth_store_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    match fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) => Err(format!("Failed to read google_auth.json: {e}")),
+    }
+}
+
+#[tauri::command]
+fn save_desktop_google_auth_store(payload: String) -> Result<(), String> {
+    let path = desktop_google_auth_store_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create NoteSync config dir: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, payload.as_bytes())
+        .map_err(|e| format!("Failed to write temp google_auth.json: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("Failed to save google_auth.json: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_desktop_google_auth_store() -> Result<(), String> {
+    let path = desktop_google_auth_store_path()?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("Failed to remove google_auth.json: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_google_oauth_code_desktop(app: AppHandle, auth_url: String) -> Result<(), String> {
+    let (listener, my_gen) = bind_oauth_listener_42813()?;
+
+    let success_html = r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>NoteSync — Connected</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; background: #f8fafc; color: #0f172a; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }
+    .card { background:#ffffff; padding:32px; border-radius:20px; text-align:center; max-width:440px; border:1px solid #e2e8f0; box-shadow: 0 12px 32px rgba(15,23,42,0.08); }
+    .badge { width:48px; height:48px; margin:0 auto 14px; border-radius:14px; background:#d1fae5; color:#047857; display:flex; align-items:center; justify-content:center; font-size:24px; font-weight:800; }
+    h2 { margin:0 0 8px 0; font-size:20px; color:#0f172a; }
+    p { color:#475569; font-size:14px; line-height:1.5; margin:0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">✓</div>
+    <h2>Connected to Google Drive</h2>
+    <p>NoteSync saved your sign-in securely. You can close this tab and return to NoteSync.</p>
+  </div>
+</body>
+</html>"#;
+
+    let error_html = r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>NoteSync — Sign-In Cancelled</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; background: #f8fafc; color: #0f172a; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }
+    .card { background:#ffffff; padding:32px; border-radius:20px; text-align:center; max-width:440px; border:1px solid #e2e8f0; box-shadow: 0 12px 32px rgba(15,23,42,0.08); }
+    .badge { width:48px; height:48px; margin:0 auto 14px; border-radius:14px; background:#fee2e2; color:#b91c1c; display:flex; align-items:center; justify-content:center; font-size:24px; font-weight:800; }
+    h2 { margin:0 0 8px 0; font-size:20px; color:#0f172a; }
+    p { color:#475569; font-size:14px; line-height:1.5; margin:0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">!</div>
+    <h2>Sign-In Not Completed</h2>
+    <p>You can close this tab and return to NoteSync to try again.</p>
+  </div>
+</body>
+</html>"#;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        for _ in 0..10 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if OAUTH_SERVER_GEN.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+
+            if first_line.starts_with("GET /__supersede") {
+                break;
+            }
+            if first_line.starts_with("GET /favicon.ico") {
+                let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                continue;
+            }
+            if first_line.starts_with("GET /callback?") || first_line.starts_with("GET /callback ") {
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let query = path.split('?').nth(1).unwrap_or("");
+                let mut code = String::new();
+                let mut state = String::new();
+                let mut error = String::new();
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "code" => code = percent_decode(v),
+                            "state" => state = percent_decode(v),
+                            "error" => error = percent_decode(v),
+                            _ => {}
+                        }
+                    }
+                }
+                let html = if !code.is_empty() && error.is_empty() {
+                    success_html
+                } else {
+                    error_html
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let payload = serde_json::json!({
+                    "code": if code.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(code) },
+                    "state": if state.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(state) },
+                    "error": if error.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(error) },
+                });
+                let _ = app.emit("google-auth-code", payload);
+                break;
+            } else {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNot Found";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    spawn_open_url(&auth_url)?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn start_google_gemini_oauth_desktop(
     app: AppHandle,
@@ -3238,6 +3402,10 @@ pub fn run() {
             write_session_text_file,
             write_session_file_base64,
             start_google_oauth_desktop,
+            start_google_oauth_code_desktop,
+            load_desktop_google_auth_store,
+            save_desktop_google_auth_store,
+            clear_desktop_google_auth_store,
             start_google_gemini_oauth_desktop,
             open_external_url,
             shorten_url,

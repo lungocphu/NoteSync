@@ -10,9 +10,12 @@ import {
   Cloud,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Folder,
   FolderOpen,
   FolderPlus,
+  KeyRound,
   Loader2,
   Lock,
   LogOut,
@@ -39,13 +42,16 @@ import {
   createDesktopTeamFolder,
   type DriveTeamMember,
   getDesktopAuthorName,
+  getDesktopOAuthConfig,
   getDesktopTeamDisplayName,
   getDesktopTeamFolderSetting,
+  hasStoredDesktopRefreshToken,
   inviteDesktopTeamMember,
   listDesktopSharedTeamFolders,
   listDesktopTeamMembers,
   removeDesktopTeamMember,
   setDesktopAuthorName,
+  setDesktopOAuthConfig,
   setDesktopTeamFolderSetting,
   type SharedTeamFolder,
 } from '../services/driveSyncDesktop';
@@ -110,6 +116,15 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   } = useAppStore();
 
   const [showTeamConfig, setShowTeamConfig] = useState(false);
+  const [showDesktopOAuthConfig, setShowDesktopOAuthConfig] = useState(false);
+  const [oauthClientIdInput, setOauthClientIdInput] = useState(
+    () => getDesktopOAuthConfig().clientId
+  );
+  const [oauthClientSecretInput, setOauthClientSecretInput] = useState(
+    () => getDesktopOAuthConfig().clientSecret
+  );
+  const [showOAuthSecret, setShowOAuthSecret] = useState(false);
+  const [oauthConfigSavedMsg, setOauthConfigSavedMsg] = useState<string | null>(null);
   const [authorInput, setAuthorInput] = useState(() => getDesktopAuthorName());
   const [teamFolderInput, setTeamFolderInput] = useState(() => getDesktopTeamFolderSetting());
   const [newTeamName, setNewTeamName] = useState('');
@@ -132,6 +147,14 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
   useEffect(() => {
     void getDesktopAppVersion().then(setDesktopVersion);
   }, []);
+
+  useEffect(() => {
+    if (!showTeamConfig) return;
+    const cfg = getDesktopOAuthConfig();
+    setOauthClientIdInput(cfg.clientId);
+    setOauthClientSecretInput(cfg.clientSecret);
+    setOauthConfigSavedMsg(null);
+  }, [showTeamConfig]);
   const [newNoteTitle, setNewNoteTitle] = useState('');
   const [newNoteTopic, setNewNoteTopic] = useState('');
   const [newNoteShareToTeam, setNewNoteShareToTeam] = useState(true);
@@ -387,17 +410,17 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
       className="flex shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-slate-50 text-slate-800"
     >
       {/* Watch Folder & New Note Header */}
-      <div className="border-b border-slate-200 bg-white p-3">
-        <div className="mb-2.5 flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-amber-100 text-amber-600">
+      <div className="min-w-0 border-b border-slate-200 bg-white p-3">
+        <div className="mb-2.5 flex min-w-0 items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-600">
               <BookOpen className="h-3.5 w-3.5" />
             </span>
-            <span className="text-xs font-extrabold tracking-tight text-slate-900">
+            <span className="truncate text-xs font-extrabold tracking-tight text-slate-900">
               NoteSync
             </span>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={handleNewNote}
@@ -433,32 +456,34 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
         <button
           type="button"
           onClick={() => pickWatchFolder()}
-          className="flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 transition hover:border-amber-500 hover:bg-white"
+          className="flex w-full min-w-0 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 transition hover:border-amber-500 hover:bg-white"
         >
           <FolderOpen className="h-4 w-4 shrink-0 text-amber-500" />
-          <span className="truncate">
+          <span className="min-w-0 flex-1 truncate">
             {watchFolder ? watchFolder.split('/').slice(-2).join('/') : 'Select Notes Folder'}
           </span>
         </button>
 
         {/* Unified Sync Control Card */}
-        <div className="mt-2 space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/80 p-2">
-          <div className="flex items-center justify-between gap-1.5">
-            <SyncStatusPill
-              connectivityState={connectivityState}
-              syncPhase={syncPhase}
-              isGoogleLinked={isGoogleLinked}
-              pendingCount={
-                sessions.length > 0
-                  ? dirtySessionIds.filter((id) => sessions.some((s) => s.session_id === id)).length
-                  : dirtySessionIds.length
-              }
-              syncProgress={syncProgress}
-              lastSyncedAt={lastSyncedAt}
-              onSyncNow={handleDriveSync}
-              onCancelSync={cancelDesktopSync}
-              onReconnect={handleDriveSync}
-            />
+        <div className="mt-2 min-w-0 space-y-1.5 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/80 p-2">
+          <div className="flex min-w-0 items-center justify-between gap-1.5">
+            <div className="min-w-0 flex-1 overflow-hidden">
+              <SyncStatusPill
+                connectivityState={connectivityState}
+                syncPhase={syncPhase}
+                isGoogleLinked={isGoogleLinked}
+                pendingCount={
+                  sessions.length > 0
+                    ? dirtySessionIds.filter((id) => sessions.some((s) => s.session_id === id)).length
+                    : dirtySessionIds.length
+                }
+                syncProgress={syncProgress}
+                lastSyncedAt={lastSyncedAt}
+                onSyncNow={handleDriveSync}
+                onCancelSync={cancelDesktopSync}
+                onReconnect={handleDriveSync}
+              />
+            </div>
             <div className="flex shrink-0 items-center gap-1">
               {isDriveSyncing ? (
                 <button
@@ -491,8 +516,8 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-1 text-[10px] text-slate-500">
-            <span className="truncate">
+          <div className="flex min-w-0 items-center justify-between gap-1 text-[10px] text-slate-500">
+            <span className="min-w-0 flex-1 truncate">
               {desktopAccountEmail
                 ? desktopAccountEmail
                 : watchFolder
@@ -500,7 +525,7 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                   : 'No folder selected'}
             </span>
             {teamFolderInput ? (
-              <span className="shrink-0 truncate rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">
+              <span className="max-w-[55%] shrink-0 truncate rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">
                 Team: {getDesktopTeamDisplayName() || 'Shared'}
               </span>
             ) : (
@@ -1027,6 +1052,15 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                             ? desktopAccountEmail || 'Connected'
                             : 'Not connected yet'}
                       </div>
+                      <div className="mt-0.5 text-[10px] font-medium">
+                        {hasStoredDesktopRefreshToken() ? (
+                          <span className="text-emerald-700">Persistent auto-refresh active</span>
+                        ) : (
+                          <span className="text-amber-700">
+                            1h browser session — add Desktop OAuth below to stay signed in
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1061,6 +1095,91 @@ export const SessionsSidebar: React.FC<SessionsSidebarProps> = ({ width, onHide 
                     className="h-4 w-4 accent-amber-500"
                   />
                 </label>
+
+                <div className="border-t border-slate-200 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowDesktopOAuthConfig((v) => !v)}
+                    className="flex w-full items-center justify-between text-[11px] font-semibold text-slate-700 hover:text-slate-900"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <KeyRound className="h-3.5 w-3.5 text-amber-500" />
+                      Persistent Login (Desktop OAuth)
+                    </span>
+                    {showDesktopOAuthConfig ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                    )}
+                  </button>
+                  {showDesktopOAuthConfig && (
+                    <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
+                      <p className="text-[10px] leading-relaxed text-slate-500">
+                        Paste a Google Cloud OAuth &ldquo;Desktop app&rdquo; Client ID &amp; Secret
+                        to save a refresh token and stay signed in across app restarts.
+                      </p>
+                      <label className="block">
+                        <span className="mb-0.5 block text-[10px] font-semibold text-slate-600">
+                          Desktop Client ID
+                        </span>
+                        <input
+                          type="text"
+                          value={oauthClientIdInput}
+                          onChange={(e) => {
+                            setOauthClientIdInput(e.target.value);
+                            setOauthConfigSavedMsg(null);
+                          }}
+                          placeholder="xxxx.apps.googleusercontent.com"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-amber-500 focus:outline-none"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-0.5 block text-[10px] font-semibold text-slate-600">
+                          Desktop Client Secret
+                        </span>
+                        <div className="relative flex items-center">
+                          <input
+                            type={showOAuthSecret ? 'text' : 'password'}
+                            value={oauthClientSecretInput}
+                            onChange={(e) => {
+                              setOauthClientSecretInput(e.target.value);
+                              setOauthConfigSavedMsg(null);
+                            }}
+                            placeholder="GOCSPX-..."
+                            className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-2 pr-8 text-[11px] text-slate-900 focus:border-amber-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowOAuthSecret((v) => !v)}
+                            className="absolute right-2 text-slate-400 hover:text-slate-700"
+                            title={showOAuthSecret ? 'Hide secret' : 'Show secret'}
+                          >
+                            {showOAuthSecret ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </label>
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[10px] font-medium text-emerald-700">
+                          {oauthConfigSavedMsg || ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDesktopOAuthConfig(oauthClientIdInput, oauthClientSecretInput);
+                            setOauthConfigSavedMsg('Saved — click Reconnect once to activate');
+                          }}
+                          className="rounded-lg bg-slate-800 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-slate-700"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">

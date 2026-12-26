@@ -18,8 +18,37 @@ const DEFAULT_CLIENT_ID =
 
 const TOKEN_STORAGE_KEY = 'notesync_desktop_drive_token';
 const TOKEN_EXP_STORAGE_KEY = 'notesync_desktop_drive_token_exp';
+const REFRESH_TOKEN_STORAGE_KEY = 'notesync_desktop_drive_refresh_token';
+const DESKTOP_CLIENT_ID_KEY = 'notesync_desktop_oauth_client_id';
+const DESKTOP_CLIENT_SECRET_KEY = 'notesync_desktop_oauth_client_secret';
 const ACCOUNT_EMAIL_KEY = 'notesync_desktop_account_email';
 const AUTH_LINKED_KEY = 'notesync_desktop_auth_linked';
+const DESKTOP_OAUTH_REDIRECT_URI = 'http://127.0.0.1:42813/callback';
+const DESKTOP_OAUTH_SCOPE =
+  'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email';
+const TOKEN_REFRESH_TIMEOUT_MS = 12_000;
+
+interface PersistedDesktopAuthStore {
+  accessToken?: string;
+  accessTokenExp?: number;
+  refreshToken?: string;
+  email?: string;
+  authLinked?: boolean;
+  desktopClientId?: string;
+  desktopClientSecret?: string;
+  updatedAt?: number;
+}
+
+interface TokenEndpointResponse {
+  access_token?: string;
+  expires_in?: number;
+  refresh_token?: string;
+  error?: string;
+  error_description?: string;
+}
+
+let inFlightRefreshPromise: Promise<string | null> | null = null;
+let inFlightHydratePromise: Promise<boolean> | null = null;
 const NOTESYNC_ROOT_FOLDER_NAME = 'NoteSync';
 const CACHED_ROOT_FOLDER_KEY = 'notesync_desktop_cached_root_v2';
 const LEGACY_CACHED_ROOT_FOLDER_KEY = 'notesync_desktop_cached_root_v1';
@@ -405,6 +434,106 @@ export async function resolveDesktopSyncRootFolder(
   return resolvedId;
 }
 
+export function getDesktopOAuthConfig(): { clientId: string; clientSecret: string } {
+  const env = import.meta.env as Record<string, string | undefined>;
+  const savedClientId = (localStorage.getItem(DESKTOP_CLIENT_ID_KEY) || '').trim();
+  const savedClientSecret = (localStorage.getItem(DESKTOP_CLIENT_SECRET_KEY) || '').trim();
+  return {
+    clientId: savedClientId || (env.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim(),
+    clientSecret: savedClientSecret || (env.VITE_GOOGLE_DESKTOP_CLIENT_SECRET || '').trim(),
+  };
+}
+
+export function setDesktopOAuthConfig(clientId: string, clientSecret: string): void {
+  const id = clientId.trim();
+  const secret = clientSecret.trim();
+  if (id) {
+    localStorage.setItem(DESKTOP_CLIENT_ID_KEY, id);
+  } else {
+    localStorage.removeItem(DESKTOP_CLIENT_ID_KEY);
+  }
+  if (secret) {
+    localStorage.setItem(DESKTOP_CLIENT_SECRET_KEY, secret);
+  } else {
+    localStorage.removeItem(DESKTOP_CLIENT_SECRET_KEY);
+  }
+  void persistDesktopAuthToDisk();
+}
+
+export async function persistDesktopAuthToDisk(): Promise<void> {
+  try {
+    const expRaw = Number(localStorage.getItem(TOKEN_EXP_STORAGE_KEY) || '0');
+    const payload: PersistedDesktopAuthStore = {
+      accessToken: localStorage.getItem(TOKEN_STORAGE_KEY) || undefined,
+      accessTokenExp: Number.isFinite(expRaw) && expRaw > 0 ? expRaw : undefined,
+      refreshToken: localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) || undefined,
+      email: localStorage.getItem(ACCOUNT_EMAIL_KEY) || undefined,
+      authLinked: localStorage.getItem(AUTH_LINKED_KEY) === '1',
+      desktopClientId: localStorage.getItem(DESKTOP_CLIENT_ID_KEY) || undefined,
+      desktopClientSecret: localStorage.getItem(DESKTOP_CLIENT_SECRET_KEY) || undefined,
+      updatedAt: Date.now(),
+    };
+    await invoke('save_desktop_google_auth_store', { payload: JSON.stringify(payload) });
+  } catch {
+    // Ignore disk persistence errors when running outside Tauri or permission issues
+  }
+}
+
+export async function hydrateDesktopAuthFromDisk(): Promise<boolean> {
+  if (inFlightHydratePromise) {
+    return inFlightHydratePromise;
+  }
+  inFlightHydratePromise = (async () => {
+    try {
+      const raw = await invoke<string | null>('load_desktop_google_auth_store');
+      if (!raw) return false;
+      const data = JSON.parse(raw) as PersistedDesktopAuthStore;
+      if (!data || typeof data !== 'object') return false;
+
+      let changed = false;
+
+      if (data.desktopClientId && !localStorage.getItem(DESKTOP_CLIENT_ID_KEY)) {
+        localStorage.setItem(DESKTOP_CLIENT_ID_KEY, data.desktopClientId);
+        changed = true;
+      }
+      if (data.desktopClientSecret && !localStorage.getItem(DESKTOP_CLIENT_SECRET_KEY)) {
+        localStorage.setItem(DESKTOP_CLIENT_SECRET_KEY, data.desktopClientSecret);
+        changed = true;
+      }
+      if (data.refreshToken && !localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)) {
+        localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, data.refreshToken);
+        changed = true;
+      }
+      const localExp = Number(localStorage.getItem(TOKEN_EXP_STORAGE_KEY) || '0');
+      const diskExp = Number(data.accessTokenExp || 0);
+      if (data.accessToken && Number.isFinite(diskExp) && diskExp > Date.now() - 30_000) {
+        if (!localStorage.getItem(TOKEN_STORAGE_KEY) || diskExp > localExp) {
+          localStorage.setItem(TOKEN_STORAGE_KEY, data.accessToken);
+          localStorage.setItem(TOKEN_EXP_STORAGE_KEY, String(diskExp));
+          changed = true;
+        }
+      }
+      if (data.email && !localStorage.getItem(ACCOUNT_EMAIL_KEY)) {
+        localStorage.setItem(ACCOUNT_EMAIL_KEY, data.email);
+        changed = true;
+      }
+      if (data.authLinked && localStorage.getItem(AUTH_LINKED_KEY) !== '1') {
+        localStorage.setItem(AUTH_LINKED_KEY, '1');
+        changed = true;
+      }
+      return changed;
+    } catch {
+      return false;
+    }
+  })();
+
+  try {
+    return await inFlightHydratePromise;
+  } finally {
+    inFlightHydratePromise = null;
+  }
+}
+
 export function getStoredDesktopToken(): string | null {
   const token = localStorage.getItem(TOKEN_STORAGE_KEY);
   const exp = Number(localStorage.getItem(TOKEN_EXP_STORAGE_KEY) || '0');
@@ -418,12 +547,69 @@ export function hasStoredDesktopToken(): boolean {
   return Boolean(getStoredDesktopToken());
 }
 
+export function hasStoredDesktopRefreshToken(): boolean {
+  const rt = (localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) || '').trim();
+  const cfg = getDesktopOAuthConfig();
+  return Boolean(rt && cfg.clientId && cfg.clientSecret);
+}
+
+export function shouldRefreshDesktopTokenSoon(leadTimeMs = 10 * 60 * 1000): boolean {
+  if (!hasStoredDesktopRefreshToken()) return false;
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  const exp = Number(localStorage.getItem(TOKEN_EXP_STORAGE_KEY) || '0');
+  if (!token || !Number.isFinite(exp) || exp <= 0) return true;
+  return Date.now() >= exp - leadTimeMs;
+}
+
+export async function ensureFreshDesktopToken(signal?: AbortSignal): Promise<string | null> {
+  const existing = getStoredDesktopToken();
+  if (existing && !shouldRefreshDesktopTokenSoon()) {
+    return existing;
+  }
+  if (hasStoredDesktopRefreshToken()) {
+    try {
+      return await refreshDesktopDriveToken(signal);
+    } catch (err) {
+      if (err instanceof SyncCancelledError) {
+        throw err;
+      }
+      if (err instanceof OfflineError) {
+        return null;
+      }
+      return null;
+    }
+  }
+  return existing;
+}
+
+export function canAutoAuthDesktopDrive(): boolean {
+  return hasStoredDesktopToken() || hasStoredDesktopRefreshToken();
+}
+
 export function hasEverLinkedDesktopAuth(): boolean {
-  return hasStoredDesktopToken() || localStorage.getItem(AUTH_LINKED_KEY) === '1';
+  return (
+    hasStoredDesktopToken() ||
+    hasStoredDesktopRefreshToken() ||
+    localStorage.getItem(AUTH_LINKED_KEY) === '1'
+  );
 }
 
 export function getDesktopAccountEmail(): string {
   return (localStorage.getItem(ACCOUNT_EMAIL_KEY) || '').trim();
+}
+
+function persistDesktopTokens(accessToken: string, expiresInSec?: number, refreshToken?: string): void {
+  const expiresIn = Number.isFinite(expiresInSec) && (expiresInSec ?? 0) > 0 ? (expiresInSec as number) : 3500;
+  localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
+  localStorage.setItem(
+    TOKEN_EXP_STORAGE_KEY,
+    String(Date.now() + Math.max(60, expiresIn - 60) * 1000)
+  );
+  if (refreshToken && refreshToken.trim()) {
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken.trim());
+  }
+  localStorage.setItem(AUTH_LINKED_KEY, '1');
+  void persistDesktopAuthToDisk();
 }
 
 export function clearDesktopToken(): void {
@@ -434,9 +620,80 @@ export function clearDesktopToken(): void {
 export function clearDesktopAuth(fullDisconnect = false): void {
   clearDesktopToken();
   if (fullDisconnect) {
+    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
     localStorage.removeItem(ACCOUNT_EMAIL_KEY);
     localStorage.removeItem(AUTH_LINKED_KEY);
     clearCachedDesktopRootFolder();
+    void persistDesktopAuthToDisk();
+  }
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function generateDesktopPkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  const verifier = base64UrlEncode(randomBytes);
+  const encoded = new TextEncoder().encode(verifier);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  const challenge = base64UrlEncode(new Uint8Array(digest));
+  return { verifier, challenge };
+}
+
+export async function refreshDesktopDriveToken(signal?: AbortSignal): Promise<string | null> {
+  if (inFlightRefreshPromise) {
+    return inFlightRefreshPromise;
+  }
+  const refreshToken = (localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY) || '').trim();
+  const { clientId, clientSecret } = getDesktopOAuthConfig();
+  if (!refreshToken || !clientId || !clientSecret) return null;
+
+  inFlightRefreshPromise = (async () => {
+    const body = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    });
+    const res = await fetchWithTimeout(
+      'https://oauth2.googleapis.com/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      },
+      TOKEN_REFRESH_TIMEOUT_MS,
+      signal
+    );
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as TokenEndpointResponse;
+      if (
+        res.status === 400 &&
+        (errData.error === 'invalid_grant' || errData.error === 'unauthorized_client')
+      ) {
+        localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+        clearDesktopToken();
+        void persistDesktopAuthToDisk();
+        return null;
+      }
+      throw new OfflineError('Unable to refresh Google session right now — will retry');
+    }
+    const data = (await res.json()) as TokenEndpointResponse;
+    if (!data.access_token) return null;
+    persistDesktopTokens(data.access_token, data.expires_in, data.refresh_token);
+    return data.access_token;
+  })();
+
+  try {
+    return await inFlightRefreshPromise;
+  } finally {
+    inFlightRefreshPromise = null;
   }
 }
 
@@ -458,11 +715,130 @@ export async function fetchAndCacheDesktopEmail(
     const email = data.user?.emailAddress?.trim() || '';
     if (email) {
       localStorage.setItem(ACCOUNT_EMAIL_KEY, email);
+      void persistDesktopAuthToDisk();
     }
     return email || getDesktopAccountEmail();
   } catch {
     return getDesktopAccountEmail();
   }
+}
+
+async function authorizeDesktopDriveWithPkce(
+  clientId: string,
+  clientSecret: string,
+  savedEmail: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const { verifier, challenge } = await generateDesktopPkcePair();
+  const stateBytes = new Uint8Array(16);
+  crypto.getRandomValues(stateBytes);
+  const expectedState = base64UrlEncode(stateBytes);
+
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', clientId);
+  authUrl.searchParams.set('redirect_uri', DESKTOP_OAUTH_REDIRECT_URI);
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('scope', DESKTOP_OAUTH_SCOPE);
+  authUrl.searchParams.set('code_challenge', challenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
+  authUrl.searchParams.set('access_type', 'offline');
+  authUrl.searchParams.set('prompt', 'consent');
+  authUrl.searchParams.set('state', expectedState);
+  if (savedEmail) {
+    authUrl.searchParams.set('login_hint', savedEmail);
+  }
+
+  const code = await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let unlisten: (() => void) | undefined;
+
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
+      unlisten?.();
+    };
+
+    const onAbort = () => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new SyncCancelledError());
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timeout = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('Google sign-in timed out. Please try again.'));
+      }
+    }, 120_000);
+
+    listen<{ code?: string | null; state?: string | null; error?: string | null }>(
+      'google-auth-code',
+      (event) => {
+        if (settled) return;
+        const payload = event.payload || {};
+        settled = true;
+        cleanup();
+        if (payload.error) {
+          reject(new Error(`Google sign-in failed: ${payload.error}`));
+          return;
+        }
+        if (payload.state && payload.state !== expectedState) {
+          reject(new Error('Google sign-in state mismatch. Please try again.'));
+          return;
+        }
+        if (!payload.code) {
+          reject(new Error('Google sign-in did not return an authorization code.'));
+          return;
+        }
+        resolve(payload.code);
+      }
+    )
+      .then((fn) => {
+        unlisten = fn;
+        return invoke('start_google_oauth_code_desktop', { authUrl: authUrl.toString() });
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      });
+  });
+
+  const tokenBody = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    code,
+    code_verifier: verifier,
+    grant_type: 'authorization_code',
+    redirect_uri: DESKTOP_OAUTH_REDIRECT_URI,
+  });
+
+  const tokenRes = await fetchWithTimeout(
+    'https://oauth2.googleapis.com/token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: tokenBody.toString(),
+    },
+    DRIVE_JSON_TIMEOUT_MS,
+    signal
+  );
+  const tokenData = (await tokenRes.json().catch(() => ({}))) as TokenEndpointResponse;
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(
+      tokenData.error_description || tokenData.error || 'Failed to exchange Google auth code.'
+    );
+  }
+
+  persistDesktopTokens(tokenData.access_token, tokenData.expires_in, tokenData.refresh_token);
+  void fetchAndCacheDesktopEmail(tokenData.access_token);
+  return tokenData.access_token;
 }
 
 export async function authorizeDesktopDrive(
@@ -475,11 +851,25 @@ export async function authorizeDesktopDrive(
   const existing = getStoredDesktopToken();
   if (existing) return existing;
 
+  if (hasStoredDesktopRefreshToken()) {
+    const refreshed = await refreshDesktopDriveToken(signal);
+    if (refreshed) return refreshed;
+  }
+
   if (!interactive) {
     throw new AuthRequiredError('Google session expired — click Reconnect to sync.');
   }
 
   const savedEmail = getDesktopAccountEmail();
+  const desktopOAuth = getDesktopOAuthConfig();
+  if (desktopOAuth.clientId && desktopOAuth.clientSecret) {
+    return authorizeDesktopDriveWithPkce(
+      desktopOAuth.clientId,
+      desktopOAuth.clientSecret,
+      savedEmail,
+      signal
+    );
+  }
 
   return new Promise<string>((resolve, reject) => {
     let settled = false;
@@ -517,12 +907,7 @@ export async function authorizeDesktopDrive(
       window.clearTimeout(timeout);
       signal?.removeEventListener('abort', onAbort);
       unlisten?.();
-      localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      localStorage.setItem(
-        TOKEN_EXP_STORAGE_KEY,
-        String(Date.now() + Math.max(60, expiresIn - 60) * 1000)
-      );
-      localStorage.setItem(AUTH_LINKED_KEY, '1');
+      persistDesktopTokens(token, expiresIn);
       void fetchAndCacheDesktopEmail(token);
       resolve(token);
     })
@@ -551,13 +936,20 @@ async function driveFetch(
   token: string,
   init: RequestInit = {},
   timeoutMs = DRIVE_JSON_TIMEOUT_MS,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowRetryAfterRefresh = true
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   const res = await fetchWithTimeout(url, { ...init, headers }, timeoutMs, signal);
   if (res.status === 401) {
     clearDesktopToken();
+    if (allowRetryAfterRefresh && hasStoredDesktopRefreshToken()) {
+      const refreshed = await refreshDesktopDriveToken(signal);
+      if (refreshed) {
+        return driveFetch(url, refreshed, init, timeoutMs, signal, false);
+      }
+    }
     throw new AuthRequiredError('Google session expired — click Reconnect to continue syncing.');
   }
   if (!res.ok) {

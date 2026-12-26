@@ -119,10 +119,13 @@ import {
   getStoredGoogleEmail,
   hasEverLinkedGoogleAuth,
   hasStoredGoogleAuth,
+  hydrateMobileAuthFromBackup,
   isInternetReachable,
   OfflineError,
+  refreshMobileSessionSilently,
   requestGoogleAccessToken,
   sessionNeedsUpload,
+  shouldRefreshMobileTokenSoon,
   SyncCancelledError,
   syncSessionToDrive,
 } from './services/driveSync';
@@ -339,6 +342,46 @@ export function App() {
     localStorage.setItem('linelog_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  // Restore persisted Google auth from IndexedDB backup on mount and silently refresh if needed
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const restored = await hydrateMobileAuthFromBackup();
+      if (cancelled) return;
+      if (restored || hasStoredGoogleAuth() || hasEverLinkedGoogleAuth()) {
+        setIsSignedIn(hasStoredGoogleAuth());
+        setAccountEmail(getStoredGoogleEmail());
+      }
+      if (navigator.onLine && shouldRefreshMobileTokenSoon()) {
+        const token = await refreshMobileSessionSilently();
+        if (cancelled) return;
+        if (token) {
+          setIsSignedIn(true);
+          setNeedsReauth(false);
+          setAccountEmail(getStoredGoogleEmail());
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Proactive keep-alive: silently refresh access token before expiry while app is visible
+  useEffect(() => {
+    const keepAliveTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isOnlineRef.current || !shouldRefreshMobileTokenSoon()) return;
+      void refreshMobileSessionSilently().then((token) => {
+        if (!token) return;
+        setIsSignedIn(true);
+        setNeedsReauth(false);
+        setAccountEmail(getStoredGoogleEmail());
+      });
+    }, 4 * 60 * 1000);
+    return () => window.clearInterval(keepAliveTimer);
+  }, []);
+
   const showToast = useCallback((msg: string) => {
     setSyncToast(msg);
     if (syncToastTimerRef.current !== null) {
@@ -492,8 +535,16 @@ export function App() {
           isOnlineRef.current = true;
           setIsOnline(true);
           setConnectivityState('online');
-          reconnectSettleTimerRef.current = window.setTimeout(() => {
+          reconnectSettleTimerRef.current = window.setTimeout(async () => {
             reconnectSettleTimerRef.current = null;
+            if (shouldRefreshMobileTokenSoon()) {
+              const token = await refreshMobileSessionSilently();
+              if (token) {
+                setIsSignedIn(true);
+                setNeedsReauth(false);
+                setAccountEmail(getStoredGoogleEmail());
+              }
+            }
             void triggerAutoSync(undefined, {
               forceFullSync: true,
               skipNavigatorCheck: true,
@@ -510,6 +561,14 @@ export function App() {
             isOnlineRef.current = true;
             setIsOnline(true);
             setConnectivityState('online');
+            if (shouldRefreshMobileTokenSoon()) {
+              const token = await refreshMobileSessionSilently();
+              if (token) {
+                setIsSignedIn(true);
+                setNeedsReauth(false);
+                setAccountEmail(getStoredGoogleEmail());
+              }
+            }
             void triggerAutoSync(undefined, {
               forceFullSync: true,
               skipNavigatorCheck: true,
@@ -559,6 +618,14 @@ export function App() {
           setConnectivityState('online');
           retryAttemptRef.current = 0;
           clearRetryTimer();
+          if (shouldRefreshMobileTokenSoon()) {
+            const token = await refreshMobileSessionSilently();
+            if (token) {
+              setIsSignedIn(true);
+              setNeedsReauth(false);
+              setAccountEmail(getStoredGoogleEmail());
+            }
+          }
           void triggerAutoSync(undefined, {
             forceFullSync: needsFullSyncOnReconnectRef.current,
             skipNavigatorCheck: true,

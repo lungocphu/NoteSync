@@ -3,12 +3,12 @@ import { invoke } from '@tauri-apps/api/core';
 import type { SessionDetail, SessionSummary } from '../types';
 import {
   AuthRequiredError,
+  canAutoAuthDesktopDrive,
   clearDesktopAuth,
   getDesktopAccountEmail,
   getDesktopAuthorName,
   getDesktopTeamDisplayName,
   hasEverLinkedDesktopAuth,
-  hasStoredDesktopToken,
   OfflineError,
   SyncCancelledError,
   syncDesktopWithGoogleDrive,
@@ -384,7 +384,7 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 
   const scheduleRetry = () => {
-    if (!get().autoSyncEnabled || !hasStoredDesktopToken()) return;
+    if (!get().autoSyncEnabled || !canAutoAuthDesktopDrive()) return;
     clearRetryTimer();
     const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)];
     retryAttempt += 1;
@@ -414,7 +414,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     if (!state.autoSyncEnabled) return;
-    if (!hasStoredDesktopToken() && !hasEverLinkedDesktopAuth()) return;
+    if (!canAutoAuthDesktopDrive() && !hasEverLinkedDesktopAuth()) return;
 
     if (editSyncDebounceTimer !== null) {
       window.clearTimeout(editSyncDebounceTimer);
