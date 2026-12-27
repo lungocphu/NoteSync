@@ -170,8 +170,9 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
   showAddImageModalRef.current = showAddImageModal;
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [videoModalPreset, setVideoModalPreset] = useState<{
-    mode?: 'file' | 'link';
+    mode?: 'file' | 'link' | 'zalo';
     url?: string;
+    videoFile?: File;
     caption?: string;
     sourceBanner?: string | null;
   } | null>(null);
@@ -579,6 +580,26 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
     setReplaceDropTargetId(null);
     if (!activeSession || replacingEntry || showAddImageModal || showVideoModal) return;
     if (!isExternalImageDrag(e.dataTransfer)) return;
+
+    // Check for dropped short video file before image drop fallback
+    const droppedVideoFile = Array.from(e.dataTransfer.files || []).find((f) =>
+      f.type.startsWith('video/')
+    );
+    if (droppedVideoFile) {
+      if (droppedVideoFile.size > 50 * 1024 * 1024) {
+        setReplaceErrorToast(
+          'Video quá lớn (> 50 MB). Hãy chọn video ngắn hơn hoặc dán link Google Photos.'
+        );
+        return;
+      }
+      setVideoModalPreset({
+        mode: 'file',
+        videoFile: droppedVideoFile,
+        sourceBanner: `Đã nhận video kéo thả: ${droppedVideoFile.name}`,
+      });
+      setShowVideoModal(true);
+      return;
+    }
 
     // Check for dragged video link (YouTube / direct video) before image drop fallback
     if (e.dataTransfer.files.length === 0) {
@@ -1980,6 +2001,7 @@ export const FieldLogViewer: React.FC<FieldLogViewerProps> = ({
         <VideoNoteModal
           initialMode={videoModalPreset?.mode}
           initialUrl={videoModalPreset?.url}
+          initialVideoFile={videoModalPreset?.videoFile}
           initialCaption={videoModalPreset?.caption}
           sourceBanner={videoModalPreset?.sourceBanner}
           onClose={() => {

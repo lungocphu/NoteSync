@@ -7,11 +7,17 @@ import {
   ExternalLink,
   Film,
   Link2,
+  MessageCircle,
   Sparkles,
   Upload,
   Video,
   X,
 } from 'lucide-react';
+import {
+  activateZaloApp,
+  loadZaloVideoAsFile,
+  type ZaloMediaItem,
+} from '../services/imageImportDesktop';
 import {
   extractVideoUrlFromText,
   formatBytesCompact,
@@ -20,10 +26,12 @@ import {
   normalizeVideoLinkInput,
 } from '../services/videoLinkService';
 import { EmbeddedVideoPlayer } from './EmbeddedVideoPlayer';
+import { ZaloMediaPickerPanel } from './ZaloMediaPickerPanel';
 
 interface VideoNoteModalProps {
-  initialMode?: 'file' | 'link';
+  initialMode?: 'file' | 'link' | 'zalo';
   initialUrl?: string;
+  initialVideoFile?: File;
   initialCaption?: string;
   sourceBanner?: string | null;
   onClose: () => void;
@@ -37,12 +45,17 @@ interface VideoNoteModalProps {
 const MAX_VIDEO_MB = 50;
 const MODE_STORAGE_KEY = 'notesync_desktop_video_modal_last_mode';
 
-function getDefaultMode(initialMode?: 'file' | 'link', initialUrl?: string): 'file' | 'link' {
+function getDefaultMode(
+  initialMode?: 'file' | 'link' | 'zalo',
+  initialUrl?: string,
+  initialVideoFile?: File
+): 'file' | 'link' | 'zalo' {
   if (initialMode) return initialMode;
+  if (initialVideoFile) return 'file';
   if (initialUrl?.trim()) return 'link';
   try {
     const saved = localStorage.getItem(MODE_STORAGE_KEY);
-    if (saved === 'file' || saved === 'link') return saved;
+    if (saved === 'file' || saved === 'link' || saved === 'zalo') return saved;
   } catch {
     // ignore
   }
@@ -69,15 +82,16 @@ export async function readDesktopClipboardText(): Promise<string> {
 export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
   initialMode,
   initialUrl,
+  initialVideoFile,
   initialCaption,
   sourceBanner,
   onClose,
   onSave,
 }) => {
-  const [mode, setMode] = useState<'file' | 'link'>(() =>
-    getDefaultMode(initialMode, initialUrl)
+  const [mode, setMode] = useState<'file' | 'link' | 'zalo'>(() =>
+    getDefaultMode(initialMode, initialUrl, initialVideoFile)
   );
-  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoFile, setVideoFile] = useState<File | null>(() => initialVideoFile || null);
   const [videoLinkInput, setVideoLinkInput] = useState(() =>
     initialUrl ? normalizeVideoLinkInput(initialUrl) : ''
   );
@@ -248,9 +262,23 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
     }
   };
 
+  const handleSelectZaloVideo = async (item: ZaloMediaItem) => {
+    setError(null);
+    const file = await loadZaloVideoAsFile(item);
+    setVideoFile(file);
+    setMode('file');
+    setAutoDetectedNote(`Đã nạp video từ Zalo: ${file.name} (${formatBytesCompact(file.size)})`);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (mode === 'zalo') {
+      if (!videoFile) {
+        setError('Hãy chọn 1 video ngắn từ danh sách Zalo.');
+        return;
+      }
+    }
     if (mode === 'file' && !videoFile) {
       setError('Hãy chọn 1 file video ngắn.');
       return;
@@ -263,7 +291,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
     setSaving(true);
     try {
       await onSave({
-        videoFile: mode === 'file' ? videoFile || undefined : undefined,
+        videoFile: mode !== 'link' ? videoFile || undefined : undefined,
         videoUrl: mode === 'link' ? cleanUrl : undefined,
         caption,
       });
@@ -301,7 +329,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
         }}
         onDrop={handleDrop}
         onSubmit={handleSubmit}
-        className={`w-full max-w-md space-y-3 rounded-2xl border bg-white p-4 text-xs text-slate-900 shadow-2xl transition ${
+        className={`w-full max-w-lg space-y-3 rounded-2xl border bg-white p-4 text-xs text-slate-900 shadow-2xl transition ${
           isDraggingOver ? 'border-blue-500 ring-2 ring-blue-200' : 'border-slate-200'
         }`}
       >
@@ -327,21 +355,36 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-1.5">
           <button
             type="button"
             onClick={() => {
               setMode('link');
               setError(null);
             }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-bold transition ${
+            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
               mode === 'link'
                 ? 'border-blue-500 bg-blue-50 text-blue-800'
                 : 'border-slate-200 bg-slate-50 text-slate-600'
             }`}
           >
-            <Link2 className="h-3.5 w-3.5" />
-            Google Photos / Link
+            <Link2 className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Photos / Link</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('zalo');
+              setError(null);
+            }}
+            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
+              mode === 'zalo'
+                ? 'border-blue-600 bg-blue-50 text-blue-800'
+                : 'border-slate-200 bg-slate-50 text-slate-600'
+            }`}
+          >
+            <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Từ Zalo</span>
           </button>
           <button
             type="button"
@@ -349,14 +392,14 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
               setMode('file');
               setError(null);
             }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-bold transition ${
+            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
               mode === 'file'
                 ? 'border-purple-500 bg-purple-50 text-purple-800'
                 : 'border-slate-200 bg-slate-50 text-slate-600'
             }`}
           >
-            <Upload className="h-3.5 w-3.5" />
-            Từ máy tính
+            <Upload className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Từ máy tính</span>
           </button>
         </div>
 
@@ -437,6 +480,16 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
               <EmbeddedVideoPlayer url={cleanPreviewUrl} compact />
             )}
           </div>
+        ) : mode === 'zalo' ? (
+          <ZaloMediaPickerPanel
+            kind="video"
+            onSelectVideo={handleSelectZaloVideo}
+            onOpenZaloAndWatch={() => {
+              void activateZaloApp().catch((err) =>
+                setError(err instanceof Error ? err.message : String(err))
+              );
+            }}
+          />
         ) : (
           <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-4 text-center hover:border-purple-400">
             <Film className="h-5 w-5 text-purple-600" />
@@ -490,7 +543,7 @@ export const VideoNoteModal: React.FC<VideoNoteModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving || (mode === 'file' ? !videoFile : !cleanPreviewUrl)}
+            disabled={saving || (mode === 'link' ? !cleanPreviewUrl : !videoFile)}
             className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-bold text-slate-950 shadow-2xs hover:bg-amber-400 disabled:opacity-40"
           >
             {saving ? 'Đang lưu...' : 'Chèn Video'}

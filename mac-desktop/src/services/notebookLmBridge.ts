@@ -1,9 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { SessionDetail, SessionSummary } from '../types';
-import type { SavedDeepAnalysis, TopicNotebookRecord } from '../types/report';
+import type { LocalSopDocument, SavedDeepAnalysis, TopicNotebookRecord } from '../types/report';
 import { downscaleDataUrlForAI } from './aiClient';
-import { upsertLivingGoogleDoc, upsertLivingGoogleSheet } from './driveSyncDesktop';
-import { loadTopicNotebooksStore, upsertTopicNotebook } from './reportStorage';
+import {
+  upsertLivingGoogleDoc,
+  upsertLivingGoogleSheet,
+  upsertLivingMarkdownFile,
+} from './driveSyncDesktop';
+import { loadLocalSops, loadTopicNotebooksStore, upsertTopicNotebook } from './reportStorage';
 
 export function normalizeTopicKey(topic?: string | null): string {
   const trimmed = (topic || '').trim();
@@ -290,6 +294,121 @@ export function compileTopicTablesCsv(details: SessionDetail[]): {
   };
 }
 
+export function compileTopicFullMarkdown(opts: {
+  topicLabel: string;
+  details: SessionDetail[];
+  localSops?: LocalSopDocument[];
+}): string {
+  const sorted = [...opts.details].sort((a, b) =>
+    (a.created_at || '').localeCompare(b.created_at || '')
+  );
+  const parts: string[] = [];
+  parts.push(`# NoteSync Context: ${opts.topicLabel}`);
+  parts.push(`- Cập nhật lúc: ${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC`);
+  parts.push(`- Số phiên ghi chú: ${sorted.length}`);
+  if (opts.localSops?.length) {
+    parts.push(`- Tài liệu SOP nội bộ: ${opts.localSops.length}`);
+  }
+  parts.push('');
+
+  if (opts.localSops?.length) {
+    parts.push('## Tài liệu SOP / Tiêu chuẩn tham chiếu');
+    for (const sop of opts.localSops) {
+      if (!sop.textContent.trim()) continue;
+      parts.push(`### SOP: ${sop.fileName}`);
+      parts.push(sop.textContent.trim().slice(0, 8000));
+      parts.push('');
+    }
+  }
+
+  for (const d of sorted) {
+    parts.push('---');
+    parts.push(formatSessionDetailAsMarkdown(d));
+  }
+  return parts.join('\n');
+}
+
+export async function prepareExternalAiContextBundle(opts: {
+  watchFolder: string | null;
+  topicKey: string;
+  topicLabel: string;
+  sessions: SessionSummary[];
+  revealInFinder?: boolean;
+}): Promise<{
+  mdPath: string;
+  csvPath?: string;
+  folderPath: string;
+  clipboardText: string;
+  sessionCount: number;
+  tableCount: number;
+  truncatedForClipboard: boolean;
+}> {
+  const details: SessionDetail[] = [];
+  const sortedSummaries = [...opts.sessions].sort((a, b) =>
+    (b.updated_at || '').localeCompare(a.updated_at || '')
+  );
+  for (const s of sortedSummaries) {
+    try {
+      const d = await invoke<SessionDetail>('load_session_detail', {
+        sessionPath: s.session_path,
+      });
+      details.push(d);
+    } catch {
+      // Skip unreadable session
+    }
+  }
+  if (details.length === 0) {
+    throw new Error('Không có ghi chú nào trong chủ đề này để xuất dữ liệu.');
+  }
+
+  const localSops = await loadLocalSops(opts.watchFolder, opts.topicKey);
+  const markdownContent = compileTopicFullMarkdown({
+    topicLabel: opts.topicLabel,
+    details,
+    localSops,
+  });
+  const { csv, tableCount } = compileTopicTablesCsv(details);
+
+  const exported = await invoke<{
+    md_path: string;
+    csv_path?: string | null;
+    folder_path: string;
+  }>('export_ai_context_bundle', {
+    watchFolder: opts.watchFolder,
+    topicLabel: opts.topicLabel,
+    markdownContent,
+    csvContent: tableCount > 0 ? csv : null,
+    revealInFinder: Boolean(opts.revealInFinder),
+  });
+
+  const CLIPBOARD_MAX = 36_000;
+  const truncatedForClipboard = markdownContent.length > CLIPBOARD_MAX;
+  const bodyForClipboard = truncatedForClipboard
+    ? `${markdownContent.slice(0, CLIPBOARD_MAX)}\n\n...(Đã cắt bớt để vừa Clipboard. Toàn bộ nội dung đầy đủ nằm ở file: ${exported.md_path})...`
+    : markdownContent;
+
+  const clipboardText = [
+    `Hãy đóng vai Kỹ sư Phân tích Dữ liệu R&D và phân tích toàn bộ dữ liệu NoteSync dưới đây cho chủ đề "${opts.topicLabel}".`,
+    'Yêu cầu đầu ra:',
+    '1. Tóm tắt diễn biến chính & điểm bất thường/NG/WARN.',
+    '2. So sánh thông số theo từng ngày (kèm bảng Markdown).',
+    '3. Đối chiếu với SOP (nếu có) và đề xuất nguyên nhân + bước hành động tiếp theo.',
+    '',
+    '=== DỮ LIỆU NOTESYNC ===',
+    bodyForClipboard,
+  ].join('\n');
+
+  return {
+    mdPath: exported.md_path,
+    csvPath: exported.csv_path || undefined,
+    folderPath: exported.folder_path,
+    clipboardText,
+    sessionCount: details.length,
+    tableCount,
+    truncatedForClipboard,
+  };
+}
+
 export async function syncTopicToNotebookLmBridge(opts: {
   watchFolder: string | null;
   topicKey: string;
@@ -303,6 +422,7 @@ export async function syncTopicToNotebookLmBridge(opts: {
   record: TopicNotebookRecord;
   docUrl: string;
   sheetUrl?: string;
+  markdownUrl?: string;
   sessionCount: number;
   tableCount: number;
 }> {
@@ -365,6 +485,25 @@ export async function syncTopicToNotebookLmBridge(opts: {
     });
   }
 
+  let mdRes: { id: string; webViewLink: string } | undefined;
+  try {
+    onProgress?.('Đang cập nhật file Markdown cho ChatGPT / Claude Project...');
+    const localSops = await loadLocalSops(watchFolder, topicKey);
+    const mdContent = compileTopicFullMarkdown({
+      topicLabel,
+      details,
+      localSops,
+    });
+    mdRes = await upsertLivingMarkdownFile({
+      existingFileId: existing?.livingMarkdownId,
+      title: `NoteSync Context - ${safeSlug}.md`,
+      markdownContent: mdContent,
+      openInExternalBrowser: false,
+    });
+  } catch {
+    // Non-fatal: keep Doc & Sheet success even if Markdown upload fails
+  }
+
   const now = new Date().toISOString();
   const record = await upsertTopicNotebook(watchFolder, topicKey, topicLabel, (prev) => ({
     ...prev,
@@ -378,6 +517,12 @@ export async function syncTopicToNotebookLmBridge(opts: {
           livingSheetName: sheetTitle,
         }
       : {}),
+    ...(mdRes
+      ? {
+          livingMarkdownId: mdRes.id,
+          livingMarkdownUrl: mdRes.webViewLink,
+        }
+      : {}),
     lastLivingExportAt: now,
     lastLivingSessionCount: details.length,
   }));
@@ -386,6 +531,7 @@ export async function syncTopicToNotebookLmBridge(opts: {
     record,
     docUrl: docRes.webViewLink,
     sheetUrl: sheetRes?.webViewLink,
+    markdownUrl: mdRes?.webViewLink,
     sessionCount: details.length,
     tableCount,
   };
@@ -435,7 +581,17 @@ export async function exportAnalysisToGoogleDoc(
   analysis: SavedDeepAnalysis
 ): Promise<{ id: string; webViewLink: string }> {
   const engineLabel =
-    analysis.engine === 'local_ollama' ? 'AI Nội bộ (Ollama Offline)' : 'Google Gemini Cloud';
+    analysis.engine === 'local_ollama'
+      ? 'AI Nội bộ (Ollama Offline)'
+      : analysis.engine === 'chatgpt'
+        ? 'ChatGPT (OpenAI)'
+        : analysis.engine === 'meta_muse'
+          ? 'Meta Muse AI'
+          : analysis.engine === 'claude'
+            ? 'Claude (Anthropic)'
+            : analysis.engine === 'openai_compatible'
+              ? 'OpenAI-Compatible'
+              : 'Google Gemini Cloud';
   const citationsHtml =
     analysis.citations.length > 0
       ? `<h3>Nguồn tham chiếu</h3><ul>${analysis.citations

@@ -197,6 +197,102 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
+interface NativeHttpResponse {
+  status: number;
+  content_type?: string | null;
+  body_base64: string;
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+async function serializeFetchBodyToBase64(
+  body: BodyInit | null | undefined
+): Promise<{ base64: string | null; inferredContentType?: string }> {
+  if (body == null) return { base64: null };
+  if (typeof body === 'string') {
+    const bytes = new TextEncoder().encode(body);
+    return { base64: uint8ArrayToBase64(bytes) };
+  }
+  if (body instanceof URLSearchParams) {
+    const bytes = new TextEncoder().encode(body.toString());
+    return {
+      base64: uint8ArrayToBase64(bytes),
+      inferredContentType: 'application/x-www-form-urlencoded;charset=UTF-8',
+    };
+  }
+  if (body instanceof Blob) {
+    const bytes = new Uint8Array(await body.arrayBuffer());
+    return {
+      base64: uint8ArrayToBase64(bytes),
+      inferredContentType: body.type || undefined,
+    };
+  }
+  if (body instanceof ArrayBuffer) {
+    return { base64: uint8ArrayToBase64(new Uint8Array(body)) };
+  }
+  if (ArrayBuffer.isView(body)) {
+    return {
+      base64: uint8ArrayToBase64(
+        new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+      ),
+    };
+  }
+  throw new Error('Unsupported body type for native HTTP fallback');
+}
+
+async function nativeCurlFetch(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw new SyncCancelledError();
+  }
+  const hdrs: Record<string, string> = {};
+  new Headers(init.headers).forEach((value, key) => {
+    hdrs[key] = value;
+  });
+  const serialized = await serializeFetchBodyToBase64(init.body);
+  if (serialized.inferredContentType && !Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-type')) {
+    hdrs['Content-Type'] = serialized.inferredContentType;
+  }
+
+  const nativeResp = await invoke<NativeHttpResponse>('native_http_request', {
+    url,
+    method: init.method || 'GET',
+    headers: hdrs,
+    bodyBase64: serialized.base64,
+    timeoutMs,
+  });
+
+  if (externalSignal?.aborted) {
+    throw new SyncCancelledError();
+  }
+
+  const respHeaders = new Headers();
+  if (nativeResp.content_type) {
+    respHeaders.set('Content-Type', nativeResp.content_type);
+  }
+  const noBody =
+    nativeResp.status === 204 ||
+    nativeResp.status === 205 ||
+    nativeResp.status === 304;
+  const bodyBytes = noBody ? null : base64ToBytes(nativeResp.body_base64);
+  return new Response(bodyBytes ? (bodyBytes.buffer as ArrayBuffer) : null, {
+    status: nativeResp.status,
+    headers: respHeaders,
+  });
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
@@ -225,6 +321,17 @@ async function fetchWithTimeout(
   } catch (err) {
     if (externalSignal?.aborted || err instanceof SyncCancelledError) {
       throw new SyncCancelledError();
+    }
+    const canTryNative = url.startsWith('https://') && (timedOut || err instanceof TypeError);
+    if (canTryNative) {
+      try {
+        return await nativeCurlFetch(url, init, timeoutMs, externalSignal);
+      } catch (nativeErr) {
+        if (externalSignal?.aborted || nativeErr instanceof SyncCancelledError) {
+          throw new SyncCancelledError();
+        }
+        // Fall through to report OfflineError cleanly
+      }
     }
     if (timedOut) {
       throw new OfflineError('Sync timed out — will retry automatically');
@@ -2642,6 +2749,23 @@ export async function upsertLivingGoogleSheet(opts: {
     targetWorkspaceMimeType: 'application/vnd.google-apps.spreadsheet',
     fallbackUrlPrefix: 'https://docs.google.com/spreadsheets/d/',
     content: opts.csvContent,
+    openInExternalBrowser: opts.openInExternalBrowser,
+  });
+}
+
+export async function upsertLivingMarkdownFile(opts: {
+  existingFileId?: string;
+  title: string;
+  markdownContent: string;
+  openInExternalBrowser?: boolean;
+}): Promise<{ id: string; webViewLink: string }> {
+  return upsertGoogleWorkspaceImportFile({
+    existingFileId: opts.existingFileId,
+    title: opts.title,
+    sourceMimeType: 'text/markdown; charset=UTF-8',
+    targetWorkspaceMimeType: 'text/markdown',
+    fallbackUrlPrefix: 'https://drive.google.com/file/d/',
+    content: opts.markdownContent,
     openInExternalBrowser: opts.openInExternalBrowser,
   });
 }

@@ -2,7 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { z } from 'zod';
-import type { AIProviderConfig, GeminiOAuthAccount } from '../types/report';
+import type { AIProviderConfig, AIProviderType, GeminiOAuthAccount } from '../types/report';
 import {
   callLocalOllamaChat,
   DEFAULT_OLLAMA_V1_URL,
@@ -24,6 +24,26 @@ export const GEMINI_MODEL_OPTIONS = [
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon (High Intelligence)' },
   { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Ultra-Fast / Low Cost)' },
   { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Lightweight Fallback)' },
+] as const;
+
+export const CHATGPT_MODEL_OPTIONS = [
+  { id: 'gpt-4o-mini', label: 'GPT-4o mini (Nhanh, tiết kiệm, đa phương thức)' },
+  { id: 'gpt-4o', label: 'GPT-4o (Mạnh mẽ, đọc ảnh tốt)' },
+  { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini (Ngữ cảnh dài, cân bằng)' },
+  { id: 'gpt-4.1', label: 'GPT-4.1 (Phân tích kỹ thuật chính xác)' },
+  { id: 'o4-mini', label: 'o4-mini (Suy luận sâu)' },
+] as const;
+
+export const MUSE_MODEL_OPTIONS = [
+  { id: 'meta/muse-spark-1.1', label: 'Meta Muse Spark 1.1 (Mặc định)' },
+  { id: 'meta/llama-4-maverick', label: 'Llama 4 Maverick (Đa phương thức)' },
+  { id: 'meta/llama-4-scout', label: 'Llama 4 Scout (Nhanh, ngữ cảnh dài)' },
+] as const;
+
+export const CLAUDE_MODEL_OPTIONS = [
+  { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4 (Recommended)' },
+  { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet (Phân tích kỹ thuật)' },
+  { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku (Siêu nhanh, tiết kiệm)' },
 ] as const;
 
 const GEMINI_FALLBACK_MODELS = [
@@ -87,6 +107,13 @@ export const DEFAULT_AI_CONFIG: AIProviderConfig = {
   geminiModel: 'gemini-4-hydrogen',
   geminiOAuthClientId: DEFAULT_OAUTH_CLIENT_ID,
   geminiProjectId: '',
+  chatgptApiKey: '',
+  chatgptModel: 'gpt-4o-mini',
+  museApiKey: '',
+  museBaseUrl: 'https://api.meta.ai/v1',
+  museModel: 'meta/muse-spark-1.1',
+  claudeApiKey: '',
+  claudeModel: 'claude-sonnet-4-20250514',
   openaiBaseUrl: 'https://api.openai.com/v1',
   openaiApiKey: '',
   openaiModel: 'gpt-4o-mini',
@@ -114,6 +141,13 @@ export function loadAIConfig(): AIProviderConfig {
       ...parsed,
       geminiOAuthClientId: parsed.geminiOAuthClientId?.trim() || DEFAULT_OAUTH_CLIENT_ID,
       geminiModel: parsed.geminiModel?.trim() || DEFAULT_AI_CONFIG.geminiModel,
+      chatgptApiKey: parsed.chatgptApiKey ?? '',
+      chatgptModel: parsed.chatgptModel?.trim() || DEFAULT_AI_CONFIG.chatgptModel,
+      museApiKey: parsed.museApiKey ?? '',
+      museBaseUrl: parsed.museBaseUrl?.trim() || DEFAULT_AI_CONFIG.museBaseUrl,
+      museModel: parsed.museModel?.trim() || DEFAULT_AI_CONFIG.museModel,
+      claudeApiKey: parsed.claudeApiKey ?? '',
+      claudeModel: parsed.claudeModel?.trim() || DEFAULT_AI_CONFIG.claudeModel,
       openaiBaseUrl: parsed.openaiBaseUrl?.trim() || DEFAULT_AI_CONFIG.openaiBaseUrl,
       openaiModel: parsed.openaiModel?.trim() || DEFAULT_AI_CONFIG.openaiModel,
     };
@@ -228,8 +262,20 @@ export async function authorizeGeminiAccount(customClientId?: string): Promise<G
   });
 }
 
-export function isAIConfigured(cfg: AIProviderConfig = loadAIConfig()): boolean {
-  if (cfg.provider === 'openai_compatible') {
+export function isProviderConfigured(
+  provider: AIProviderType,
+  cfg: AIProviderConfig = loadAIConfig()
+): boolean {
+  if (provider === 'openai') {
+    return Boolean(cfg.chatgptApiKey.trim());
+  }
+  if (provider === 'meta_muse') {
+    return Boolean(cfg.museApiKey.trim() && cfg.museBaseUrl.trim());
+  }
+  if (provider === 'claude') {
+    return Boolean(cfg.claudeApiKey.trim());
+  }
+  if (provider === 'openai_compatible') {
     if (isLocalEndpointUrl(cfg.openaiBaseUrl)) {
       return Boolean(cfg.openaiModel.trim());
     }
@@ -239,6 +285,10 @@ export function isAIConfigured(cfg: AIProviderConfig = loadAIConfig()): boolean 
     return Boolean(getStoredGeminiAccount());
   }
   return Boolean(cfg.geminiApiKey.trim());
+}
+
+export function isAIConfigured(cfg: AIProviderConfig = loadAIConfig()): boolean {
+  return isProviderConfigured(cfg.provider, cfg);
 }
 
 export async function autoActivateLocalAIIfUnconfigured(): Promise<{
@@ -255,10 +305,10 @@ export async function autoActivateLocalAIIfUnconfigured(): Promise<{
   }
 
   const hasCloudConfigured =
-    (cfg.provider === 'gemini' &&
-      (cfg.geminiAuthMode === 'oauth'
-        ? Boolean(getStoredGeminiAccount())
-        : Boolean(cfg.geminiApiKey.trim()))) ||
+    isProviderConfigured('gemini', cfg) ||
+    isProviderConfigured('openai', cfg) ||
+    isProviderConfigured('meta_muse', cfg) ||
+    isProviderConfigured('claude', cfg) ||
     (cfg.provider === 'openai_compatible' &&
       !isLocalEndpointUrl(cfg.openaiBaseUrl) &&
       Boolean(cfg.openaiApiKey.trim()));
@@ -325,6 +375,27 @@ export function getAIStatusLabel(cfg: AIProviderConfig = loadAIConfig()): {
   configured: boolean;
   label: string;
 } {
+  if (cfg.provider === 'openai') {
+    const ok = Boolean(cfg.chatgptApiKey.trim());
+    return {
+      configured: ok,
+      label: ok ? `ChatGPT (${cfg.chatgptModel})` : 'ChatGPT · Thiếu API Key',
+    };
+  }
+  if (cfg.provider === 'meta_muse') {
+    const ok = Boolean(cfg.museApiKey.trim() && cfg.museBaseUrl.trim());
+    return {
+      configured: ok,
+      label: ok ? `Muse AI (${cfg.museModel})` : 'Muse AI · Thiếu API Key',
+    };
+  }
+  if (cfg.provider === 'claude') {
+    const ok = Boolean(cfg.claudeApiKey.trim());
+    return {
+      configured: ok,
+      label: ok ? `Claude (${cfg.claudeModel})` : 'Claude · Thiếu API Key',
+    };
+  }
   if (cfg.provider === 'openai_compatible') {
     if (isLocalEndpointUrl(cfg.openaiBaseUrl)) {
       return {
@@ -335,7 +406,7 @@ export function getAIStatusLabel(cfg: AIProviderConfig = loadAIConfig()): {
     const ok = Boolean(cfg.openaiApiKey.trim());
     return {
       configured: ok,
-      label: ok ? `OpenAI (${cfg.openaiModel})` : 'AI chưa cấu hình',
+      label: ok ? `Custom AI (${cfg.openaiModel})` : 'AI chưa cấu hình',
     };
   }
   if (cfg.geminiAuthMode === 'oauth') {
@@ -676,36 +747,212 @@ async function invokeGeminiGenerateContentRest(
   return out;
 }
 
+interface OpenAICompatibleTarget {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  label: string;
+}
+
+function resolveOpenAICompatibleTarget(
+  cfg: AIProviderConfig,
+  provider: AIProviderType = cfg.provider
+): OpenAICompatibleTarget {
+  if (provider === 'openai') {
+    return {
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: cfg.chatgptApiKey.trim(),
+      model: cfg.chatgptModel.trim() || 'gpt-4o-mini',
+      label: 'ChatGPT (OpenAI)',
+    };
+  }
+  if (provider === 'meta_muse') {
+    return {
+      baseUrl: (cfg.museBaseUrl.trim() || 'https://api.meta.ai/v1').replace(/\/+$/, ''),
+      apiKey: cfg.museApiKey.trim(),
+      model: cfg.museModel.trim() || 'meta/muse-spark-1.1',
+      label: 'Meta Muse AI',
+    };
+  }
+  return {
+    baseUrl: cfg.openaiBaseUrl.trim().replace(/\/+$/, ''),
+    apiKey: cfg.openaiApiKey.trim(),
+    model: cfg.openaiModel.trim(),
+    label: 'OpenAI-Compatible',
+  };
+}
+
+function isReasoningModelWithoutTemperature(model: string): boolean {
+  return /^(o1|o3|o4)(?:$|[-_])/i.test(model.trim());
+}
+
+function providerDisplayName(provider: AIProviderType): string {
+  switch (provider) {
+    case 'openai':
+      return 'ChatGPT (OpenAI)';
+    case 'meta_muse':
+      return 'Meta Muse AI';
+    case 'claude':
+      return 'Claude (Anthropic)';
+    case 'gemini':
+      return 'Gemini';
+    default:
+      return 'OpenAI-Compatible';
+  }
+}
+
+function activeModelForProvider(cfg: AIProviderConfig, provider: AIProviderType = cfg.provider): string {
+  switch (provider) {
+    case 'openai':
+      return cfg.chatgptModel.trim() || 'gpt-4o-mini';
+    case 'meta_muse':
+      return cfg.museModel.trim() || 'meta/muse-spark-1.1';
+    case 'claude':
+      return cfg.claudeModel.trim() || 'claude-sonnet-4-20250514';
+    case 'gemini':
+      return cfg.geminiModel;
+    default:
+      return cfg.openaiModel;
+  }
+}
+
+function mapPartsToAnthropicContent(parts: AIInputPart[]): Array<Record<string, unknown>> {
+  return parts.map((p) => {
+    if (p.type === 'text') {
+      return { type: 'text', text: p.text };
+    }
+    if (p.type === 'image') {
+      return {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: p.mimeType || 'image/jpeg',
+          data: p.base64,
+        },
+      };
+    }
+    if (p.mimeType === 'application/pdf') {
+      return {
+        type: 'document',
+        source: {
+          type: 'base64',
+          media_type: 'application/pdf',
+          data: p.base64,
+        },
+      };
+    }
+    return {
+      type: 'text',
+      text: `[Tài liệu đính kèm (${p.mimeType}) — Claude chỉ đọc trực tiếp PDF nhị phân; hãy dựa vào văn bản trích xuất nếu có.]`,
+    };
+  });
+}
+
+function mapPartsToOpenAIContent(parts: AIInputPart[]): Array<Record<string, unknown>> {
+  return parts.map((p) => {
+    if (p.type === 'text') {
+      return { type: 'text', text: p.text };
+    }
+    if (p.type === 'image') {
+      return {
+        type: 'image_url',
+        image_url: { url: `data:${p.mimeType};base64,${p.base64}`, detail: 'high' },
+      };
+    }
+    return {
+      type: 'text',
+      text: `[Attached binary document (${p.mimeType}) — endpoint cannot inspect raw PDF binaries directly; rely on extracted text if provided.]`,
+    };
+  });
+}
+
+async function invokeAnthropicClaude(opts: {
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string | AIInputPart[] }>;
+  temperature?: number;
+  maxTokens?: number;
+}): Promise<string> {
+  const apiKey = opts.apiKey.trim();
+  if (!apiKey) {
+    throw new Error(
+      'Vui lòng nhập Anthropic API Key cho Claude trong AI Settings trước khi phân tích.'
+    );
+  }
+
+  const mappedMessages = opts.messages.map((m) => ({
+    role: m.role,
+    content:
+      typeof m.content === 'string'
+        ? [{ type: 'text', text: m.content }]
+        : mapPartsToAnthropicContent(m.content),
+  }));
+
+  const body: Record<string, unknown> = {
+    model: opts.model.trim() || 'claude-sonnet-4-20250514',
+    max_tokens: opts.maxTokens ?? 4096,
+    system: opts.systemPrompt,
+    messages: mappedMessages,
+  };
+  if (typeof opts.temperature === 'number') {
+    body.temperature = opts.temperature;
+  }
+
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        `Claude (Anthropic) từ chối API Key (${res.status}). Hãy kiểm tra lại key tại console.anthropic.com. Chi tiết: ${errText.slice(0, 220)}`
+      );
+    }
+    throw new Error(`Claude API ${res.status}: ${errText || res.statusText}`);
+  }
+
+  const data = (await res.json()) as {
+    content?: Array<{ type?: string; text?: string }>;
+  };
+  const text = (data.content || [])
+    .filter((b) => b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text || '')
+    .join('')
+    .trim();
+  if (!text) {
+    throw new Error('Claude (Anthropic) returned an empty response.');
+  }
+  return text;
+}
+
 async function invokeOpenAICompatible(
   cfg: AIProviderConfig,
   systemPrompt: string,
   parts: AIInputPart[],
   jsonSchema: Record<string, unknown>,
-  temperature: number
+  temperature: number,
+  providerOverride?: AIProviderType
 ): Promise<string> {
-  const baseUrl = cfg.openaiBaseUrl.trim().replace(/\/+$/, '');
+  const target = resolveOpenAICompatibleTarget(cfg, providerOverride || cfg.provider);
+  const baseUrl = target.baseUrl;
   const isLocal = isLocalEndpointUrl(baseUrl);
-  const apiKey = cfg.openaiApiKey.trim() || (isLocal ? 'ollama' : '');
+  const apiKey = target.apiKey || (isLocal ? 'ollama' : '');
   if (!baseUrl || !apiKey) {
-    throw new Error('Vui lòng nhập Base URL và API Key cho OpenAI-compatible endpoint.');
+    throw new Error(
+      `Vui lòng nhập API Key cho ${target.label} trong AI Settings trước khi sử dụng.`
+    );
   }
 
-  const contentParts: Array<Record<string, unknown>> = [];
-  for (const p of parts) {
-    if (p.type === 'text') {
-      contentParts.push({ type: 'text', text: p.text });
-    } else if (p.type === 'image') {
-      contentParts.push({
-        type: 'image_url',
-        image_url: { url: `data:${p.mimeType};base64,${p.base64}`, detail: 'high' },
-      });
-    } else {
-      contentParts.push({
-        type: 'text',
-        text: `[Attached binary document (${p.mimeType}) — OpenAI-compatible chat endpoint cannot inspect raw PDF binaries directly; rely on extracted text if provided.]`,
-      });
-    }
-  }
+  const contentParts = mapPartsToOpenAIContent(parts);
 
   if (isLocal) {
     const schemaInstruction = `\n\nSTRICT JSON SCHEMA REQUIREMENT:\nReturn ONLY a single valid JSON object matching this exact JSON Schema (use exact property names and nesting; every string field must be a JSON string, never a raw number):\n${JSON.stringify(jsonSchema)}`;
@@ -716,7 +963,7 @@ async function invokeOpenAICompatible(
     try {
       const res = await callLocalOllamaChat({
         baseUrl,
-        model: cfg.openaiModel,
+        model: target.model,
         messages,
         temperature,
         responseFormat: {
@@ -733,7 +980,7 @@ async function invokeOpenAICompatible(
       try {
         const res = await callLocalOllamaChat({
           baseUrl,
-          model: cfg.openaiModel,
+          model: target.model,
           messages,
           temperature,
           responseFormat: { type: 'json_object' },
@@ -742,7 +989,7 @@ async function invokeOpenAICompatible(
       } catch {
         const fallback = await callLocalOllamaChat({
           baseUrl,
-          model: cfg.openaiModel,
+          model: target.model,
           messages,
           temperature,
         });
@@ -757,9 +1004,8 @@ async function invokeOpenAICompatible(
     Authorization: `Bearer ${apiKey}`,
   };
 
-  const payload = {
-    model: cfg.openaiModel,
-    temperature,
+  const payload: Record<string, unknown> = {
+    model: target.model,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: contentParts },
@@ -773,6 +1019,9 @@ async function invokeOpenAICompatible(
       },
     },
   };
+  if (!isReasoningModelWithoutTemperature(target.model)) {
+    payload.temperature = temperature;
+  }
 
   let res = await fetch(url, {
     method: 'POST',
@@ -781,20 +1030,27 @@ async function invokeOpenAICompatible(
   });
 
   if (res.status === 400) {
-    // Fallback to standard json_object if provider does not support json_schema
+    // Fallback to json_object without temperature if provider/model rejects json_schema or temperature
+    const fallbackPayload: Record<string, unknown> = {
+      model: target.model,
+      messages: payload.messages,
+      response_format: { type: 'json_object' },
+    };
     res = await fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        ...payload,
-        response_format: { type: 'json_object' },
-      }),
+      body: JSON.stringify(fallbackPayload),
     });
   }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`OpenAI-compatible API ${res.status}: ${errText || res.statusText}`);
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        `${target.label} từ chối API Key (${res.status}). Hãy kiểm tra lại key trong AI Settings. Chi tiết: ${errText.slice(0, 220)}`
+      );
+    }
+    throw new Error(`${target.label} API ${res.status}: ${errText || res.statusText}`);
   }
 
   const data = (await res.json()) as {
@@ -802,9 +1058,108 @@ async function invokeOpenAICompatible(
   };
   const content = data.choices?.[0]?.message?.content?.trim() || '';
   if (!content) {
-    throw new Error('OpenAI-compatible endpoint returned an empty response.');
+    throw new Error(`${target.label} returned an empty response.`);
   }
   return content;
+}
+
+export async function callChatAI(opts: {
+  providerOverride?: 'openai' | 'meta_muse' | 'claude' | 'openai_compatible';
+  systemPrompt: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string | AIInputPart[] }>;
+  temperature?: number;
+  maxTokens?: number;
+  configOverride?: AIProviderConfig;
+}): Promise<{ text: string; modelUsed: string; providerUsed: AIProviderType }> {
+  const cfg = opts.configOverride || loadAIConfig();
+  const providerUsed: AIProviderType = opts.providerOverride || cfg.provider;
+  const temperature = opts.temperature ?? 0.25;
+
+  if (providerUsed === 'claude') {
+    const modelUsed = cfg.claudeModel.trim() || 'claude-sonnet-4-20250514';
+    const text = await invokeAnthropicClaude({
+      apiKey: cfg.claudeApiKey,
+      model: modelUsed,
+      systemPrompt: opts.systemPrompt,
+      messages: opts.messages,
+      temperature,
+      maxTokens: opts.maxTokens ?? 4096,
+    });
+    return { text, modelUsed, providerUsed };
+  }
+
+  const target = resolveOpenAICompatibleTarget(cfg, providerUsed);
+  const isLocal = isLocalEndpointUrl(target.baseUrl);
+  const apiKey = target.apiKey || (isLocal ? 'ollama' : '');
+  if (!target.baseUrl || !apiKey) {
+    throw new Error(
+      `Vui lòng nhập API Key cho ${target.label} trong AI Settings trước khi phân tích.`
+    );
+  }
+
+  const apiMessages = [
+    { role: 'system', content: opts.systemPrompt },
+    ...opts.messages.map((m) => ({
+      role: m.role,
+      content: typeof m.content === 'string' ? m.content : mapPartsToOpenAIContent(m.content),
+    })),
+  ];
+
+  const payload: Record<string, unknown> = {
+    model: target.model,
+    messages: apiMessages,
+  };
+  if (typeof opts.maxTokens === 'number') {
+    if (isReasoningModelWithoutTemperature(target.model)) {
+      payload.max_completion_tokens = opts.maxTokens;
+    } else {
+      payload.max_tokens = opts.maxTokens;
+    }
+  }
+  if (!isReasoningModelWithoutTemperature(target.model)) {
+    payload.temperature = temperature;
+  }
+
+  let res = await fetch(`${target.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (res.status === 400 && payload.temperature !== undefined) {
+    const retryPayload = { ...payload };
+    delete retryPayload.temperature;
+    res = await fetch(`${target.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(retryPayload),
+    });
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        `${target.label} từ chối API Key (${res.status}). Hãy kiểm tra lại key trong AI Settings. Chi tiết: ${errText.slice(0, 220)}`
+      );
+    }
+    throw new Error(`${target.label} API ${res.status}: ${errText || res.statusText}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const text = data.choices?.[0]?.message?.content?.trim() || '';
+  if (!text) {
+    throw new Error(`${target.label} returned an empty response.`);
+  }
+  return { text, modelUsed: target.model, providerUsed };
 }
 
 let lastResponderModel = '';
@@ -828,7 +1183,7 @@ export async function callStructuredAI<T>(opts: {
           cfg.geminiModel,
           ...GEMINI_FALLBACK_MODELS.filter((m) => m !== cfg.geminiModel).slice(0, 3),
         ]
-      : [cfg.openaiModel];
+      : [activeModelForProvider(cfg)];
 
   let lastError: Error | null = null;
   let sawCapacityError = false;
@@ -837,7 +1192,13 @@ export async function callStructuredAI<T>(opts: {
     const modelCfg: AIProviderConfig =
       cfg.provider === 'gemini'
         ? { ...cfg, geminiModel: modelName }
-        : { ...cfg, openaiModel: modelName };
+        : cfg.provider === 'openai'
+          ? { ...cfg, chatgptModel: modelName }
+          : cfg.provider === 'meta_muse'
+            ? { ...cfg, museModel: modelName }
+            : cfg.provider === 'claude'
+              ? { ...cfg, claudeModel: modelName }
+              : { ...cfg, openaiModel: modelName };
 
     let currentParts = [...opts.parts];
     let schemaAttempts = 0;
@@ -847,13 +1208,28 @@ export async function callStructuredAI<T>(opts: {
     while (schemaAttempts <= maxSchemaRetries) {
       try {
         let rawText: string;
-        if (modelCfg.provider === 'openai_compatible') {
+        if (modelCfg.provider === 'claude') {
+          const schemaSystem = `${opts.systemPrompt}\n\nSTRICT JSON SCHEMA REQUIREMENT:\nReturn ONLY a single valid JSON object (no markdown fences or commentary) matching this exact JSON Schema:\n${JSON.stringify(opts.jsonSchema)}`;
+          rawText = await invokeAnthropicClaude({
+            apiKey: modelCfg.claudeApiKey,
+            model: modelCfg.claudeModel,
+            systemPrompt: schemaSystem,
+            messages: [{ role: 'user', content: currentParts }],
+            temperature,
+            maxTokens: 4096,
+          });
+        } else if (
+          modelCfg.provider === 'openai' ||
+          modelCfg.provider === 'meta_muse' ||
+          modelCfg.provider === 'openai_compatible'
+        ) {
           rawText = await invokeOpenAICompatible(
             modelCfg,
             opts.systemPrompt,
             currentParts,
             opts.jsonSchema,
-            temperature
+            temperature,
+            modelCfg.provider
           );
         } else if (modelCfg.geminiAuthMode === 'oauth') {
           rawText = await invokeGeminiOAuth(
@@ -906,9 +1282,9 @@ export async function callStructuredAI<T>(opts: {
         }
 
         if (isBillingOrQuotaError(msg)) {
-          const providerName = modelCfg.provider === 'gemini' ? 'Gemini' : 'OpenAI-Compatible';
+          const providerName = providerDisplayName(modelCfg.provider);
           throw new Error(
-            `Tài khoản ${providerName} đã hết hạn mức / credit API (không phải lỗi quá tải tạm thời). Lưu ý: gói ChatGPT Plus/Pro trên web tách biệt với OpenAI API Credits. Hãy nạp credit tại billing của nhà cung cấp hoặc dùng Google Gemini API Key (có Free Tier). Chi tiết: ${msg}`
+            `Tài khoản ${providerName} đã hết hạn mức / credit API (không phải lỗi quá tải tạm thời). Lưu ý: gói ChatGPT Plus/Pro hay Claude Pro trên web tách biệt với API Credits. Hãy nạp credit tại billing của nhà cung cấp hoặc dùng Google Gemini API Key (có Free Tier). Chi tiết: ${msg}`
           );
         }
 
@@ -944,7 +1320,7 @@ export async function callStructuredAI<T>(opts: {
   }
 
   if (sawCapacityError) {
-    const providerLabel = cfg.provider === 'gemini' ? 'Gemini' : 'OpenAI-Compatible';
+    const providerLabel = providerDisplayName(cfg.provider);
     throw new Error(
       `Máy chủ ${providerLabel} đang quá tải tạm thời hoặc chạm giới hạn tốc độ (503/429). Vui lòng thử lại sau vài giây hoặc đổi model trong AI Settings. (${lastError?.message || ''})`
     );
@@ -978,7 +1354,7 @@ export async function testAIConnection(
       maxRetries: 1,
     });
     const latencyMs = Math.round(performance.now() - started);
-    const used = lastResponderModel || (cfg.provider === 'gemini' ? cfg.geminiModel : cfg.openaiModel);
+    const used = lastResponderModel || activeModelForProvider(cfg);
     const fallbackNote =
       cfg.provider === 'gemini' && used !== cfg.geminiModel
         ? ` (auto-fallback từ ${cfg.geminiModel} → ${used})`

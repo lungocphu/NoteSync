@@ -3,11 +3,17 @@ import mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
 import type { SessionDetail, SessionSummary } from '../types';
 import type {
+  AIProviderType,
   AnalystChatMessage,
   LocalSopDocument,
   RAGCitation,
   ReportLanguage,
 } from '../types/report';
+import {
+  type AIInputPart,
+  callChatAI,
+  downscaleDataUrlForAI,
+} from './aiClient';
 import { callLocalOllamaChat, ensureOllamaRunning, pickBestLocalModel } from './localOllamaService';
 import { formatSessionDetailAsMarkdown } from './notebookLmBridge';
 import { loadLocalSops } from './reportStorage';
@@ -303,5 +309,222 @@ export async function runLocalDeepSynthesis(opts: {
     markdown: stage2Res.content,
     citations: ctx.citations,
     modelUsed,
+  };
+}
+
+async function collectRecentTopicImageParts(opts: {
+  sessions: SessionSummary[];
+  getImageBase64?: (path: string) => Promise<string | null>;
+  maxImages?: number;
+}): Promise<AIInputPart[]> {
+  if (!opts.getImageBase64) return [];
+  const limit = opts.maxImages ?? 6;
+  const sorted = [...opts.sessions].sort((a, b) =>
+    (b.updated_at || '').localeCompare(a.updated_at || '')
+  );
+
+  const imageParts: AIInputPart[] = [];
+  for (const s of sorted) {
+    if (imageParts.length >= limit) break;
+    try {
+      const detail = await invoke<SessionDetail>('load_session_detail', {
+        sessionPath: s.session_path,
+      });
+      const imgEntries = (detail.entries || []).filter(
+        (e) => e.type === 'image_note' && Boolean(e.image_path)
+      );
+      for (const e of imgEntries.reverse()) {
+        if (imageParts.length >= limit) break;
+        const raw = await opts.getImageBase64(e.image_path!);
+        if (!raw) continue;
+        const scaled = await downscaleDataUrlForAI(raw, 1024, 0.78);
+        const cap = e.caption?.trim() ? ` — Chú thích: ${e.caption.trim()}` : '';
+        imageParts.push({
+          type: 'text',
+          text: `[Ảnh hiện trường từ "${s.title}" (${(e.timestamp || '').slice(0, 16)})${cap}]`,
+        });
+        imageParts.push({
+          type: 'image',
+          base64: scaled.base64,
+          mimeType: scaled.mimeType,
+        });
+      }
+    } catch {
+      // Skip unreadable session/image
+    }
+  }
+  return imageParts;
+}
+
+export type ExternalAnalystProvider = 'openai' | 'meta_muse' | 'claude' | 'openai_compatible';
+
+function externalProviderLabel(p: ExternalAnalystProvider): string {
+  switch (p) {
+    case 'openai':
+      return 'ChatGPT (OpenAI)';
+    case 'meta_muse':
+      return 'Meta Muse AI';
+    case 'claude':
+      return 'Claude (Anthropic)';
+    default:
+      return 'OpenAI-Compatible';
+  }
+}
+
+export async function askExternalProviderAnalyst(opts: {
+  provider: ExternalAnalystProvider;
+  watchFolder: string | null;
+  topicKey: string;
+  topicLabel: string;
+  sessions: SessionSummary[];
+  prompt: string;
+  history: AnalystChatMessage[];
+  includeImages?: boolean;
+  getImageBase64?: (path: string) => Promise<string | null>;
+  language?: ReportLanguage;
+}): Promise<{
+  text: string;
+  citations: RAGCitation[];
+  modelUsed: string;
+  providerUsed: AIProviderType;
+}> {
+  const ctx = await buildLocalTopicContext({
+    watchFolder: opts.watchFolder,
+    topicKey: opts.topicKey,
+    sessions: opts.sessions,
+    question: opts.prompt,
+    maxChars: 60_000,
+  });
+
+  if (ctx.totalSessions === 0 && ctx.sopCount === 0) {
+    throw new Error('Không có ghi chú hoặc tài liệu SOP cục bộ nào trong chủ đề này.');
+  }
+
+  const imageParts = opts.includeImages
+    ? await collectRecentTopicImageParts({
+        sessions: opts.sessions,
+        getImageBase64: opts.getImageBase64,
+        maxImages: 6,
+      })
+    : [];
+
+  const lang = opts.language || 'vi';
+  const systemPrompt = [
+    `Bạn là Kỹ sư Phân tích Dữ liệu R&D sử dụng ${externalProviderLabel(opts.provider)}, đang truy cập trực tiếp dữ liệu NoteSync cho chủ đề "${opts.topicLabel}".`,
+    getLocalLanguageRule(lang),
+    'Chỉ dựa trên dữ liệu thực tế từ các phiên ghi chú, bảng thông số, ảnh hiện trường (nếu có) và SOP được cung cấp.',
+    'Luôn trích dẫn tên phiên ghi chú, ngày đo, giá trị đo cụ thể hoặc tên tài liệu SOP. Nếu thiếu dữ liệu, nêu rõ điểm chưa có dữ liệu.',
+  ].join('\n');
+
+  const recentHistory = opts.history.slice(-8).map((m) => ({
+    role: m.role,
+    content: m.text,
+  }));
+
+  const userParts: AIInputPart[] = [
+    {
+      type: 'text',
+      text: `DỮ LIỆU NOTESYNC CHỦ ĐỀ "${opts.topicLabel}" (${ctx.totalSessions} phiên, ${ctx.sopCount} SOP):\n${ctx.contextText}\n\n---\nCÂU HỎI: ${opts.prompt}`,
+    },
+    ...imageParts,
+  ];
+
+  const res = await callChatAI({
+    providerOverride: opts.provider,
+    systemPrompt,
+    temperature: 0.25,
+    maxTokens: 4096,
+    messages: [
+      ...recentHistory,
+      {
+        role: 'user',
+        content: imageParts.length > 0 ? userParts : userParts[0].type === 'text' ? userParts[0].text : opts.prompt,
+      },
+    ],
+  });
+
+  return {
+    text: res.text,
+    citations: ctx.citations,
+    modelUsed: res.modelUsed,
+    providerUsed: res.providerUsed,
+  };
+}
+
+export async function runExternalProviderDeepSynthesis(opts: {
+  provider: ExternalAnalystProvider;
+  watchFolder: string | null;
+  topicKey: string;
+  topicLabel: string;
+  sessions: SessionSummary[];
+  prompt: string;
+  includeImages?: boolean;
+  getImageBase64?: (path: string) => Promise<string | null>;
+  language?: ReportLanguage;
+  onProgress?: (msg: string) => void;
+}): Promise<{
+  markdown: string;
+  citations: RAGCitation[];
+  modelUsed: string;
+  providerUsed: AIProviderType;
+}> {
+  const label = externalProviderLabel(opts.provider);
+  const lang = opts.language || 'vi';
+  opts.onProgress?.('Đang đọc ghi chú, bảng thông số & SOP cục bộ...');
+
+  const ctx = await buildLocalTopicContext({
+    watchFolder: opts.watchFolder,
+    topicKey: opts.topicKey,
+    sessions: opts.sessions,
+    question: opts.prompt,
+    maxChars: 60_000,
+  });
+
+  if (ctx.totalSessions === 0 && ctx.sopCount === 0) {
+    throw new Error('Không có ghi chú hoặc tài liệu SOP cục bộ nào để tổng hợp.');
+  }
+
+  const imageParts = opts.includeImages
+    ? await collectRecentTopicImageParts({
+        sessions: opts.sessions,
+        getImageBase64: opts.getImageBase64,
+        maxImages: 6,
+      })
+    : [];
+
+  opts.onProgress?.(
+    `${label} đang phân tích ${ctx.totalSessions} phiên ghi chú${
+      imageParts.length > 0 ? ` + ${Math.floor(imageParts.length / 2)} ảnh hiện trường` : ''
+    }...`
+  );
+
+  const systemPrompt = [
+    `Bạn là Chuyên gia R&D phân tích dữ liệu thử nghiệm sử dụng ${label}.`,
+    getLocalLanguageRule(lang),
+    'Trình bày báo cáo Markdown chuyên nghiệp gồm 4 phần rõ ràng: ## 1. Tóm tắt điều hành, ## 2. Xu hướng thông số & Bảng so sánh đa ngày, ## 3. Truy nguyên nguyên nhân & Đối chiếu SOP (kết hợp quan sát từ ảnh nếu có), ## 4. Khuyến nghị hành động tiếp theo.',
+    'Luôn trích dẫn tên phiên ghi chú, ngày đo, giá trị cụ thể và tài liệu SOP.',
+  ].join('\n');
+
+  const userParts: AIInputPart[] = [
+    {
+      type: 'text',
+      text: `Chủ đề: "${opts.topicLabel}" (${ctx.totalSessions} phiên, ${ctx.sopCount} SOP)\nYÊU CẦU NGHIÊN CỨU: ${opts.prompt}\n\nDỮ LIỆU NOTESYNC:\n${ctx.contextText}`,
+    },
+    ...imageParts,
+  ];
+
+  const res = await callChatAI({
+    providerOverride: opts.provider,
+    systemPrompt,
+    temperature: 0.25,
+    maxTokens: 6144,
+    messages: [{ role: 'user', content: userParts }],
+  });
+
+  return {
+    markdown: res.text,
+    citations: ctx.citations,
+    modelUsed: res.modelUsed,
+    providerUsed: res.providerUsed,
   };
 }

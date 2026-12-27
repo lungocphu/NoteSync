@@ -39,11 +39,15 @@ import type {
 import {
   authorizeGeminiAccount,
   autoActivateLocalAIIfUnconfigured,
+  CHATGPT_MODEL_OPTIONS,
+  CLAUDE_MODEL_OPTIONS,
   GEMINI_MODEL_OPTIONS,
   getAIStatusLabel,
   getStoredGeminiAccount,
   isAIConfigured,
+  isProviderConfigured,
   loadAIConfig,
+  MUSE_MODEL_OPTIONS,
   saveAIConfig,
   signOutGeminiAccount,
   testAIConnection,
@@ -144,8 +148,15 @@ export const ReportWorkspace: React.FC<ReportWorkspaceProps> = ({
   );
   const [oauthBusy, setOauthBusy] = useState(false);
   const [showOtherProviders, setShowOtherProviders] = useState<boolean>(
-    () => loadAIConfig().provider !== 'gemini'
+    () => loadAIConfig().provider === 'openai_compatible'
   );
+  const [selectedDirectProvider, setSelectedDirectProvider] = useState<
+    'openai' | 'meta_muse' | 'claude'
+  >(() => {
+    const p = loadAIConfig().provider;
+    if (p === 'openai' || p === 'meta_muse' || p === 'claude') return p;
+    return 'openai';
+  });
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [testingAI, setTestingAI] = useState(false);
   const [ollamaInfo, setOllamaInfo] = useState<OllamaHealthInfo | null>(null);
@@ -1048,11 +1059,10 @@ export const ReportWorkspace: React.FC<ReportWorkspaceProps> = ({
             <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  Cấu hình Google AI (NoteSync Engine)
+                  Cấu hình AI (Gemini · ChatGPT · Muse AI · Claude)
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Tập trung Google Gemini API (API Key hoặc Google Account) · Lưu cục bộ, không
-                  sync lên Drive.
+                  Lưu riêng API Key từng hãng, chuyển đổi không mất key · Chỉ lưu cục bộ trên máy.
                 </p>
               </div>
               <button
@@ -1376,6 +1386,397 @@ export const ReportWorkspace: React.FC<ReportWorkspaceProps> = ({
                   <option value="en">English (Technical)</option>
                   <option value="bilingual">Song ngữ VI / EN</option>
                 </select>
+              </div>
+
+              {/* Direct First-Class Providers: ChatGPT · Meta Muse AI · Claude */}
+              <div
+                className={`rounded-xl border p-3.5 transition ${
+                  aiConfig.provider === 'openai' ||
+                  aiConfig.provider === 'meta_muse' ||
+                  aiConfig.provider === 'claude'
+                    ? 'border-blue-300 bg-blue-50/35'
+                    : 'border-slate-200 bg-white'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900">
+                      ChatGPT · Muse AI · Claude (Kết nối trực tiếp)
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Lưu riêng API Key từng hãng để dùng cho AI Analyst, Báo cáo ngày &amp; So sánh đa ngày.
+                    </p>
+                  </div>
+                  {(aiConfig.provider === 'openai' ||
+                    aiConfig.provider === 'meta_muse' ||
+                    aiConfig.provider === 'claude') && (
+                    <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800">
+                      Đang dùng mặc định
+                    </span>
+                  )}
+                </div>
+
+                {/* Provider Tabs */}
+                <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-lg bg-slate-100 p-1">
+                  {(
+                    [
+                      { id: 'openai', label: 'ChatGPT (OpenAI)' },
+                      { id: 'meta_muse', label: 'Meta Muse AI' },
+                      { id: 'claude', label: 'Claude (Anthropic)' },
+                    ] as const
+                  ).map((tab) => {
+                    const isActive = selectedDirectProvider === tab.id;
+                    const configured = isProviderConfigured(tab.id, aiConfig);
+                    const isDefault = aiConfig.provider === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedDirectProvider(tab.id);
+                          setTestResult(null);
+                          if (configured) {
+                            handleSaveSettings({ ...aiConfig, provider: tab.id });
+                          }
+                        }}
+                        className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-bold transition ${
+                          isActive
+                            ? 'bg-white text-slate-900 shadow-2xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            configured ? 'bg-emerald-500' : 'bg-slate-300'
+                          }`}
+                        />
+                        <span className="truncate">{tab.label}</span>
+                        {isDefault && (
+                          <span className="rounded bg-blue-100 px-1 text-[9px] font-bold text-blue-700">
+                            ★
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Selected Direct Provider Form */}
+                {selectedDirectProvider === 'openai' && (
+                  <div className="mt-3 space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        OpenAI API · `https://api.openai.com/v1`
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void invoke('open_external_url', {
+                            url: 'https://platform.openai.com/api-keys',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Đăng nhập / Lấy API Key
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          OpenAI API Key
+                        </label>
+                        <input
+                          type="password"
+                          value={aiConfig.chatgptApiKey}
+                          onChange={(e) =>
+                            handleSaveSettings({
+                              ...aiConfig,
+                              provider: 'openai',
+                              chatgptApiKey: e.target.value,
+                            })
+                          }
+                          placeholder="sk-proj-..."
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Model ChatGPT
+                        </label>
+                        <select
+                          value={
+                            CHATGPT_MODEL_OPTIONS.some((m) => m.id === aiConfig.chatgptModel)
+                              ? aiConfig.chatgptModel
+                              : '__custom__'
+                          }
+                          onChange={(e) => {
+                            if (e.target.value !== '__custom__') {
+                              handleSaveSettings({
+                                ...aiConfig,
+                                provider: 'openai',
+                                chatgptModel: e.target.value,
+                              });
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
+                        >
+                          {CHATGPT_MODEL_OPTIONS.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                            </option>
+                          ))}
+                          <option value="__custom__">Model tùy chỉnh...</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        value={aiConfig.chatgptModel}
+                        onChange={(e) =>
+                          handleSaveSettings({
+                            ...aiConfig,
+                            chatgptModel: e.target.value,
+                          })
+                        }
+                        placeholder="gpt-4o-mini"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveSettings({ ...aiConfig, provider: 'openai' })}
+                        className={`rounded-lg px-3 py-1 text-[11px] font-bold transition ${
+                          aiConfig.provider === 'openai'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-blue-600 text-white hover:bg-blue-700'
+                        }`}
+                      >
+                        {aiConfig.provider === 'openai'
+                          ? 'Đang dùng ChatGPT'
+                          : 'Dùng ChatGPT làm mặc định'}
+                      </button>
+                    </div>
+                    <p className="text-[10.5px] text-slate-500">
+                      Lưu ý: Tài khoản ChatGPT Plus/Pro trên web tách biệt với OpenAI API Credits.
+                    </p>
+                  </div>
+                )}
+
+                {selectedDirectProvider === 'meta_muse' && (
+                  <div className="mt-3 space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Meta Muse AI · OpenAI-Compatible API
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void invoke('open_external_url', {
+                            url: 'https://www.meta.ai',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Mở Meta AI
+                      </button>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                        Base URL (mặc định Meta API hoặc gateway tương thích)
+                      </label>
+                      <input
+                        value={aiConfig.museBaseUrl}
+                        onChange={(e) =>
+                          handleSaveSettings({
+                            ...aiConfig,
+                            museBaseUrl: e.target.value,
+                          })
+                        }
+                        placeholder="https://api.meta.ai/v1"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Meta Muse API Key
+                        </label>
+                        <input
+                          type="password"
+                          value={aiConfig.museApiKey}
+                          onChange={(e) =>
+                            handleSaveSettings({
+                              ...aiConfig,
+                              provider: 'meta_muse',
+                              museApiKey: e.target.value,
+                            })
+                          }
+                          placeholder="LLM|... hoặc key gateway"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Model Muse AI
+                        </label>
+                        <select
+                          value={
+                            MUSE_MODEL_OPTIONS.some((m) => m.id === aiConfig.museModel)
+                              ? aiConfig.museModel
+                              : '__custom__'
+                          }
+                          onChange={(e) => {
+                            if (e.target.value !== '__custom__') {
+                              handleSaveSettings({
+                                ...aiConfig,
+                                provider: 'meta_muse',
+                                museModel: e.target.value,
+                              });
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
+                        >
+                          {MUSE_MODEL_OPTIONS.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                            </option>
+                          ))}
+                          <option value="__custom__">Model tùy chỉnh...</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        value={aiConfig.museModel}
+                        onChange={(e) =>
+                          handleSaveSettings({
+                            ...aiConfig,
+                            museModel: e.target.value,
+                          })
+                        }
+                        placeholder="meta/muse-spark-1.1"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveSettings({ ...aiConfig, provider: 'meta_muse' })}
+                        className={`rounded-lg px-3 py-1 text-[11px] font-bold transition ${
+                          aiConfig.provider === 'meta_muse'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-blue-600 text-white hover:bg-blue-700'
+                        }`}
+                      >
+                        {aiConfig.provider === 'meta_muse'
+                          ? 'Đang dùng Muse AI'
+                          : 'Dùng Muse AI làm mặc định'}
+                      </button>
+                    </div>
+                    <p className="text-[10.5px] text-slate-500">
+                      Hỗ trợ trực tiếp endpoint Meta AI API (`https://api.meta.ai/v1`) hoặc OpenRouter (`https://openrouter.ai/api/v1`).
+                    </p>
+                  </div>
+                )}
+
+                {selectedDirectProvider === 'claude' && (
+                  <div className="mt-3 space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        Anthropic Claude Direct · Messages API
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void invoke('open_external_url', {
+                            url: 'https://console.anthropic.com/settings/keys',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        Đăng nhập / Lấy API Key
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Anthropic API Key
+                        </label>
+                        <input
+                          type="password"
+                          value={aiConfig.claudeApiKey}
+                          onChange={(e) =>
+                            handleSaveSettings({
+                              ...aiConfig,
+                              provider: 'claude',
+                              claudeApiKey: e.target.value,
+                            })
+                          }
+                          placeholder="sk-ant-api03-..."
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                          Model Claude
+                        </label>
+                        <select
+                          value={
+                            CLAUDE_MODEL_OPTIONS.some((m) => m.id === aiConfig.claudeModel)
+                              ? aiConfig.claudeModel
+                              : '__custom__'
+                          }
+                          onChange={(e) => {
+                            if (e.target.value !== '__custom__') {
+                              handleSaveSettings({
+                                ...aiConfig,
+                                provider: 'claude',
+                                claudeModel: e.target.value,
+                              });
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
+                        >
+                          {CLAUDE_MODEL_OPTIONS.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                            </option>
+                          ))}
+                          <option value="__custom__">Model tùy chỉnh...</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        value={aiConfig.claudeModel}
+                        onChange={(e) =>
+                          handleSaveSettings({
+                            ...aiConfig,
+                            claudeModel: e.target.value,
+                          })
+                        }
+                        placeholder="claude-sonnet-4-20250514"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveSettings({ ...aiConfig, provider: 'claude' })}
+                        className={`rounded-lg px-3 py-1 text-[11px] font-bold transition ${
+                          aiConfig.provider === 'claude'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-blue-600 text-white hover:bg-blue-700'
+                        }`}
+                      >
+                        {aiConfig.provider === 'claude'
+                          ? 'Đang dùng Claude'
+                          : 'Dùng Claude làm mặc định'}
+                      </button>
+                    </div>
+                    <p className="text-[10.5px] text-slate-500">
+                      Kết nối trực tiếp Anthropic Messages API (hỗ trợ cả ảnh &amp; PDF). Lưu ý: gói Claude Pro trên web tách biệt với API Credits.
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Collapsible Section: Other Providers (External / Future Upgrades) */}

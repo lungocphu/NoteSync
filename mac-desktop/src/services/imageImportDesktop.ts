@@ -18,7 +18,7 @@ export interface ClipboardImageSnapshot {
   raw: ClipboardImageResult;
 }
 
-const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|tiff?|bmp|avif|jp2)$/i;
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif|tiff?|bmp|avif|jp2|jxl)$/i;
 const NON_IMAGE_DOC_EXT_RE =
   /\.(txt|md|pdf|docx?|xlsx?|pptx?|csv|json|mp4|mov|webm|mkv|avi|zip|webloc|url|html?)$/i;
 
@@ -65,6 +65,43 @@ export function isGoogleDriveUrl(url: string): boolean {
   return lower.includes('drive.google.com') || lower.includes('docs.google.com');
 }
 
+export function isZaloUrl(url: string): boolean {
+  const lower = (url || '').trim().toLowerCase();
+  return (
+    lower.includes('zadn.vn') ||
+    lower.includes('zdn.vn') ||
+    lower.includes('zalo.me') ||
+    lower.includes('mdchat.me')
+  );
+}
+
+export interface ZaloMediaItem {
+  id: string;
+  path: string;
+  source: 'cache' | 'downloads' | 'received' | string;
+  kind: 'image' | 'video' | string;
+  ext: string;
+  mime_type: string;
+  size_bytes: number;
+  modified_ms: number;
+  display_name: string;
+  thumb_data_url?: string | null;
+}
+
+export interface ZaloMediaListResult {
+  zalo_detected: boolean;
+  items: ZaloMediaItem[];
+  scanned_dirs: string[];
+}
+
+export interface ZaloVideoPayload {
+  base64: string;
+  ext: string;
+  mime_type: string;
+  filename: string;
+  size_bytes: number;
+}
+
 export function dataUrlToBlob(dataUrl: string): Blob {
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx < 0) {
@@ -100,7 +137,12 @@ function decodeHtmlUrl(raw: string): string | null {
 
 function isUsableImageUrl(u: string): boolean {
   const lower = u.toLowerCase();
-  if (!lower.startsWith('http://') && !lower.startsWith('https://') && !lower.startsWith('data:image/')) {
+  if (
+    !lower.startsWith('http://') &&
+    !lower.startsWith('https://') &&
+    !lower.startsWith('data:image/') &&
+    !lower.startsWith('file://')
+  ) {
     return false;
   }
   return !lower.includes('/ogw/') && !lower.includes('/a/') && !lower.includes('favicon');
@@ -212,7 +254,10 @@ export function extractUrlFromDataTransfer(dt: DataTransfer): string | null {
           l &&
           !l.startsWith('#') &&
           !l.startsWith('blob:') &&
-          (l.startsWith('http://') || l.startsWith('https://') || l.startsWith('data:image/'))
+          (l.startsWith('http://') ||
+            l.startsWith('https://') ||
+            l.startsWith('data:image/') ||
+            l.startsWith('file://'))
       );
     if (firstLine) {
       return firstLine;
@@ -223,7 +268,10 @@ export function extractUrlFromDataTransfer(dt: DataTransfer): string | null {
   if (
     plain &&
     !plain.startsWith('blob:') &&
-    (plain.startsWith('https://') || plain.startsWith('http://') || plain.startsWith('data:image/'))
+    (plain.startsWith('https://') ||
+      plain.startsWith('http://') ||
+      plain.startsWith('data:image/') ||
+      plain.startsWith('file://'))
   ) {
     return plain;
   }
@@ -232,6 +280,7 @@ export function extractUrlFromDataTransfer(dt: DataTransfer): string | null {
 }
 
 function labelForRemoteUrl(url: string): string {
+  if (isZaloUrl(url) || url.toLowerCase().includes('zalo')) return 'Zalo';
   if (isGooglePhotosUrl(url)) return 'Google Photos';
   if (isGoogleDriveUrl(url)) return 'Google Drive';
   return 'URL ảnh';
@@ -263,10 +312,58 @@ export async function fetchRemoteImageAsBlob(url: string): Promise<ImportedImage
 
 export async function readLocalImageAsBlob(filePath: string): Promise<ImportedImageResult> {
   const dataUrl = await invoke<string>('read_local_image_data_url', { filePath });
+  const isZalo = filePath.toLowerCase().includes('zalo');
   return {
     blob: dataUrlToBlob(dataUrl),
-    sourceLabel: 'Kéo thả từ ứng dụng',
+    sourceLabel: isZalo ? 'Zalo' : 'Kéo thả từ ứng dụng',
   };
+}
+
+export type ZaloMediaScope = 'current_view' | 'today' | 'all';
+
+export async function listZaloRecentMedia(
+  kind: 'image' | 'video' | 'all',
+  limit?: number,
+  scope: ZaloMediaScope = 'current_view'
+): Promise<ZaloMediaListResult> {
+  return await invoke<ZaloMediaListResult>('list_zalo_recent_media', {
+    kind,
+    limit: limit ?? null,
+    scope,
+  });
+}
+
+export async function loadZaloImageAsBlob(
+  item: Pick<ZaloMediaItem, 'path' | 'source'>
+): Promise<ImportedImageResult> {
+  const dataUrl = await invoke<string>('read_zalo_media_image_data_url', {
+    path: item.path,
+    source: item.source,
+  });
+  return {
+    blob: dataUrlToBlob(dataUrl),
+    sourceLabel: 'Zalo',
+  };
+}
+
+export async function loadZaloVideoAsFile(
+  item: Pick<ZaloMediaItem, 'path' | 'source' | 'display_name'>
+): Promise<File> {
+  const payload = await invoke<ZaloVideoPayload>('read_zalo_media_video_base64', {
+    path: item.path,
+    source: item.source,
+  });
+  const bin = atob(payload.base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  const filename = payload.filename || item.display_name || `zalo_video.${payload.ext || 'mp4'}`;
+  return new File([bytes], filename, { type: payload.mime_type || 'video/mp4' });
+}
+
+export async function activateZaloApp(): Promise<void> {
+  await invoke('activate_zalo_app');
 }
 
 export async function normalizeBrowserFileToBlob(file: File): Promise<Blob> {
@@ -394,6 +491,9 @@ export async function extractImageFromPasteEvent(
       if (htmlImgUrl.startsWith('data:image/')) {
         return { blob: dataUrlToBlob(htmlImgUrl), sourceLabel: 'Clipboard' };
       }
+      if (htmlImgUrl.startsWith('file://')) {
+        return await readLocalImageAsBlob(htmlImgUrl);
+      }
       if (htmlImgUrl.startsWith('https://') || htmlImgUrl.startsWith('http://')) {
         return await fetchRemoteImageAsBlob(htmlImgUrl);
       }
@@ -401,6 +501,9 @@ export async function extractImageFromPasteEvent(
 
     if (allowUrlText) {
       const plain = (dt.getData('text/plain') || '').trim();
+      if (plain.startsWith('file://')) {
+        return await readLocalImageAsBlob(plain);
+      }
       if (
         plain.startsWith('https://') ||
         plain.startsWith('http://') ||
@@ -435,6 +538,10 @@ export async function extractImagesFromHtmlDrop(
 
   const url = extractUrlFromDataTransfer(dt);
   if (url) {
+    if (url.startsWith('file://')) {
+      const res = await readLocalImageAsBlob(url);
+      return { blobs: [res.blob], sourceLabel: res.sourceLabel };
+    }
     const res = await fetchRemoteImageAsBlob(url);
     return { blobs: [res.blob], sourceLabel: res.sourceLabel };
   }

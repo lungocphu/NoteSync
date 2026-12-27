@@ -40,7 +40,11 @@ import type {
   TopicNotebookRecord,
   TopicNotebooksStore,
 } from '../../types/report';
-import { autoActivateLocalAIIfUnconfigured, loadAIConfig } from '../../services/aiClient';
+import {
+  autoActivateLocalAIIfUnconfigured,
+  isProviderConfigured,
+  loadAIConfig,
+} from '../../services/aiClient';
 import {
   askTopicKnowledgeBase,
   cancelDeepResearchInteraction,
@@ -52,8 +56,10 @@ import {
   uploadSopToTopicStore,
 } from '../../services/geminiKnowledgeService';
 import {
+  askExternalProviderAnalyst,
   askLocalOllamaAnalyst,
   extractTextFromLocalSopFile,
+  runExternalProviderDeepSynthesis,
   runLocalDeepSynthesis,
 } from '../../services/localAnalystService';
 import {
@@ -67,6 +73,7 @@ import {
   exportAnalysisToGoogleDoc,
   getTopicLabel,
   normalizeTopicKey,
+  prepareExternalAiContextBundle,
   syncTopicToNotebookLmBridge,
 } from '../../services/notebookLmBridge';
 import {
@@ -84,7 +91,20 @@ import {
 import { MarkdownViewer } from './MarkdownViewer';
 
 type AnalystSubTab = 'chat' | 'deep_research' | 'library';
-type AnalystEngine = 'local' | 'cloud';
+type AnalystEngine = 'local' | 'external_ai' | 'cloud';
+type ExternalProviderChoice = 'openai' | 'meta_muse' | 'claude';
+
+function externalProviderShortName(p: ExternalProviderChoice): string {
+  if (p === 'openai') return 'ChatGPT';
+  if (p === 'meta_muse') return 'Muse AI';
+  return 'Claude';
+}
+
+function externalProviderEngineId(p: ExternalProviderChoice): 'chatgpt' | 'meta_muse' | 'claude' {
+  if (p === 'openai') return 'chatgpt';
+  if (p === 'meta_muse') return 'meta_muse';
+  return 'claude';
+}
 
 const ANALYST_ENGINE_PREF_KEY = 'notesync_analyst_engine_pref_v1';
 
@@ -121,8 +141,24 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
   );
   const [engine, setEngine] = useState<AnalystEngine>(() => {
     const saved = localStorage.getItem(ANALYST_ENGINE_PREF_KEY);
-    return saved === 'cloud' ? 'cloud' : 'local';
+    if (saved === 'cloud' || saved === 'external_ai' || saved === 'local') return saved;
+    const cfg = loadAIConfig();
+    if (cfg.provider === 'openai' || cfg.provider === 'meta_muse' || cfg.provider === 'claude') {
+      return 'external_ai';
+    }
+    return 'local';
   });
+  const [externalProvider, setExternalProvider] = useState<ExternalProviderChoice>(() => {
+    const cfg = loadAIConfig();
+    if (cfg.provider === 'openai' || cfg.provider === 'meta_muse' || cfg.provider === 'claude') {
+      return cfg.provider;
+    }
+    if (isProviderConfigured('openai', cfg)) return 'openai';
+    if (isProviderConfigured('claude', cfg)) return 'claude';
+    if (isProviderConfigured('meta_muse', cfg)) return 'meta_muse';
+    return 'openai';
+  });
+  const [includeExternalImages, setIncludeExternalImages] = useState(true);
   const [ollamaHealth, setOllamaHealth] = useState<OllamaHealthInfo>({
     running: false,
     installed: false,
@@ -146,10 +182,20 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
     text: string;
   } | null>(null);
 
-  // NotebookLM Bridge controls
+  // NotebookLM Bridge & External AI Hub controls
   const [notebookUrlDraft, setNotebookUrlDraft] = useState('');
   const [includeDocThumbs, setIncludeDocThumbs] = useState(false);
   const [docSyncBusy, setDocSyncBusy] = useState(false);
+  const [bridgeBusyTarget, setBridgeBusyTarget] = useState<string | null>(null);
+  const [lastExportedBundlePath, setLastExportedBundlePath] = useState<string | null>(null);
+  const [mcpStatus, setMcpStatus] = useState<{
+    installed: boolean;
+    config_path: string;
+    binary_path: string;
+    watch_folder?: string | null;
+    claude_dir_exists: boolean;
+  } | null>(null);
+  const [mcpInstalling, setMcpInstalling] = useState(false);
 
   // Gemini FileSearchStore & Local SOP controls
   const [includeIndexImages, setIncludeIndexImages] = useState(true);
@@ -240,6 +286,15 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
   useEffect(() => {
     void loadTopicNotebooksStore(watchFolder).then(setNotebooksStore);
     void loadAllAnalysesCombined(watchFolder).then(setCombinedAnalyses);
+    void invoke<{
+      installed: boolean;
+      config_path: string;
+      binary_path: string;
+      watch_folder?: string | null;
+      claude_dir_exists: boolean;
+    }>('get_claude_mcp_status', { watchFolder })
+      .then(setMcpStatus)
+      .catch(() => setMcpStatus(null));
   }, [watchFolder]);
 
   useEffect(() => {
@@ -410,7 +465,7 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
 
   const handleSyncLivingDoc = async () => {
     setDocSyncBusy(true);
-    setBannerStatus({ kind: 'info', text: 'Đang tổng hợp Living Doc & Sheet lên Google Drive...' });
+    setBannerStatus({ kind: 'info', text: 'Đang tổng hợp Living Doc, Sheet & file .md lên Google Drive...' });
     try {
       const res = await syncTopicToNotebookLmBridge({
         watchFolder,
@@ -425,17 +480,98 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
       setNotebooksStore(await loadTopicNotebooksStore(watchFolder));
       setBannerStatus({
         kind: 'success',
-        text: `Đã cập nhật Living Doc (${res.sessionCount} phiên${
-          res.tableCount > 0 ? `, ${res.tableCount} bảng sang Google Sheet` : ''
-        }). Trong NotebookLM chỉ cần bấm "Sync"!`,
+        text: `Đã cập nhật AI Hub (${res.sessionCount} phiên${
+          res.tableCount > 0 ? `, ${res.tableCount} bảng Sheet` : ''
+        }${res.markdownUrl ? ', kèm file .md' : ''}) — sẵn sàng cho ChatGPT Drive, Claude Project, Gemini & NotebookLM!`,
       });
     } catch (err) {
       setBannerStatus({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Không thể đồng bộ Living Doc.',
+        text: err instanceof Error ? err.message : 'Không thể đồng bộ Google Drive AI Hub.',
       });
     } finally {
       setDocSyncBusy(false);
+    }
+  };
+
+  const handleInstallClaudeMcp = async () => {
+    setMcpInstalling(true);
+    try {
+      const res = await invoke<{
+        installed: boolean;
+        config_path: string;
+        binary_path: string;
+        watch_folder?: string | null;
+        claude_dir_exists: boolean;
+      }>('install_claude_desktop_mcp', { watchFolder });
+      setMcpStatus(res);
+      setBannerStatus({
+        kind: 'success',
+        text: 'Đã kết nối NoteSync MCP vào Claude Desktop! Hãy khởi động lại Claude Desktop 1 lần để AI tự đọc ghi chú realtime.',
+      });
+    } catch (err) {
+      setBannerStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setMcpInstalling(false);
+    }
+  };
+
+  const handleOpenInExternalAiWeb = async (
+    target: 'chatgpt' | 'claude' | 'muse' | 'gemini' | 'reveal_only'
+  ) => {
+    if (topicSessions.length === 0) {
+      setBannerStatus({ kind: 'error', text: 'Chưa có ghi chú nào trong chủ đề này để xuất.' });
+      return;
+    }
+    setBridgeBusyTarget(target);
+    try {
+      const bundle = await prepareExternalAiContextBundle({
+        watchFolder,
+        topicKey,
+        topicLabel,
+        sessions: topicSessions,
+        revealInFinder: target === 'reveal_only',
+      });
+      setLastExportedBundlePath(bundle.mdPath);
+
+      if (target === 'reveal_only') {
+        setBannerStatus({
+          kind: 'success',
+          text: `Đã xuất file ${bundle.mdPath}${bundle.csvPath ? ' & file CSV bảng thông số' : ''}.`,
+        });
+        return;
+      }
+
+      try {
+        await navigator.clipboard.writeText(bundle.clipboardText);
+      } catch {
+        // Fallback non-fatal
+      }
+
+      const targetMeta =
+        target === 'chatgpt'
+          ? { name: 'ChatGPT', url: 'https://chatgpt.com' }
+          : target === 'claude'
+            ? { name: 'Claude', url: 'https://claude.ai/new' }
+            : target === 'muse'
+              ? { name: 'Meta Muse AI', url: 'https://www.meta.ai' }
+              : { name: 'Gemini', url: 'https://gemini.google.com/app' };
+
+      await handleOpenExternal(targetMeta.url);
+      setBannerStatus({
+        kind: 'success',
+        text: `Đã copy dữ liệu (${bundle.sessionCount} phiên) & xuất file .md cho ${targetMeta.name} — nhấn ⌘V trong khung chat${bundle.truncatedForClipboard ? ' (hoặc kéo file .md vào để đọc đầy đủ)' : ''}!`,
+      });
+    } catch (err) {
+      setBannerStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Không xuất được gói dữ liệu cho AI ngoài.',
+      });
+    } finally {
+      setBridgeBusyTarget(null);
     }
   };
 
@@ -616,6 +752,29 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
             createdAt: new Date().toISOString(),
           },
         ]);
+      } else if (engine === 'external_ai') {
+        const res = await askExternalProviderAnalyst({
+          provider: externalProvider,
+          watchFolder,
+          topicKey,
+          topicLabel,
+          sessions: topicSessions,
+          prompt: question,
+          history: chatMessages,
+          includeImages: includeExternalImages,
+          getImageBase64,
+          language: cfg.reportLanguage,
+        });
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `a_${Date.now()}`,
+            role: 'assistant',
+            text: res.text,
+            citations: res.citations,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
       } else {
         const res = await askTopicKnowledgeBase({
           storeName: currentRecord.fileSearchStoreName!,
@@ -661,14 +820,30 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
     const cfg = loadAIConfig();
     const existingSavedId = savedChatMap[msg.id];
     const id = existingSavedId || `chat_${Date.now()}`;
+    const savedEngine =
+      engine === 'local'
+        ? 'local_ollama'
+        : engine === 'external_ai'
+          ? externalProviderEngineId(externalProvider)
+          : 'gemini_cloud';
+    const savedModel =
+      engine === 'local'
+        ? selectedLocalModel
+        : engine === 'external_ai'
+          ? externalProvider === 'openai'
+            ? cfg.chatgptModel
+            : externalProvider === 'meta_muse'
+              ? cfg.museModel
+              : cfg.claudeModel
+          : cfg.geminiModel || 'gemini-4-hydrogen';
     const item: SavedDeepAnalysis = {
       id,
       topicKey,
       topicLabel,
       mode: 'rag_chat',
-      engine: engine === 'local' ? 'local_ollama' : 'gemini_cloud',
+      engine: savedEngine,
       syncToCloud,
-      agentOrModel: engine === 'local' ? selectedLocalModel : cfg.geminiModel || 'gemini-4-hydrogen',
+      agentOrModel: savedModel,
       title: prompt.slice(0, 72) + (prompt.length > 72 ? '...' : ''),
       prompt,
       markdown: msg.text,
@@ -758,6 +933,69 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
       return;
     }
 
+    if (engine === 'external_ai') {
+      const label = externalProviderShortName(externalProvider);
+      setResearchRunning(true);
+      setResearchStatusText(label);
+      try {
+        const res = await runExternalProviderDeepSynthesis({
+          provider: externalProvider,
+          watchFolder,
+          topicKey,
+          topicLabel,
+          sessions: topicSessions,
+          prompt: cleanPrompt,
+          includeImages: includeExternalImages,
+          getImageBase64,
+          language: cfg.reportLanguage,
+          onProgress: (msg) => setResearchThoughts((prev) => [...prev.slice(-4), msg]),
+        });
+        const id = `ext_dr_${Date.now()}`;
+        const firstHeading = res.markdown
+          .split('\n')
+          .find((l) => l.trim().startsWith('#'))
+          ?.replace(/^#+\s*/, '')
+          .trim();
+        const savedItem: SavedDeepAnalysis = {
+          id,
+          topicKey,
+          topicLabel,
+          mode: 'deep_research',
+          engine: externalProviderEngineId(externalProvider),
+          syncToCloud: false,
+          agentOrModel: res.modelUsed,
+          title: firstHeading || `Phân tích ${label}: ${topicLabel}`,
+          prompt: cleanPrompt,
+          markdown: res.markdown,
+          citations: res.citations,
+          status: 'completed',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        const nextList = await saveAnalysisWithPrivacy(watchFolder, savedItem);
+        setCombinedAnalyses(nextList);
+        setResearchOutput({
+          savedId: id,
+          syncToCloud: false,
+          markdown: res.markdown,
+          citations: res.citations,
+          prompt: cleanPrompt,
+        });
+        setBannerStatus({
+          kind: 'success',
+          text: `Hoàn tất phân tích chuyên sâu bằng ${label} (${res.modelUsed}). Đã lưu cục bộ trên Mac.`,
+        });
+      } catch (err) {
+        setBannerStatus({
+          kind: 'error',
+          text: err instanceof Error ? err.message : `Lỗi phân tích chuyên sâu bằng ${label}.`,
+        });
+      } finally {
+        setResearchRunning(false);
+      }
+      return;
+    }
+
     // Cloud Deep Research
     setResearchStatusText('starting');
     try {
@@ -808,7 +1046,7 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
   };
 
   const handleCancelDeepResearch = async () => {
-    if (engine === 'local') {
+    if (engine === 'local' || engine === 'external_ai') {
       setResearchRunning(false);
       return;
     }
@@ -907,8 +1145,8 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
             </select>
           </div>
 
-          {/* Local Offline vs Cloud Engine Switcher */}
-          <div className="inline-flex items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+          {/* Engine Switcher: Local Ollama | ChatGPT/Muse/Claude | Gemini Cloud */}
+          <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-100 p-0.5">
             <button
               type="button"
               onClick={() => setEngine('local')}
@@ -919,7 +1157,19 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
               }`}
             >
               <HardDrive className="h-3 w-3 text-emerald-600" />
-              AI Nội bộ ({ollamaHealth.running ? selectedLocalModel : 'Offline'})
+              AI Nội bộ
+            </button>
+            <button
+              type="button"
+              onClick={() => setEngine('external_ai')}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
+                engine === 'external_ai'
+                  ? 'bg-white text-violet-800 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Sparkles className="h-3 w-3 text-violet-600" />
+              ChatGPT · Muse · Claude
             </button>
             <button
               type="button"
@@ -941,6 +1191,11 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10.5px] font-semibold text-emerald-800">
               <Lock className="h-2.5 w-2.5" />
               100% Nội bộ trên Mac
+            </span>
+          ) : engine === 'external_ai' ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[10.5px] font-semibold text-violet-800">
+              <Sparkles className="h-2.5 w-2.5" />
+              {externalProviderShortName(externalProvider)} · Truy cập trực tiếp
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[10.5px] font-semibold text-blue-800">
@@ -1094,6 +1349,113 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                 </div>
               )}
             </div>
+          ) : engine === 'external_ai' ? (
+            /* Direct ChatGPT · Meta Muse AI · Claude Card */
+            <div className="rounded-xl border border-violet-200 bg-white p-3 shadow-2xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-violet-600" />
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-900">
+                      ChatGPT · Meta Muse AI · Claude (Truy cập dữ liệu trực tiếp)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Truy cập trực tiếp {topicSessions.length} ghi chú + {localSops.length} SOP cục bộ{includeExternalImages ? ' + tối đa 6 ảnh gần nhất' : ''}.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenAISettings}
+                  className="shrink-0 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-[11px] font-semibold text-violet-800 hover:bg-violet-100"
+                >
+                  Cấu hình / Key
+                </button>
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                {(['openai', 'meta_muse', 'claude'] as const).map((p) => {
+                  const cfgNow = loadAIConfig();
+                  const ready = isProviderConfigured(p, cfgNow);
+                  const active = externalProvider === p;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setExternalProvider(p)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                        active
+                          ? 'border-violet-500 bg-violet-50 text-violet-900 shadow-2xs'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          ready ? 'bg-emerald-500' : 'bg-slate-300'
+                        }`}
+                      />
+                      {externalProviderShortName(p)}
+                    </button>
+                  );
+                })}
+
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={includeExternalImages}
+                    onChange={(e) => setIncludeExternalImages(e.target.checked)}
+                    className="accent-violet-600"
+                  />
+                  Kèm ảnh hiện trường
+                </label>
+
+                <input
+                  ref={localSopInputRef}
+                  type="file"
+                  accept=".txt,.md,.csv,.json,.docx,.xlsx,.xls,.pdf"
+                  onChange={(e) => void handleAddLocalSopFile(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={sopUploadBusy}
+                  onClick={() => localSopInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <FileUp className="h-3 w-3 text-violet-600" />
+                  + SOP cục bộ
+                </button>
+              </div>
+
+              {!isProviderConfigured(externalProvider, loadAIConfig()) && (
+                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                  Chưa nhập API Key cho <strong>{externalProviderShortName(externalProvider)}</strong>.
+                  Bấm <strong>Cấu hình / Key</strong> để đăng nhập / dán API Key.
+                </div>
+              )}
+
+              {localSops.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {localSops.map((sop) => (
+                    <span
+                      key={sop.id}
+                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-700"
+                    >
+                      <FileText className="h-2.5 w-2.5 text-violet-600" />
+                      <span className="max-w-[160px] truncate">{sop.fileName}</span>
+                      <button
+                        type="button"
+                        onClick={async () => setLocalSops(await deleteLocalSop(watchFolder, sop.id, topicKey))}
+                        className="text-slate-400 hover:text-rose-600"
+                        title="Xóa SOP cục bộ"
+                      >
+                        <Trash2 className="h-2.5 w-2.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : (
             /* Cloud Gemini FileSearchStore Card */
             <div className="rounded-xl border border-blue-200 bg-white p-3 shadow-2xs">
@@ -1202,17 +1564,17 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
             </div>
           )}
 
-          {/* Always-Available Cloud & Share Bridge Card (NotebookLM + Optional Cloud Sync) */}
-          <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-2xs">
+          {/* Always-Available 3-Layer External AI Access Card (No API Key Required) */}
+          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 shadow-2xs">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <BookOpen className="h-4 w-4 text-amber-500" />
                 <div>
                   <h3 className="text-xs font-bold text-slate-900">
-                    Đưa lên Cloud &amp; Chia sẻ (NotebookLM · Google Drive)
+                    Kết nối AI Ngoài (Không cần API Key)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Chỉ đẩy lên Google Drive/NotebookLM khi bạn bấm cập nhật hoặc chia sẻ.
+                    Dùng trực tiếp tài khoản ChatGPT, Claude, Meta Muse AI &amp; Gemini đang đăng nhập sẵn.
                   </p>
                 </div>
               </div>
@@ -1223,7 +1585,80 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
               )}
             </div>
 
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {/* Layer 3: 1-Click Send & Open in Web AI */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[10.5px] font-bold text-slate-700">
+                  1-Click Copy dữ liệu + Mở web AI:
+                </span>
+                <button
+                  type="button"
+                  disabled={Boolean(bridgeBusyTarget) || topicSessions.length === 0}
+                  onClick={() => void handleOpenInExternalAiWeb('reveal_only')}
+                  className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-blue-700 hover:underline disabled:opacity-40"
+                  title={lastExportedBundlePath || 'Xuất & mở file Markdown + CSV trong Finder'}
+                >
+                  <FolderOpen className="h-3 w-3" />
+                  Xuất &amp; mở file .md
+                </button>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    { id: 'chatgpt', label: 'ChatGPT' },
+                    { id: 'claude', label: 'Claude' },
+                    { id: 'muse', label: 'Muse AI' },
+                    { id: 'gemini', label: 'Gemini' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={Boolean(bridgeBusyTarget) || topicSessions.length === 0}
+                    onClick={() => void handleOpenInExternalAiWeb(item.id)}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-800 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50 disabled:opacity-40"
+                  >
+                    {bridgeBusyTarget === item.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-blue-600" />
+                    ) : (
+                      <ExternalLink className="h-3 w-3 text-blue-600" />
+                    )}
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Layer 1: Claude Desktop Local MCP */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/50 px-2.5 py-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-900">
+                  <span>Claude Desktop MCP (Realtime trên Mac)</span>
+                  {mcpStatus?.installed && (
+                    <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9.5px] font-bold text-emerald-800">
+                      Đã cài
+                    </span>
+                  )}
+                </div>
+                <p className="truncate text-[10px] text-slate-600">
+                  {mcpStatus?.installed
+                    ? 'Claude tự đọc trực tiếp thư mục ghi chú NoteSync.'
+                    : 'Cài 1 lần để Claude Desktop tự tìm & đọc ghi chú.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={mcpInstalling}
+                onClick={() => void handleInstallClaudeMcp()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-2xs hover:bg-blue-700 disabled:opacity-50"
+              >
+                {mcpInstalling && <Loader2 className="h-3 w-3 animate-spin" />}
+                {mcpStatus?.installed ? 'Cập nhật MCP' : 'Cài vào Claude'}
+              </button>
+            </div>
+
+            {/* Layer 2: Google Drive AI Hub (Doc + Sheet + Markdown) */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={docSyncBusy || topicSessions.length === 0}
@@ -1235,7 +1670,7 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                 ) : (
                   <CloudUpload className="h-3.5 w-3.5" />
                 )}
-                {currentRecord.livingDocId ? 'Cập nhật Living Doc & Sheet' : 'Đưa lên Living Doc'}
+                {currentRecord.livingDocId ? 'Cập nhật AI Hub (Drive)' : 'Tạo AI Hub (Drive)'}
               </button>
 
               {engine === 'local' && (
@@ -1246,7 +1681,7 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                   className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                 >
                   <Cloud className="h-3 w-3" />
-                  Đẩy lên Gemini Cloud
+                  Gemini Cloud
                 </button>
               )}
 
@@ -1281,9 +1716,20 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                   Sheet
                 </button>
               )}
+
+              {currentRecord.livingMarkdownUrl && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenExternal(currentRecord.livingMarkdownUrl!)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <FileText className="h-3 w-3 text-violet-600" />
+                  .md
+                </button>
+              )}
             </div>
 
-            <div className="mt-2 flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5">
               <input
                 type="url"
                 value={notebookUrlDraft}
@@ -1341,7 +1787,11 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
             }`}
           >
             <Microscope className="h-3.5 w-3.5 text-amber-500" />
-            {engine === 'local' ? 'Tổng hợp sâu (Nội bộ)' : 'Deep Research (Cloud)'}
+            {engine === 'local'
+              ? 'Tổng hợp sâu (Nội bộ)'
+              : engine === 'external_ai'
+                ? `Tổng hợp sâu (${externalProviderShortName(externalProvider)})`
+                : 'Deep Research (Cloud)'}
           </button>
           <button
             type="button"
@@ -1383,14 +1833,18 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                   <h4 className="text-xs font-bold text-slate-900">
                     {engine === 'local'
                       ? `AI Nội bộ (${selectedLocalModel}) · Hỏi đáp Offline ngay trên Mac`
-                      : 'Gemini Cloud RAG · Hỏi đáp trên FileSearchStore'}
+                      : engine === 'external_ai'
+                        ? `${externalProviderShortName(externalProvider)} · Phân tích trực tiếp dữ liệu NoteSync`
+                        : 'Gemini Cloud RAG · Hỏi đáp trên FileSearchStore'}
                   </h4>
                   <p className="mt-1 text-xs text-slate-600">
                     {engine === 'local'
                       ? `Đang kết nối ${topicSessions.length} ghi chú & ${localSops.length} SOP cục bộ. Dữ liệu chỉ xử lý trên máy Mac cho đến khi bạn bấm "Đưa lên Cloud".`
-                      : currentRecord.fileSearchStoreName
-                        ? `Đang dùng kho Cloud "${currentRecord.fileSearchStoreDisplayName || topicLabel}" (${indexedSessionCount} notes, ${currentRecord.uploadedSops.length} SOP).`
-                        : 'Chưa đồng bộ chủ đề này lên Gemini Cloud. Bấm "Đẩy chủ đề lên Gemini Cloud" ở trên.'}
+                      : engine === 'external_ai'
+                        ? `Đang cấp quyền đọc ${topicSessions.length} ghi chú, ${localSops.length} SOP cục bộ${includeExternalImages ? ' và ảnh hiện trường gần nhất' : ''} cho ${externalProviderShortName(externalProvider)}.`
+                        : currentRecord.fileSearchStoreName
+                          ? `Đang dùng kho Cloud "${currentRecord.fileSearchStoreDisplayName || topicLabel}" (${indexedSessionCount} notes, ${currentRecord.uploadedSops.length} SOP).`
+                          : 'Chưa đồng bộ chủ đề này lên Gemini Cloud. Bấm "Đẩy chủ đề lên Gemini Cloud" ở trên.'}
                   </p>
                   <div className="mt-3 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                     {CHAT_QUICK_PROMPTS.map((q) => (
@@ -1495,7 +1949,9 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
                   {engine === 'local'
                     ? `${selectedLocalModel} đang phân tích cục bộ trên Mac...`
-                    : 'Đang truy xuất qua Gemini Cloud FileSearch...'}
+                    : engine === 'external_ai'
+                      ? `${externalProviderShortName(externalProvider)} đang phân tích dữ liệu NoteSync...`
+                      : 'Đang truy xuất qua Gemini Cloud FileSearch...'}
                 </div>
               </div>
             )}
@@ -1513,7 +1969,7 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
               type="text"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder={`Hỏi ${engine === 'local' ? 'AI Nội bộ' : 'Gemini Cloud'} về "${topicLabel}"...`}
+              placeholder={`Hỏi ${engine === 'local' ? 'AI Nội bộ' : engine === 'external_ai' ? externalProviderShortName(externalProvider) : 'Gemini Cloud'} về "${topicLabel}"...`}
               className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-500 focus:bg-white"
             />
             <button
@@ -1522,7 +1978,9 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
               className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50 ${
                 engine === 'local'
                   ? 'bg-emerald-600 hover:bg-emerald-700'
-                  : 'bg-blue-600 hover:bg-blue-700'
+                  : engine === 'external_ai'
+                    ? 'bg-violet-600 hover:bg-violet-700'
+                    : 'bg-blue-600 hover:bg-blue-700'
               }`}
             >
               <Send className="h-3.5 w-3.5" />
@@ -1541,6 +1999,11 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                 <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
                   <HardDrive className="h-4 w-4 text-emerald-600" />
                   Phân tích 2 chặng cục bộ trên {selectedLocalModel} (Offline 100%)
+                </div>
+              ) : engine === 'external_ai' ? (
+                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-violet-900">
+                  <Sparkles className="h-4 w-4 text-violet-600" />
+                  Phân tích tổng hợp bằng {externalProviderShortName(externalProvider)} ({topicSessions.length} phiên · {localSops.length} SOP)
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
@@ -1573,7 +2036,7 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
               )}
 
               <span className="text-[11px] text-slate-500">
-                {engine === 'local'
+                {engine === 'local' || engine === 'external_ai'
                   ? 'Tự lưu ở chế độ Nội bộ trên Mac'
                   : currentRecord.fileSearchStoreName
                     ? 'Có kết nối FileSearchStore'
@@ -1622,7 +2085,11 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-bold text-slate-950 shadow-2xs hover:bg-amber-400 disabled:opacity-50"
                 >
                   <Microscope className="h-3.5 w-3.5" />
-                  {engine === 'local' ? 'Chạy Tổng hợp Nội bộ' : 'Chạy Cloud Deep Research'}
+                  {engine === 'local'
+                    ? 'Chạy Tổng hợp Nội bộ'
+                    : engine === 'external_ai'
+                      ? `Chạy phân tích (${externalProviderShortName(externalProvider)})`
+                      : 'Chạy Cloud Deep Research'}
                 </button>
               )}
             </div>
@@ -1832,6 +2299,17 @@ export const AIAnalystWorkspace: React.FC<AIAnalystWorkspaceProps> = ({
                           >
                             {isCloud ? 'Cloud' : 'Nội bộ'}
                           </span>
+                          {(item.engine === 'chatgpt' ||
+                            item.engine === 'meta_muse' ||
+                            item.engine === 'claude') && (
+                            <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-800">
+                              {item.engine === 'chatgpt'
+                                ? 'ChatGPT'
+                                : item.engine === 'meta_muse'
+                                  ? 'Muse AI'
+                                  : 'Claude'}
+                            </span>
+                          )}
                         </div>
                         <span className="text-[10px] text-slate-400">
                           {item.createdAt.slice(0, 10)}

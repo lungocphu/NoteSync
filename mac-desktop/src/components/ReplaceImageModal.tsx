@@ -9,21 +9,26 @@ import {
   ImagePlus,
   Link2,
   Loader2,
+  MessageCircle,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  activateZaloApp,
   extractDropImageOrLink,
   extractImageFromPasteEvent,
   fetchRemoteImageAsBlob,
   isExternalImageDrag,
   isImageFileLike,
   labelForImageUrl,
+  loadZaloImageAsBlob,
   normalizeBrowserFileToBlob,
   readClipboardImageAsBlob,
   readClipboardImageSnapshot,
   resolveClipboardSnapshotToImage,
+  type ZaloMediaItem,
 } from '../services/imageImportDesktop';
+import { ZaloMediaPickerPanel } from './ZaloMediaPickerPanel';
 
 const IMAGE_SIZES = [
   { label: 'Original', value: 0 },
@@ -70,6 +75,8 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [autoNotice, setAutoNotice] = useState<string | null>(null);
   const [waitingGooglePhotos, setWaitingGooglePhotos] = useState(false);
+  const [waitingZalo, setWaitingZalo] = useState(false);
+  const [showZaloPicker, setShowZaloPicker] = useState(false);
   const [isHtmlDraggingOver, setIsHtmlDraggingOver] = useState(false);
 
   const isMac =
@@ -81,6 +88,7 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const captionInputRef = useRef<HTMLInputElement | null>(null);
   const waitingGooglePhotosRef = useRef(false);
+  const waitingZaloRef = useRef(false);
   const clipboardBaselineRef = useRef<string>('empty');
   const loadingSourceRef = useRef(false);
   loadingSourceRef.current = loadingSource;
@@ -102,14 +110,48 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
     setAutoNotice(null);
     const snap = await readClipboardImageSnapshot();
     clipboardBaselineRef.current = snap.fingerprint;
+    waitingZaloRef.current = false;
+    setWaitingZalo(false);
     waitingGooglePhotosRef.current = true;
     setWaitingGooglePhotos(true);
     void invoke('open_external_url', { url: 'https://photos.google.com' });
   };
 
+  const handleOpenZaloAndWatch = async () => {
+    setError(null);
+    setAutoNotice(null);
+    const snap = await readClipboardImageSnapshot();
+    clipboardBaselineRef.current = snap.fingerprint;
+    waitingGooglePhotosRef.current = false;
+    setWaitingGooglePhotos(false);
+    waitingZaloRef.current = true;
+    setWaitingZalo(true);
+    try {
+      await activateZaloApp();
+    } catch (err) {
+      waitingZaloRef.current = false;
+      setWaitingZalo(false);
+      setError(formatErrorMessage(err, 'Không mở được ứng dụng Zalo.'));
+    }
+  };
+
+  const handleSelectZaloImage = async (selected: ZaloMediaItem[]) => {
+    const first = selected[0];
+    if (!first) return;
+    setError(null);
+    const res = await loadZaloImageAsBlob(first);
+    setReplacementBlob(res.blob);
+    setReplacementUrl(null);
+    setSourceLabel(res.sourceLabel);
+    setShowZaloPicker(false);
+    setAutoNotice('Đã nạp ảnh từ Zalo — sẵn sàng thay thế');
+  };
+
   useEffect(() => {
     const onFocus = async () => {
-      if (!waitingGooglePhotosRef.current || savingRef.current || loadingSourceRef.current) {
+      const fromZalo = waitingZaloRef.current;
+      const fromPhotos = waitingGooglePhotosRef.current;
+      if ((!fromPhotos && !fromZalo) || savingRef.current || loadingSourceRef.current) {
         return;
       }
       const snap = await readClipboardImageSnapshot();
@@ -124,10 +166,16 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
         if (res) {
           waitingGooglePhotosRef.current = false;
           setWaitingGooglePhotos(false);
+          waitingZaloRef.current = false;
+          setWaitingZalo(false);
           setReplacementBlob(res.blob);
           setReplacementUrl(null);
-          setSourceLabel(res.sourceLabel);
-          setAutoNotice('Đã tự động nhận ảnh từ Google Photos / Clipboard');
+          setSourceLabel(fromZalo ? 'Zalo / Clipboard' : res.sourceLabel);
+          setAutoNotice(
+            fromZalo
+              ? 'Đã tự động nhận ảnh từ Zalo / Clipboard'
+              : 'Đã tự động nhận ảnh từ Google Photos / Clipboard'
+          );
         }
       } catch (err) {
         clipboardBaselineRef.current = snap.fingerprint;
@@ -135,12 +183,21 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
         if (fallbackUrl && (fallbackUrl.startsWith('https://') || fallbackUrl.startsWith('http://'))) {
           waitingGooglePhotosRef.current = false;
           setWaitingGooglePhotos(false);
+          waitingZaloRef.current = false;
+          setWaitingZalo(false);
           setReplacementBlob(null);
           setReplacementUrl(fallbackUrl);
           setSourceLabel(`${labelForImageUrl(fallbackUrl)} (Link chia sẻ)`);
-          setAutoNotice('Đã nhận link ảnh chia sẻ từ Google Photos — sẵn sàng thay thế');
+          setAutoNotice('Đã nhận link ảnh chia sẻ — sẵn sàng thay thế');
         } else {
-          setError(formatErrorMessage(err, 'Không tải được ảnh từ Google Photos.'));
+          setError(
+            formatErrorMessage(
+              err,
+              fromZalo
+                ? 'Không tải được ảnh từ Zalo.'
+                : 'Không tải được ảnh từ Google Photos.'
+            )
+          );
         }
       } finally {
         setLoadingSource(false);
@@ -519,6 +576,15 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setShowZaloPicker((v) => !v)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-100"
+                    title="Chọn ảnh gần đây từ tin nhắn Zalo"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    Lấy từ Zalo
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => void handleOpenGooglePhotos()}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
                     title="Mở Google Photos trên trình duyệt để kéo thả hoặc Copy Image / lấy link Share"
@@ -530,6 +596,23 @@ export const ReplaceImageModal: React.FC<ReplaceImageModalProps> = ({
               </div>
             )}
           </div>
+
+          {waitingZalo && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-[11px] font-medium text-blue-900">
+              Đang chờ ảnh từ Zalo: chuột phải ảnh trong tin nhắn Zalo →{' '}
+              <strong>Sao chép hình ảnh</strong> rồi quay lại NoteSync — ảnh sẽ tự động nạp.
+            </div>
+          )}
+
+          {showZaloPicker && (
+            <ZaloMediaPickerPanel
+              kind="image"
+              multiSelect={false}
+              onSelectImages={handleSelectZaloImage}
+              onOpenZaloAndWatch={() => void handleOpenZaloAndWatch()}
+              onClose={() => setShowZaloPicker(false)}
+            />
+          )}
 
           {/* Google Photos / Drive / Image URL Input */}
           <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">

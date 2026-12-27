@@ -15,6 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+mod mcp_server;
+mod zalo_media;
+pub use mcp_server::run_mcp_server;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub id: String,
@@ -250,7 +254,7 @@ fn start_watching_internal(
     Ok(())
 }
 
-fn read_session_file(session_dir: &Path) -> Result<SessionJson, String> {
+pub(crate) fn read_session_file(session_dir: &Path) -> Result<SessionJson, String> {
     let session_file = session_dir.join("session.json");
     let raw = fs::read_to_string(&session_file)
         .map_err(|e| format!("Failed to read session.json: {e}"))?;
@@ -2397,7 +2401,7 @@ fn no_window_command(program: &str) -> Command {
     cmd
 }
 
-fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+pub(crate) fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2412,7 +2416,7 @@ fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}{suffix}"))
 }
 
-fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
     } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
@@ -2426,10 +2430,13 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn looks_like_convertible_image(bytes: &[u8], hint_ext: Option<&str>) -> bool {
+pub(crate) fn looks_like_convertible_image(bytes: &[u8], hint_ext: Option<&str>) -> bool {
     let first_non_ws = bytes.iter().find(|b| !b.is_ascii_whitespace()).copied();
     if matches!(first_non_ws, Some(b'<') | Some(b'{')) {
         return false;
+    }
+    if zalo_media::is_jxl_bytes(bytes) {
+        return true;
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return true;
@@ -2441,7 +2448,7 @@ fn looks_like_convertible_image(bytes: &[u8], hint_ext: Option<&str>) -> bool {
         let lower = ext.trim_start_matches('.').to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "heic" | "heif" | "tif" | "tiff" | "bmp" | "avif" | "icns" | "jp2"
+            "heic" | "heif" | "tif" | "tiff" | "bmp" | "avif" | "icns" | "jp2" | "jxl"
         ) {
             return true;
         }
@@ -2449,7 +2456,7 @@ fn looks_like_convertible_image(bytes: &[u8], hint_ext: Option<&str>) -> bool {
     false
 }
 
-fn normalize_image_bytes_to_data_url(
+pub(crate) fn normalize_image_bytes_to_data_url(
     bytes: Vec<u8>,
     hint_ext: Option<&str>,
 ) -> Result<String, String> {
@@ -2472,7 +2479,13 @@ fn normalize_image_bytes_to_data_url(
             let in_ext = hint_ext
                 .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
                 .filter(|e| !e.is_empty())
-                .unwrap_or_else(|| "img".to_string());
+                .unwrap_or_else(|| {
+                    if zalo_media::is_jxl_bytes(&bytes) {
+                        "jxl".to_string()
+                    } else {
+                        "img".to_string()
+                    }
+                });
             let in_path = unique_temp_path("notesync_img_in", &in_ext);
             let out_path = unique_temp_path("notesync_img_out", "png");
             fs::write(&in_path, &bytes)
@@ -2713,7 +2726,7 @@ function run(argv) {
   if (!pb || pb.isNil()) {
     return 'EMPTY';
   }
-  var imageExts = ['png','jpg','jpeg','webp','gif','heic','heif','tif','tiff','bmp','avif'];
+  var imageExts = ['png','jpg','jpeg','webp','gif','heic','heif','tif','tiff','bmp','avif','jxl'];
 
   function hasImageExt(p) {
     var lower = String(p || '').toLowerCase();
@@ -2737,7 +2750,7 @@ function run(argv) {
           return 'FILE:' + posix;
         }
       }
-      return 'EMPTY';
+      // Fall through to direct image / TIFF / HTML pasteboard types (e.g., Zalo extensionless file URL)
     }
   }
 
@@ -2784,6 +2797,17 @@ function run(argv) {
       }
       if (src.indexOf('https://') === 0 || src.indexOf('http://') === 0) {
         return 'URL:' + src;
+      }
+      if (src.indexOf('file://') === 0) {
+        var htmlNsUrl = $.NSURL.URLWithString(src);
+        if (htmlNsUrl && !htmlNsUrl.isNil()) {
+          var htmlResolved = htmlNsUrl.filePathURL;
+          var htmlPathObj = (htmlResolved && !htmlResolved.isNil()) ? htmlResolved.path : htmlNsUrl.path;
+          var htmlPosix = htmlPathObj && !htmlPathObj.isNil() ? ObjC.unwrap(htmlPathObj) : '';
+          if (htmlPosix) {
+            return 'FILE:' + htmlPosix;
+          }
+        }
       }
     }
   }
@@ -2832,7 +2856,7 @@ function run(argv) {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $outBase = $env:NOTESYNC_CLIP_OUT
-$exts = @('.png','.jpg','.jpeg','.webp','.gif','.heic','.heif','.tif','.tiff','.bmp','.avif')
+$exts = @('.png','.jpg','.jpeg','.webp','.gif','.heic','.heif','.tif','.tiff','.bmp','.avif','.jxl')
 
 if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
   $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
@@ -2844,8 +2868,6 @@ if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
       exit 0
     }
   }
-  Write-Output "EMPTY"
-  exit 0
 }
 
 if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
@@ -3366,6 +3388,125 @@ async fn drive_resumable_upload_curl(
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeHttpResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body_base64: String,
+}
+
+#[tauri::command]
+async fn native_http_request(
+    url: String,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body_base64: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<NativeHttpResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed_url = url.trim();
+        if !trimmed_url.starts_with("https://") {
+            return Err("native_http_request only supports https:// URLs".to_string());
+        }
+
+        let http_method = method
+            .unwrap_or_else(|| "GET".to_string())
+            .trim()
+            .to_ascii_uppercase();
+        let max_secs = timeout_ms
+            .map(|ms| ((ms + 999) / 1000).clamp(3, 180))
+            .unwrap_or(30);
+
+        let hdr_path = unique_temp_path("notesync_http_hdr", "txt");
+        let out_path = unique_temp_path("notesync_http_out", "bin");
+        let mut req_path: Option<PathBuf> = None;
+
+        let mut cmd = no_window_command("curl");
+        cmd.args([
+            "-sS",
+            "--location",
+            "--max-time",
+            &max_secs.to_string(),
+            "-X",
+            &http_method,
+            "-D",
+            hdr_path.to_string_lossy().as_ref(),
+            "-o",
+            out_path.to_string_lossy().as_ref(),
+            "-w",
+            "%{http_code}",
+        ]);
+
+        if let Some(hdrs) = headers {
+            for (k, v) in hdrs {
+                let key = k.trim();
+                if key.is_empty() || key.contains('\r') || key.contains('\n') {
+                    continue;
+                }
+                let val = v.replace(['\r', '\n'], "");
+                cmd.arg("-H").arg(format!("{key}: {val}"));
+            }
+        }
+
+        if let Some(b64) = body_base64 {
+            if !b64.is_empty() {
+                let bytes = STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| format!("Invalid request body base64: {e}"))?;
+                let rp = unique_temp_path("notesync_http_req", "bin");
+                fs::write(&rp, &bytes)
+                    .map_err(|e| format!("Failed to write temp request body: {e}"))?;
+                cmd.arg("--data-binary")
+                    .arg(format!("@{}", rp.to_string_lossy()));
+                req_path = Some(rp);
+            }
+        }
+
+        cmd.arg(trimmed_url);
+
+        let output_res = cmd.output();
+        if let Some(rp) = req_path {
+            let _ = fs::remove_file(&rp);
+        }
+        let hdr_text = fs::read_to_string(&hdr_path).unwrap_or_default();
+        let _ = fs::remove_file(&hdr_path);
+        let body_bytes = fs::read(&out_path).unwrap_or_default();
+        let _ = fs::remove_file(&out_path);
+
+        let output = output_res.map_err(|e| format!("Native HTTP request failed: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Native HTTP curl failed: {}", stderr.trim()));
+        }
+
+        let status_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let status = status_str.parse::<u16>().unwrap_or(0);
+        if status == 0 {
+            return Err("Native HTTP request returned status 0".to_string());
+        }
+
+        let mut content_type: Option<String> = None;
+        for line in hdr_text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-type") {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        content_type = Some(val.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(NativeHttpResponse {
+            status,
+            content_type,
+            body_base64: STANDARD.encode(&body_bytes),
+        })
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -3419,7 +3560,15 @@ pub fn run() {
             read_clipboard_image,
             read_clipboard_text,
             fetch_remote_image,
-            drive_resumable_upload_curl
+            drive_resumable_upload_curl,
+            native_http_request,
+            zalo_media::list_zalo_recent_media,
+            zalo_media::read_zalo_media_image_data_url,
+            zalo_media::read_zalo_media_video_base64,
+            zalo_media::activate_zalo_app,
+            mcp_server::get_claude_mcp_status,
+            mcp_server::install_claude_desktop_mcp,
+            mcp_server::export_ai_context_bundle
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

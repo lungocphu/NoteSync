@@ -4,7 +4,12 @@ import { z } from 'zod';
 // AI Provider & Auth Configuration
 // ============================================================================
 
-export type AIProviderType = 'gemini' | 'openai_compatible';
+export type AIProviderType =
+  | 'gemini'
+  | 'openai'
+  | 'meta_muse'
+  | 'claude'
+  | 'openai_compatible';
 export type GeminiAuthMode = 'oauth' | 'api_key';
 export type ReportLanguage = 'vi' | 'en' | 'bilingual';
 
@@ -15,6 +20,13 @@ export interface AIProviderConfig {
   geminiModel: string;
   geminiOAuthClientId: string;
   geminiProjectId: string;
+  chatgptApiKey: string;
+  chatgptModel: string;
+  museApiKey: string;
+  museBaseUrl: string;
+  museModel: string;
+  claudeApiKey: string;
+  claudeModel: string;
   openaiBaseUrl: string;
   openaiApiKey: string;
   openaiModel: string;
@@ -471,6 +483,8 @@ export const TopicNotebookRecordSchema = z.object({
   livingSheetId: z.string().optional(),
   livingSheetUrl: z.string().optional(),
   livingSheetName: z.string().optional(),
+  livingMarkdownId: z.string().optional(),
+  livingMarkdownUrl: z.string().optional(),
   lastLivingExportAt: z.string().optional(),
   lastLivingSessionCount: z.number().optional(),
   fileSearchStoreName: z.string().optional(),
@@ -510,7 +524,16 @@ export const SavedDeepAnalysisSchema = z.object({
   topicKey: z.string(),
   topicLabel: z.string(),
   mode: z.enum(['rag_chat', 'deep_research']),
-  engine: z.enum(['local_ollama', 'gemini_cloud']).optional(),
+  engine: z
+    .enum([
+      'local_ollama',
+      'gemini_cloud',
+      'chatgpt',
+      'meta_muse',
+      'claude',
+      'openai_compatible',
+    ])
+    .optional(),
   syncToCloud: z.boolean().optional(),
   agentOrModel: z.string(),
   title: z.string(),
