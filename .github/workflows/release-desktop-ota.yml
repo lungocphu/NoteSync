@@ -10,7 +10,24 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure GitHub Release exists before matrix uploads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(node -p "require('./mac-desktop/package.json').version")
+          TAG="v${VER}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "NoteSync ${TAG}" \
+              --notes "Bản phát hành hỗ trợ cập nhật OTA tự động cho macOS và Windows."
+          fi
+
   publish-tauri:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
