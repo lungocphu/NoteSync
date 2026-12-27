@@ -1,30 +1,31 @@
 # Project Handoff State
-- **Last Updated:** 2026-12-27 10:23
-- **Current Goal:** Released `mac-desktop` `v1.2.5` (macOS & Windows OTA), `mobile-pwa` `v1.2.4` (iPad/Web PWA & Android/iOS OTA), fixed desktop release upload race condition, and built + uploaded `NoteSync_1.2.4_Android.apk` (`versionCode 3`) to Release `v1.2.5`.
+- **Last Updated:** 2026-12-27 10:28
+- **Current Goal:** All platforms unified at **`v1.2.5`** — macOS, Windows, Android (`versionCode 4`), and iPad/Web PWA.
 
 ## 1. Completed Tasks (Đã hoàn thành)
-- **Android APK `v1.2.4` (`versionCode 3`):**
-  - Bumped `mobile-pwa/android/app/build.gradle` (`versionCode 3`, `versionName "1.2.4"`).
-  - Rebuilt `mobile-pwa` with `VITE_BASE_PATH=/`, synced Capacitor Android, assembled APK via Gradle (`openjdk@21` + Android SDK), copied to `/Users/luphu/Developer/NoteSync/NoteSync-S26Ultra.apk` (6.6 MB), and uploaded `NoteSync_1.2.4_Android.apk` to GitHub Release `v1.2.5`.
-- **Desktop Release CI Race Fix:**
-  - Re-ran failed Windows job for `v1.2.5` (`gh run rerun 52048231864 --failed`) and added `create-release` job in `.github/workflows/release-desktop-ota.yml` so macOS and Windows never race to create releases.
-- **Earlier This Session (`v1.2.5` / `mobile v1.2.4`):**
+- **Unified `v1.2.5` Release Across All Platforms:**
+  - `mobile-pwa/package.json` bumped to `1.2.5` and `mobile-pwa/android/app/build.gradle` bumped to `versionCode 4`, `versionName "1.2.5"`.
+  - Built `NoteSync_1.2.5_Android.apk` (6.6 MB), updated local `NoteSync-S26Ultra.apk`, uploaded to Release `v1.2.5`, and removed superseded `NoteSync_1.2.4_Android.apk`.
+  - Pushed to `main` so `deploy-pages.yml` publishes iPad/Web PWA & Capacitor native OTA `1.2.5`.
+- **Desktop Release `v1.2.5`:**
+  - Both macOS (`NoteSync_1.2.5_aarch64.dmg` + `/Applications/NoteSync.app`) and Windows (`NoteSync_1.2.5_x64-setup.exe`, `NoteSync_1.2.5_x64_en-US.msi`) + merged `latest.json` are live on GitHub Release `v1.2.5`.
+  - Fixed desktop release upload race in `.github/workflows/release-desktop-ota.yml` (`create-release` job).
+- **Features Included in `v1.2.5`:**
   - Scoped Zalo Desktop media picker (`Khung chat hiện tại` via `the-real-index` `last_used_time`) + JPEG XL & short video import.
-  - Added direct API-key integrations (ChatGPT, Meta Muse AI, Claude) and 3-layer no-API-key access (Local MCP Server, Drive AI Hub `.gdoc`/`.gsheet`/`.md`, 1-click Web AI Bridge).
-  - Added `native_http_request` Rust `curl` fallback fixing false `Network unreachable` on macOS WKWebView.
+  - Direct API-key integrations (ChatGPT, Meta Muse AI, Claude) + 3-layer no-API-key access (Local MCP Server, Drive AI Hub `.gdoc`/`.gsheet`/`.md`, 1-click Web AI Bridge).
+  - Native Rust `curl` HTTP fallback (`native_http_request`) fixing false `Network unreachable` on macOS WKWebView.
 
 ## 2. Modified Files & Key Changes (Các file vừa thay đổi)
-- `mobile-pwa/android/app/build.gradle`: Bumped `versionCode` to `3`, `versionName` to `"1.2.4"`.
-- `.github/workflows/release-desktop-ota.yml`: Added `create-release` job before matrix uploads.
-- `NoteSync-S26Ultra.apk` (local untracked root copy): Updated to `v1.2.4` (6.6 MB).
+- `mobile-pwa/package.json`: Bumped to `1.2.5`.
+- `mobile-pwa/android/app/build.gradle`: Bumped `versionCode 4`, `versionName "1.2.5"`.
+- `NoteSync-S26Ultra.apk` (local untracked root copy): Updated to `v1.2.5` (6.6 MB).
 
 ## 3. Current Architecture & Decisions (Quyết định kỹ thuật quan trọng)
-- **Android APK:** Built via `./gradlew assembleDebug` (signed debug APK directly installable without external keystore) matching `mobile-pwa` `v1.2.4`.
+- All platforms (`mac-desktop`, `mobile-pwa`, Android APK, GitHub Release tag) are aligned at `v1.2.5`.
 
 ## 4. In-Progress & Next Steps (Đang làm dở & Việc tiếp theo)
-- [ ] Verify Windows `v1.2.5` rerun completed cleanly and `NoteSync_1.2.5_x64-setup.exe` + `.msi` are attached to Release `v1.2.5`.
-- [ ] Install `NoteSync_1.2.4_Android.apk` on Android device (or accept OTA update `1.2.4`).
-- [ ] Refresh iPad/Web PWA at `https://lungocphu.github.io/NoteSync/`.
+- [ ] Verify `deploy-pages.yml` finishes green for `mobile-pwa v1.2.5`.
+- [ ] Install `NoteSync_1.2.5_Android.apk` on Android, update Windows/Mac/iPad, and verify sync + features.
 
 ## 5. Known Issues / Blockers (Lỗi tồn đọng nếu có)
 - Local `npx tauri build --bundles app` emits the expected updater signing warning because `TAURI_SIGNING_PRIVATE_KEY` is only configured in CI.
